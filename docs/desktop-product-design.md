@@ -2,7 +2,7 @@
 
 > 日期：2026-12-08  
 > 状态：联合原型已批准，进入首期实施。实际功能范围与验收状态见 [V0.1 实施记录](v0.1-implementation.md)。  
-> 关联：[Agent-OS Core 跨端决策](https://github.com/ripotala2024/agent-os-core/blob/main/docs/lingmiao-cloudcli-multi-client-decision.md)
+> 关联：[Agent-OS Core 跨端决策](https://github.com/Lingmiao-Agent-OS/agent-os-core/blob/main/docs/lingmiao-cloudcli-multi-client-decision.md)
 
 ## 1. 已确认的方向
 

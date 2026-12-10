@@ -2,7 +2,7 @@
 
 > 日期：2026-12-08
 > 状态：联合原型已批准，首期实施；钉钉真实租户能力仍待 PoC。实际状态见 [V0.1 实施记录](v0.1-implementation.md)。
-> 关联：[桌面版产品设计](desktop-product-design.md) · [Agent-OS Core 跨端决策](https://github.com/ripotala2024/agent-os-core/blob/main/docs/lingmiao-cloudcli-multi-client-decision.md)
+> 关联：[桌面版产品设计](desktop-product-design.md) · [Agent-OS Core 跨端决策](https://github.com/Lingmiao-Agent-OS/agent-os-core/blob/main/docs/lingmiao-cloudcli-multi-client-decision.md)
 
 ## 1. 首期范围
 
