@@ -1,6 +1,6 @@
 # Lingmiao App
 
-New development baseline. Legacy source is archived in `backup/legacy-main-2026-12-08`.
+本仓库是灵妙桌面客户端和钉钉小程序的开发主仓。旧版源代码保存在已归档仓库的[历史备份分支](https://github.com/ripotala2024/lingmiao/tree/backup/legacy-main-2026-12-08)。
 
 ## Product design
 
