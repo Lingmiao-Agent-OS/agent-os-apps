@@ -1,0 +1,882 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+const OSS: &str = "https://lingmiao-website.oss-cn-beijing.aliyuncs.com/download/cloudcli";
+const PACKAGE: &str = "@cloudcli-ai/cloudcli";
+const ENTRY: &str = "dist-server/server/modules/cli/cli.js";
+
+fn version_parts(version: &str) -> Option<[u64; 4]> {
+    let parts: Vec<_> = version.split('.').collect();
+    if !(3..=4).contains(&parts.len()) {
+        return None;
+    }
+    let mut result = [0; 4];
+    for (i, part) in parts.into_iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        result[i] = part.parse().ok()?;
+    }
+    Some(result)
+}
+
+#[derive(Debug, Serialize)]
+pub struct Release {
+    pub version: String,
+    #[serde(skip)]
+    sha256: Option<String>,
+}
+
+impl Release {
+    fn url(&self) -> String {
+        format!("{OSS}/cloudcli-ai-cloudcli-{}.tgz", self.version)
+    }
+}
+
+fn select(index: &Value) -> Result<Release, String> {
+    let (version, digest) = match index["schemaVersion"].as_u64() {
+        Some(2) if index["product"] == PACKAGE => {
+            let latest = &index["channels"]["stable"]["latest"];
+            let component = &latest["component"];
+            let channel = &latest["channel"];
+            if !(component.is_null() || component == "cloudcli-package")
+                || !(channel.is_null() || channel == "stable")
+            {
+                return Err("OSS 正式通道没有 CloudCLI 安装包".into());
+            }
+            let digest = latest
+                .get("sha256")
+                .unwrap_or(&latest["artifact"]["sha256"]);
+            if !digest
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err("OSS 正式版本缺少有效的 SHA-256".into());
+            }
+            (
+                &latest["version"],
+                digest.as_str().map(str::to_ascii_lowercase),
+            )
+        }
+        None | Some(1) if index["name"] == PACKAGE => (&index["latest"], None),
+        _ => return Err("OSS 版本索引格式或包名无效".into()),
+    };
+    let version = version
+        .as_str()
+        .filter(|v| version_parts(v).is_some())
+        .ok_or("OSS 正式版本号无效")?;
+    Ok(Release {
+        version: version.into(),
+        sha256: digest,
+    })
+}
+
+async fn request(url: String, timeout: Duration) -> Result<reqwest::Response, String> {
+    let response = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|_| "无法初始化 OSS 下载")?
+        .get(url)
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+        .map_err(|_| "无法连接灵妙 OSS，请检查网络后重试")?;
+    if !response.status().is_success() {
+        return Err(format!("灵妙 OSS 返回 HTTP {}", response.status().as_u16()));
+    }
+    Ok(response)
+}
+
+pub async fn latest() -> Result<Release, String> {
+    let mut response = request(format!("{OSS}/versions.json"), Duration::from_secs(10)).await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "读取 OSS 版本索引失败")?
+    {
+        if body.len() + chunk.len() > 1024 * 1024 {
+            return Err("OSS 版本索引过大".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    select(&serde_json::from_slice(&body).map_err(|_| "OSS 版本索引无效")?)
+}
+
+fn package_dir(prefix: &Path) -> PathBuf {
+    let modules = if cfg!(windows) {
+        "node_modules"
+    } else {
+        "lib/node_modules"
+    };
+    prefix.join(modules).join(PACKAGE)
+}
+
+fn verify_package(prefix: &Path, version: &str) -> Result<PathBuf, String> {
+    let package = package_dir(prefix);
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(package.join("package.json")).map_err(|_| "找不到 CloudCLI 安装清单")?,
+    )
+    .map_err(|_| "CloudCLI 安装清单无效")?;
+    let entry = package.join(ENTRY);
+    if manifest["name"] != PACKAGE
+        || manifest["version"] != version
+        || manifest["bin"]["cloudcli"] != ENTRY
+        || !entry.is_file()
+        || !package.join("dist/index.html").is_file()
+        || !package.join("dist-server/server/index.js").is_file()
+    {
+        return Err("CloudCLI 安装内容与 OSS 正式版本不匹配".into());
+    }
+    Ok(entry)
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Installed {
+    pub version: String,
+    directory: String,
+}
+
+impl Installed {
+    pub fn entry(&self, root: &Path) -> Result<PathBuf, String> {
+        if !self.directory.starts_with("package-")
+            || !self
+                .directory
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || version_parts(&self.version).is_none()
+        {
+            return Err("CloudCLI 安装记录无效".into());
+        }
+        verify_package(&root.join(&self.directory), &self.version)
+    }
+}
+
+pub fn installed(root: &Path) -> Result<Option<Installed>, String> {
+    match fs::read(root.join("active.json")) {
+        Ok(bytes) => {
+            let active: Installed =
+                serde_json::from_slice(&bytes).map_err(|_| "CloudCLI 安装记录损坏")?;
+            active.entry(root)?;
+            Ok(Some(active))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("无法读取 CloudCLI 安装记录：{e}")),
+    }
+}
+
+fn executable_paths(name: &str, home: &Path) -> Vec<PathBuf> {
+    let inherited = env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<_> = env::split_paths(&inherited)
+        .filter(|p| p.is_absolute())
+        .collect();
+    #[cfg(unix)]
+    dirs.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        home.join(".local/bin"),
+    ]);
+    #[cfg(windows)]
+    {
+        if let Some(program_files) = env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(program_files).join("nodejs"));
+        }
+        dirs.push(home.join("AppData/Roaming/npm"));
+    }
+    #[cfg(unix)]
+    {
+        for prefix in ["/opt/homebrew", "/usr/local"] {
+            dirs.extend(
+                [22, 24, 26].map(|major| PathBuf::from(format!("{prefix}/opt/node@{major}/bin"))),
+            );
+        }
+        // A Finder-launched app does not inherit the Node path selected by nvm.
+        let nvm = env::var_os("NVM_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".nvm"));
+        if let Ok(entries) = fs::read_dir(nvm.join("versions/node")) {
+            let mut versions: Vec<_> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let version = version_parts(name.to_str()?.strip_prefix('v')?)?;
+                    Some((version, entry.path().join("bin")))
+                })
+                .collect();
+            versions.sort_by(|a, b| b.0.cmp(&a.0));
+            dirs.extend(versions.into_iter().map(|(_, path)| path));
+        }
+    }
+    let name = if cfg!(windows) && name == "node" {
+        "node.exe"
+    } else {
+        name
+    };
+    let mut seen = std::collections::HashSet::new();
+    dirs.into_iter()
+        .map(|p| p.join(name))
+        .filter(|p| p.is_file() && seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())))
+        .collect()
+}
+
+pub fn executable(name: &str, home: &Path) -> Option<PathBuf> {
+    executable_paths(name, home).into_iter().next()
+}
+
+pub async fn external_version(mut command: Command) -> Option<String> {
+    command.arg("--version");
+    run(command, Duration::from_secs(4), "检测已有 CloudCLI")
+        .await
+        .ok()
+        .filter(|v| version_parts(v).is_some())
+}
+
+const MIN_NODE_MAJOR: u64 = 22;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    node_version: Option<String>,
+    problem: Option<String>,
+}
+
+impl RuntimeStatus {
+    fn problem(node_version: Option<String>, message: impl Into<String>) -> Self {
+        Self {
+            node_version,
+            problem: Some(message.into()),
+        }
+    }
+
+    fn into_error(self) -> String {
+        self.problem.unwrap_or_else(|| "Node.js 环境不可用".into())
+    }
+}
+
+async fn detected_node(home: &Path) -> Result<(PathBuf, String), RuntimeStatus> {
+    detected_node_from(executable_paths("node", home)).await
+}
+
+async fn detected_node_from(paths: Vec<PathBuf>) -> Result<(PathBuf, String), RuntimeStatus> {
+    let mut old = None;
+    for path in &paths {
+        let mut command = Command::new(path);
+        command.arg("--version");
+        if let Ok(version) = run(command, Duration::from_secs(3), "检测 Node.js").await {
+            if let Some(parts) = version_parts(version.trim_start_matches('v')) {
+                if parts[0] >= MIN_NODE_MAJOR {
+                    return Ok((path.clone(), version));
+                }
+                if old.is_none() {
+                    old = Some(version);
+                }
+            }
+        }
+    }
+    if let Some(version) = old {
+        return Err(RuntimeStatus::problem(
+            Some(version.clone()),
+            format!("当前 Node.js 为 {version}，需要 Node.js {MIN_NODE_MAJOR} 或更新版本。"),
+        ));
+    }
+    let message = if paths.is_empty() {
+        "未检测到 Node.js。"
+    } else {
+        "检测到 Node.js，但无法运行。"
+    };
+    Err(RuntimeStatus::problem(None, message))
+}
+
+fn command_for_node(node: &Path) -> Result<Command, String> {
+    let parent = node.parent().ok_or("Node.js 路径无效")?;
+    let mut command = Command::new(node);
+    let inherited = env::var_os("PATH").unwrap_or_default();
+    let path =
+        env::join_paths(std::iter::once(parent.to_owned()).chain(env::split_paths(&inherited)))
+            .map_err(|_| "系统 PATH 无效")?;
+    command.env("PATH", path);
+    Ok(command)
+}
+
+pub async fn node_command(home: &Path) -> Result<Command, String> {
+    let (node, _) = detected_node(home)
+        .await
+        .map_err(RuntimeStatus::into_error)?;
+    command_for_node(&node)
+}
+
+async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, String> {
+    let mut command = tokio::process::Command::from(command);
+    let result = tokio::time::timeout(
+        timeout,
+        command.stdin(Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| format!("{step}超时，请重试"))?
+    .map_err(|e| format!("{step}无法执行：{e}"))?;
+    if !result.status.success() {
+        let details = String::from_utf8_lossy(&result.stderr);
+        let excerpt: Vec<_> = details
+            .lines()
+            .filter(|line| line.contains("npm error code") || line.contains("Error:"))
+            .take(4)
+            .collect();
+        return Err(format!(
+            "{step}失败（{}）{}",
+            result.status,
+            excerpt.join(" ")
+        ));
+    }
+    Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+fn npm_command(node: &Path, home: &Path) -> Result<Command, String> {
+    let mut node_command = command_for_node(node)?;
+    if cfg!(windows) {
+        let cli = node
+            .with_file_name("node_modules")
+            .join("npm/bin/npm-cli.js");
+        if !cli.is_file() {
+            return Err("未检测到 npm。".into());
+        }
+        node_command.arg(cli);
+        return Ok(node_command);
+    }
+    let sibling = node.with_file_name("npm");
+    let npm = if sibling.is_file() {
+        Some(sibling)
+    } else {
+        executable("npm", home)
+    }
+    .ok_or("未检测到 npm。")?;
+    let mut command = Command::new(npm);
+    command.envs(
+        node_command
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key, value))),
+    );
+    Ok(command)
+}
+
+async fn installation_runtime(home: &Path) -> Result<(PathBuf, String), RuntimeStatus> {
+    installation_runtime_from(home, executable_paths("node", home)).await
+}
+
+async fn installation_runtime_from(
+    home: &Path,
+    paths: Vec<PathBuf>,
+) -> Result<(PathBuf, String), RuntimeStatus> {
+    let (node, version) = detected_node_from(paths).await?;
+    let mut npm = npm_command(&node, home)
+        .map_err(|message| RuntimeStatus::problem(Some(version.clone()), message))?;
+    npm.arg("--version");
+    if run(npm, Duration::from_secs(4), "检测 npm").await.is_err() {
+        return Err(RuntimeStatus::problem(
+            Some(version),
+            "检测到 npm，但无法运行。",
+        ));
+    }
+    Ok((node, version))
+}
+
+pub async fn runtime_status(home: &Path) -> RuntimeStatus {
+    match installation_runtime(home).await {
+        Ok((_, version)) => RuntimeStatus {
+            node_version: Some(version),
+            problem: None,
+        },
+        Err(status) => status,
+    }
+}
+
+/// A bounded progress projection; never includes raw subprocess output,
+/// registry URLs, environment values, private filesystem paths or credentials.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallProgress {
+    pub operation_id: String,
+    pub version: String,
+    pub phase: &'static str,
+    pub running: bool,
+    pub started_at: u64,
+    pub updated_at: u64,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub activity: Vec<InstallActivity>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallActivity {
+    pub at: u64,
+    pub kind: &'static str,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64
+}
+
+#[derive(Default, Clone)]
+pub struct InstallReporter(std::sync::Arc<std::sync::Mutex<Option<InstallProgress>>>);
+
+impl InstallReporter {
+    pub fn snapshot(&self) -> Option<InstallProgress> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn begin(&self, operation_id: String, version: String) {
+        let at = now_ms();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(InstallProgress {
+            operation_id, version, phase: "checking", running: true,
+            started_at: at, updated_at: at, received_bytes: 0,
+            total_bytes: None, activity: Vec::new(),
+        });
+        self.phase("checking");
+    }
+
+    pub fn phase(&self, phase: &'static str) {
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.phase = phase;
+            p.running = !matches!(phase, "complete" | "failed");
+            Self::append(p, phase);
+        }
+    }
+
+    fn append(p: &mut InstallProgress, kind: &'static str) {
+        p.updated_at = now_ms();
+        // Consecutive output of the same category is coalesced. No raw text.
+        if p.activity.last().is_some_and(|entry| entry.kind == kind) {
+            if let Some(entry) = p.activity.last_mut() { entry.at = p.updated_at; }
+            return;
+        }
+        p.activity.push(InstallActivity { at: p.updated_at, kind });
+        if p.activity.len() > 40 { p.activity.remove(0); }
+    }
+
+    fn download(&self, received: u64, total: Option<u64>) {
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.received_bytes = received;
+            p.total_bytes = total.filter(|n| *n >= received && *n > 0);
+            p.updated_at = now_ms();
+        }
+    }
+
+    fn observe(&self, bytes: &[u8]) {
+        let kind = classify_install_output(bytes);
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Self::append(p, kind);
+        }
+    }
+}
+
+// Never copy text from npm, a registry, or a lifecycle script into UI logs.
+// A recognized event category is only an observation, not a completed stage.
+fn classify_install_output(bytes: &[u8]) -> &'static str {
+    let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    if line.contains("npm error") || line.contains("npm err!") { "npmError" }
+    else if line.contains("node-gyp") || line.contains("prebuild-install") || line.contains("gyp info") { "nativeModules" }
+    else if line.contains("npm http fetch") || line.contains("npm http cache") { "fetching" }
+    else if line.contains("npm info run") || line.contains("postinstall") { "lifecycle" }
+    else { "processOutput" }
+}
+
+async fn run_install(
+    command: Command, timeout: Duration, reporter: &InstallReporter,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let mut command = tokio::process::Command::from(command);
+    command.stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::piped()).kill_on_drop(true);
+    // On Unix, stop the entire npm group on timeout, including native builds.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(|_| "无法启动 npm 安装进程")?;
+    #[cfg(unix)]
+    let process_group = child.id();
+    let mut stdout = child.stdout.take().ok_or("无法读取 npm 标准输出")?;
+    let mut stderr = child.stderr.take().ok_or("无法读取 npm 错误输出")?;
+    let output_reporter = reporter.clone();
+    let error_reporter = reporter.clone();
+    let mut read_stdout = tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buffer).await {
+            if n == 0 { break; }
+            output_reporter.observe(&buffer[..n]);
+        }
+    });
+    let mut read_stderr = tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buffer).await {
+            if n == 0 { break; }
+            error_reporter.observe(&buffer[..n]);
+        }
+    });
+    let result = tokio::time::timeout(timeout, async {
+        let status = child.wait().await?;
+        let _ = (&mut read_stdout).await;
+        let _ = (&mut read_stderr).await;
+        Ok::<_, std::io::Error>(status)
+    }).await;
+    // If a child has retained the pipes, never let its readers outlive the
+    // operation or write to a later operation's progress snapshot.
+    read_stdout.abort();
+    read_stderr.abort();
+    match result {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")),
+        Ok(Err(_)) => Err("无法确认 npm 安装结果，请重试。".into()),
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = process_group {
+                // SAFETY: pid was obtained from our own isolated child process.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+            }
+            let _ = child.kill().await;
+            Err("npm 安装超时，请检查网络与依赖下载后重试。".into())
+        }
+    }
+}
+
+async fn download(release: &Release, file: &mut fs::File, reporter: &InstallReporter) -> Result<(), String> {
+    let mut response = request(release.url(), Duration::from_secs(120)).await?;
+    let total = response.content_length();
+    reporter.download(0, total);
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "CloudCLI 下载中断，请重试")?
+    {
+        size += chunk.len();
+        if size > 256 * 1024 * 1024 {
+            return Err("CloudCLI 安装包超过下载大小上限".into());
+        }
+        hash.update(&chunk);
+        reporter.download(size as u64, total);
+        file.write_all(&chunk)
+            .map_err(|e| format!("保存安装包失败：{e}"))?;
+    }
+    reporter.phase("checksum");
+    if size == 0
+        || release.sha256.as_ref().is_some_and(|expected| {
+            hash.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                != *expected
+        })
+    {
+        return Err("CloudCLI 安装包完整性校验失败".into());
+    }
+    Ok(())
+}
+
+fn isolated_node(executable: &Path, probe_home: &Path) -> Result<Command, String> {
+    let node = command_for_node(executable)?;
+    let mut command = Command::new(node.get_program());
+    command
+        .env_clear()
+        .envs(
+            node.get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .env("HOME", probe_home)
+        .env("USERPROFILE", probe_home)
+        .env("APPDATA", probe_home)
+        .env("LOCALAPPDATA", probe_home)
+        .env("XDG_CONFIG_HOME", probe_home)
+        .env("XDG_DATA_HOME", probe_home)
+        .env("XDG_CACHE_HOME", probe_home)
+        .current_dir(probe_home);
+    if let Some(system_root) = env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    Ok(command)
+}
+
+async fn validate_candidate(
+    executable: &Path,
+    probe_home: &Path,
+    entry: &Path,
+    version: &str,
+) -> Result<(), String> {
+    let mut node = isolated_node(executable, probe_home)?;
+    node.arg(entry).arg("--version");
+    if run(node, Duration::from_secs(30), "验证 CloudCLI").await? != version {
+        return Err("CloudCLI 可执行版本与 OSS 版本不一致".into());
+    }
+
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(crate::error)?;
+    let port = socket.local_addr().map_err(crate::error)?.port();
+    drop(socket);
+    let target = crate::connection::normalize(&format!("http://127.0.0.1:{port}/"))?;
+    let mut node = isolated_node(executable, probe_home)?;
+    node.arg(entry)
+        .arg("start")
+        .env("HOST", "127.0.0.1")
+        .env("SERVER_PORT", port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = tokio::process::Command::from(node)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("候选 CloudCLI 无法启动：{e}"))?;
+    let result = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            if let Some(status) = child.try_wait().map_err(crate::error)? {
+                return Err(format!("候选 CloudCLI 未就绪即退出（{status}）"));
+            }
+            if let Ok(health) = crate::connection::probe(&target).await {
+                if health.version.as_deref() == Some(version)
+                    && health.runtime.as_deref() == Some("node")
+                {
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(4))
+                        .build()
+                        .map_err(crate::error)?;
+                    let guarded = client
+                        .get(
+                            target
+                                .join("api/providers/sessions/running")
+                                .map_err(crate::error)?,
+                        )
+                        .send()
+                        .await
+                        .map_err(|_| "无法验证候选 CloudCLI API")?;
+                    return if guarded.status() == reqwest::StatusCode::UNAUTHORIZED {
+                        Ok(())
+                    } else {
+                        Err("候选 CloudCLI API 未通过认证检查".into())
+                    };
+                }
+                return Err("候选 CloudCLI 运行版本或运行环境不符".into());
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    })
+    .await;
+    // Reap the isolated process before dropping its temporary home.
+    if child.try_wait().map_err(crate::error)?.is_none() {
+        child.kill().await.map_err(crate::error)?;
+    }
+    result.map_err(|_| "候选 CloudCLI 未在隔离环境中就绪，请检查 Node.js 和安装环境")?
+}
+
+pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, reporter: &InstallReporter) -> Result<Installed, String> {
+    fs::create_dir_all(root).map_err(crate::error)?;
+    // A second desktop process must not race activation.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("install.lock"))
+        .map_err(crate::error)?;
+    lock.try_lock()
+        .map_err(|_| "另一个灵妙窗口正在安装 CloudCLI，请稍后重试")?;
+    let release = latest().await?;
+    if release.version != expected {
+        return Err("OSS 正式版本已变化，请重新检查后安装".into());
+    }
+    if let Some(active) = installed(root)? {
+        if version_parts(&active.version) >= version_parts(&release.version) {
+            return Ok(active);
+        }
+    }
+    let (node, _) = installation_runtime(home)
+        .await
+        .map_err(RuntimeStatus::into_error)?;
+    let mut npm = npm_command(&node, home)?;
+    let mut archive = tempfile::Builder::new()
+        .suffix(".tgz")
+        .tempfile_in(root)
+        .map_err(crate::error)?;
+    reporter.phase("downloading");
+    download(&release, archive.as_file_mut(), reporter).await?;
+    let stage = tempfile::Builder::new()
+        .prefix("package-")
+        .tempdir_in(root)
+        .map_err(crate::error)?;
+    npm.args(["install", "--global", "--prefix"])
+        .arg(stage.path())
+        .args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"])
+        .arg(archive.path())
+        .current_dir(stage.path());
+    reporter.phase("dependencies");
+    run_install(npm, Duration::from_secs(600), reporter).await?;
+    reporter.phase("verifying");
+    let entry = verify_package(stage.path(), &release.version)?;
+    let probe_home = tempfile::tempdir_in(root).map_err(crate::error)?;
+    validate_candidate(&node, probe_home.path(), &entry, &release.version).await?;
+    reporter.phase("activating");
+    let active = Installed {
+        version: release.version,
+        directory: stage
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let mut record = tempfile::NamedTempFile::new_in(root).map_err(crate::error)?;
+    serde_json::to_writer(&mut record, &active).map_err(crate::error)?;
+    record.as_file().sync_all().map_err(crate::error)?;
+    // Keep the verified directory before publishing the pointer. An interrupted
+    // activation can only leave an unused directory, never a broken active path.
+    let directory = stage.keep();
+    if let Err(e) = record.persist(root.join("active.json")) {
+        let _ = fs::remove_dir_all(directory);
+        return Err(format!("保存 CloudCLI 版本失败：{e}"));
+    }
+    Ok(active)
+}
+
+#[cfg(test)]
+async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, String> {
+    let reporter = InstallReporter::default();
+    reporter.begin("test".into(), expected.into());
+    install_with_progress(root, home, expected, &reporter).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn progress_is_bounded_and_never_contains_subprocess_text() {
+        let reporter = super::InstallReporter::default();
+        reporter.begin("op1".into(), "1.37.12.1".into());
+        reporter.phase("downloading");
+        reporter.download(8, Some(10));
+        assert_eq!(reporter.snapshot().unwrap().total_bytes, Some(10));
+        reporter.download(11, Some(10));
+        assert_eq!(reporter.snapshot().unwrap().total_bytes, None);
+        reporter.phase("dependencies");
+        for _ in 0..100 {
+            reporter.observe(b"npm http fetch https://private:secret@registry/");
+            reporter.observe(b"npm info run private-script with secret token");
+        }
+        reporter.phase("failed");
+        let p = reporter.snapshot().unwrap();
+        assert!(!p.running);
+        assert_eq!(p.phase, "failed");
+        assert!(p.activity.len() <= 40);
+        assert!(!serde_json::to_string(&p).unwrap().contains("secret"));
+    }
+
+    use super::*;
+    use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn distinguishes_missing_old_and_ready_node_installations() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn fixture(root: &Path, name: &str, result: &str) -> PathBuf {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{result}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        tauri::async_runtime::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let missing = detected_node_from(vec![]).await.unwrap_err();
+            assert!(missing.problem.unwrap().contains("未检测到 Node.js"));
+
+            let old = fixture(root, "old-node", "echo v20.19.0");
+            let outdated = detected_node_from(vec![old.clone()]).await.unwrap_err();
+            assert_eq!(outdated.node_version.as_deref(), Some("v20.19.0"));
+
+            let current = fixture(root, "node", "echo v22.12.0");
+            fixture(root, "npm", "exit 1");
+            let broken_npm = installation_runtime_from(root, vec![old.clone(), current.clone()])
+                .await
+                .unwrap_err();
+            assert!(broken_npm
+                .problem
+                .unwrap()
+                .contains("检测到 npm，但无法运行"));
+
+            fixture(root, "npm", "echo 10.9.0");
+            let (node, version) = installation_runtime_from(root, vec![old, current.clone()])
+                .await
+                .unwrap();
+            assert_eq!(node, current);
+            assert_eq!(version, "v22.12.0");
+        });
+    }
+
+    #[test]
+    fn selects_only_stable_pinned_oss_package() {
+        let legacy = json!({"name": PACKAGE, "latest":"1.37.8.10",
+            "latestUrl":"https://registry.npmjs.org/example"});
+        let release = select(&legacy).unwrap();
+        assert_eq!(
+            release.url(),
+            format!("{OSS}/cloudcli-ai-cloudcli-1.37.8.10.tgz")
+        );
+        assert!(version_parts(&release.version) > version_parts("1.37.8.2"));
+        for version in ["../1.2.3", "1.2.3-beta", "1.2.3.4.5", "+1.2.3"] {
+            assert!(select(&json!({"name":PACKAGE,"latest":version})).is_err());
+        }
+
+        let candidate = json!({"component":"cloudcli-package","version":"1.37.9.1",
+            "artifact":{"url":"https://example.com/other.tgz","sha256":"a".repeat(64)}});
+        let index = json!({"schemaVersion":2,"product":PACKAGE,"channels":{
+            "stable":{"latest":candidate},"preview":{"latest":{"version":"9.9.9"}}
+        }});
+        assert_eq!(select(&index).unwrap().sha256, Some("a".repeat(64)));
+        let mut index = index;
+        index["channels"]["stable"]["latest"]["channel"] = json!("preview");
+        assert!(select(&index).is_err());
+    }
+
+    #[test]
+    #[ignore = "downloads the current OSS release and installs its dependencies in a temporary directory"]
+    fn oss_install_smoke() {
+        tauri::async_runtime::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let version = latest().await.unwrap().version;
+            let active = install(root.path(), home.path(), &version).await.unwrap();
+            assert_eq!(active.version, version);
+            assert!(active.entry(root.path()).unwrap().is_file());
+            assert!(install(root.path(), home.path(), "0.0.0").await.is_err());
+            let after = installed(root.path()).unwrap().unwrap();
+            assert_eq!(after.directory, active.directory);
+            assert!(home.path().read_dir().unwrap().next().is_none());
+        });
+    }
+
+    #[test]
+    fn rejects_invalid_activation_paths() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(installed(root.path()).unwrap().is_none());
+        let record = Installed {
+            version: "1.37.8.10".into(),
+            directory: "package-../escape".into(),
+        };
+        fs::write(
+            root.path().join("active.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(installed(root.path()).is_err());
+    }
+}

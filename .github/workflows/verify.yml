@@ -1,0 +1,27 @@
+name: Verify Lingmiao preview
+on:
+  pull_request:
+    paths:
+      - 'apps/**'
+      - 'tests/**'
+      - '.github/workflows/verify.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test tests/*.test.cjs
+      - run: node --check apps/desktop/ui/main.js
+      - run: find apps/dingtalk -name '*.js' -print0 | xargs -0 -n1 node --check
+  macos-native:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml

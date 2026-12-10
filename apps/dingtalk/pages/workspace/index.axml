@@ -1,0 +1,1 @@
+<web-view a:if="{{url}}" src="{{url}}"/><view a:else class="empty"><view>{{error||'正在加载连接…'}}</view><button onTap="back">返回连接列表</button></view>

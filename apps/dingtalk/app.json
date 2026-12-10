@@ -1,0 +1,11 @@
+{
+  "pages": [
+    "pages/connections/index",
+    "pages/workspace/index"
+  ],
+  "window": {
+    "defaultTitle": "灵妙",
+    "titleBarColor": "#ffffff",
+    "backgroundColor": "#f6f7f9"
+  }
+}

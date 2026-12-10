@@ -1,0 +1,575 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod connection;
+mod release;
+use connection::{normalize, probe, is_loopback, Health};
+use serde::Serialize;
+use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
+use tauri::{AppHandle, Manager, LogicalPosition, LogicalSize, Webview, WebviewUrl, Window, WindowEvent};
+use tauri::webview::{WebviewBuilder, NewWindowResponse};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use url::Url;
+
+const BAR: f64 = 40.0;
+const SWITCHER_HEIGHT: f64 = 258.0;
+const WORKSPACE_LIMIT: usize = 4;
+const SHELL: &str = "shell";
+#[derive(Clone)]
+struct Workspace { url: Url, label: String }
+
+#[derive(Clone, Default)]
+struct Layout {
+    active: Option<String>,
+    panel: bool,
+    switcher: bool,
+    workspaces: Vec<Workspace>,
+}
+
+impl Layout {
+    fn remember(&mut self, url: Url, label: String) -> Vec<Workspace> {
+        let (mut retired, mut retained): (Vec<_>, Vec<_>) = self.workspaces.drain(..)
+            .filter(|workspace| workspace.label != label)
+            .partition(|workspace| workspace.url == url);
+        retained.push(Workspace { url, label });
+        if retained.len() > WORKSPACE_LIMIT {
+            retired.push(retained.remove(0));
+        }
+        self.workspaces = retained;
+        retired
+    }
+}
+#[derive(Default)]
+struct Host {
+    layout: Mutex<Layout>,
+    gate: tokio::sync::Mutex<()>,
+    install: tokio::sync::Mutex<()>,
+    install_progress: release::InstallReporter,
+    next: AtomicU64,
+}
+fn trusted(view: &Webview) -> Result<(), String> {
+    if view.label() != SHELL { return Err("宿主操作仅允许本地控制页面".into()); }
+    Ok(())
+}
+fn error(e: impl std::fmt::Display) -> String { e.to_string() }
+fn dimensions(window: &Window) -> tauri::Result<LogicalSize<f64>> {
+    Ok(window.inner_size()?.to_logical::<f64>(window.scale_factor()?))
+}
+fn layout(window: &Window, app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<Host>();
+    // Copy state before calling native methods: resize events may re-enter.
+    let (active, panel, switcher) = {
+        let state = state.layout.lock().expect("layout");
+        (state.active.clone(), state.panel, state.switcher)
+    };
+    let size = dimensions(window)?;
+    let expanded = panel || active.is_none();
+    let shell_height = if expanded { size.height } else if switcher { SWITCHER_HEIGHT } else { BAR };
+    let shell_height = shell_height.clamp(1.0, size.height.max(1.0));
+    if let Some(shell) = app.get_webview(SHELL) {
+        shell.set_position(LogicalPosition::new(0.0, 0.0))?;
+        shell.set_size(LogicalSize::new(size.width.max(1.0), shell_height))?;
+    }
+    if let Some(view) = active.and_then(|id| app.get_webview(&id)) {
+        if expanded { view.hide()?; }
+        else {
+            view.set_position(LogicalPosition::new(0.0, shell_height))?;
+            view.set_size(LogicalSize::new(size.width.max(1.0), (size.height-shell_height).max(1.0)))?;
+            view.show()?;
+        }
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn health(webview: Webview, url: String) -> Result<Health, String> {
+    trusted(&webview)?;
+    probe(&normalize(&url)?).await
+}
+#[tauri::command]
+async fn check_connection(webview: Webview, url: String) -> Result<connection::ConnectionCheck, String> {
+    trusted(&webview)?;
+    connection::check(&normalize(&url)?).await
+}
+
+#[tauri::command]
+async fn connect(
+    webview: Webview,
+    app: AppHandle,
+    url: String,
+    credentials: Option<connection::Credentials>,
+    reload: Option<bool>,
+) -> Result<(), String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    let target = normalize(&url)?;
+    let window = app.get_window("main").ok_or("窗口不存在")?;
+    if credentials.is_none() && !reload.unwrap_or(false) {
+        let cached = state.layout.lock().map_err(error)?.workspaces.iter()
+            .find(|workspace| workspace.url == target)
+            .map(|workspace| workspace.label.clone());
+        if let Some(view) = cached.and_then(|label| app.get_webview(&label)) {
+            return activate_workspace(&window, &app, target, &view);
+        }
+    }
+    probe(&target).await?;
+    let token = match credentials {
+        Some(credentials) => Some(connection::login(&target, credentials).await?),
+        None => None,
+    };
+    let origin = target.origin();
+    let size = dimensions(&window).map_err(error)?;
+    let id = format!("workspace-{}", state.next.fetch_add(1, Ordering::Relaxed));
+    // Workspace receives no capabilities and is never given native command access.
+    // A login handoff is bound to the requested origin and installed before CloudCLI starts.
+    let script = if let Some(token) = token {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(error)?.as_nanos();
+        Some(connection::session_script(&target, &token, &format!("{id}-{nonce}")))
+    } else {
+        None
+    };
+    let mut builder = WebviewBuilder::new(&id, WebviewUrl::External(target.clone()))
+        .on_navigation(move |url| url.origin() == origin)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .disable_drag_drop_handler()
+        .enable_clipboard_access();
+    if let Some(script) = script {
+        builder = builder.initialization_script(script);
+    }
+    let view = window.add_child(builder, LogicalPosition::new(0.0, BAR),
+        LogicalSize::new(size.width.max(1.0), (size.height-BAR).max(1.0))).map_err(error)?;
+    if let Err(err) = activate_workspace(&window, &app, target, &view) {
+        let _ = view.close();
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview) -> Result<(), String> {
+    let state = app.state::<Host>();
+    let previous = state.layout.lock().map_err(error)?.clone();
+    let label = view.label().to_owned();
+    if let Some(old) = previous.active.as_deref().filter(|id| *id != label)
+        .and_then(|id| app.get_webview(id))
+    {
+        old.hide().map_err(error)?;
+    }
+    let retired = {
+        let mut state = state.layout.lock().map_err(error)?;
+        state.active = Some(label.clone());
+        state.panel = false;
+        state.switcher = false;
+        state.remember(url, label)
+    };
+    if let Err(err) = layout(window, app) {
+        let _ = view.hide();
+        *state.layout.lock().map_err(error)? = previous;
+        let _ = layout(window, app);
+        return Err(error(err));
+    }
+    for workspace in retired {
+        if let Some(old) = app.get_webview(&workspace.label) {
+            if let Err(err) = old.close() {
+                eprintln!("Unable to close cached workspace: {err}");
+            }
+        }
+    }
+    let _ = view.set_focus();
+    Ok(())
+}
+
+#[derive(Clone, Copy, serde::Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Appearance { Dark, Light, System }
+
+#[derive(serde::Deserialize, Serialize)]
+struct WorkspaceTheme {
+    mode: Appearance,
+    dark: bool,
+}
+
+#[tauri::command]
+async fn workspace_theme(
+    webview: Webview,
+    app: AppHandle,
+    desired: Option<Appearance>,
+) -> Result<Option<WorkspaceTheme>, String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let active = {
+        let layout = state.layout.lock().map_err(error)?;
+        layout.workspaces.iter()
+            .find(|workspace| Some(&workspace.label) == layout.active.as_ref())
+            .cloned()
+    };
+    let Some(workspace) = active else { return Ok(None); };
+    let Some(view) = app.get_webview(&workspace.label) else { return Ok(None); };
+    let parameters = serde_json::json!({
+        "origin": workspace.url.origin().ascii_serialization(),
+        "path": workspace.url.path(),
+        "desired": desired,
+    });
+    let script = format!("({})({parameters})", include_str!("workspace_theme.js").trim());
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let sender = Mutex::new(Some(sender));
+    view.eval_with_callback(script, move |result| {
+        if let Ok(mut sender) = sender.lock() {
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(result);
+            }
+        }
+    }).map_err(error)?;
+
+    let Ok(Ok(response)) = tokio::time::timeout(Duration::from_secs(1), receiver).await else {
+        return Ok(None);
+    };
+    if state.layout.lock().map_err(error)?.active.as_ref() != Some(&workspace.label) {
+        return Ok(None);
+    }
+    Ok(serde_json::from_str::<WorkspaceTheme>(&response).ok())
+}
+
+#[tauri::command]
+async fn switcher(webview: Webview, app: AppHandle, open: bool) -> Result<(), String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    state.layout.lock().map_err(error)?.switcher = open;
+    let window = app.get_window("main").ok_or("窗口不存在")?;
+    layout(&window, &app).map_err(error)?;
+    webview.set_focus().map_err(error)
+}
+
+#[tauri::command]
+async fn panel(webview: Webview, app: AppHandle, open: bool) -> Result<(), String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    let active = {
+        let mut layout = state.layout.lock().map_err(error)?;
+        layout.panel = open;
+        layout.switcher = false;
+        layout.active.clone()
+    };
+    let window = app.get_window("main").ok_or("窗口不存在")?;
+    layout(&window, &app).map_err(error)?;
+    if open {
+        webview.set_focus().map_err(error)?;
+    } else if let Some(workspace) = active.and_then(|id| app.get_webview(&id)) {
+        workspace.set_focus().map_err(error)?;
+    }
+    Ok(())
+}
+fn local_candidates(app: &AppHandle) -> Vec<Url> {
+    let mut raw = Vec::new();
+    if let Ok(url) = std::env::var("CLOUDCLI_LOCAL_SERVER_URL") { raw.push(url); }
+    if let Ok(home) = app.path().home_dir() {
+        let marker = home.join(".cloudcli").join("local-server.json");
+        if std::fs::metadata(&marker).map(|m| m.len() < 65536).unwrap_or(false) {
+            if let Ok(bytes) = std::fs::read(marker) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(u) = v["url"].as_str() { raw.push(u.to_string()); }
+                    if let Some(p) = v["port"].as_u64().filter(|p| *p > 0 && *p <= 65535) {
+                        raw.push(format!("http://127.0.0.1:{p}/"));
+                    }
+                }
+            }
+        }
+    }
+    raw.push("http://127.0.0.1:3001/".into());
+    let mut result = Vec::new();
+    for u in raw.into_iter().filter_map(|u| normalize(&u).ok()).filter(is_loopback) {
+        if !result.contains(&u) { result.push(u); }
+    }
+    result
+}
+#[derive(Serialize)]
+struct Local { url: String, health: Health }
+async fn discover_impl(app: &AppHandle) -> Option<Local> {
+    for url in local_candidates(app) {
+        if let Ok(health) = probe(&url).await {
+            return Some(Local { url: url.to_string(), health });
+        }
+    }
+    None
+}
+#[tauri::command]
+async fn discover(webview: Webview, app: AppHandle) -> Result<Option<Local>, String> {
+    trusted(&webview)?;
+    discover_impl(&app).await.map(Some).ok_or_else(|| "未发现本地 CloudCLI".into())
+}
+fn install_root(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_local_data_dir().map_err(error)?.join("cloudcli"))
+}
+
+async fn external_launcher(home: &Path) -> Result<Option<Command>, String> {
+    if let Some(raw) = std::env::var_os("CLOUDCLI_BIN") {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() && path.is_file() {
+            return Ok(Some(Command::new(path)));
+        }
+        return Err("CLOUDCLI_BIN 必须是有效的绝对路径".into());
+    }
+    if cfg!(windows) {
+        if let Some(shim) = release::executable("cloudcli.cmd", home) {
+            let entry = shim.with_file_name("node_modules/@cloudcli-ai/cloudcli/dist-server/server/modules/cli/cli.js");
+            if entry.is_file() {
+                let mut command = release::node_command(home).await?;
+                command.arg(entry);
+                return Ok(Some(command));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(path) = release::executable("cloudcli", home) else { return Ok(None); };
+    let mut command = Command::new(path);
+    if let Ok(node) = release::node_command(home).await {
+        command.envs(node.get_envs().filter_map(|(key, value)| value.map(|value| (key, value))));
+    }
+    Ok(Some(command))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudcliStatus {
+    installed_version: Option<String>,
+    external_detected: bool,
+    external_version: Option<String>,
+    running: Option<Local>,
+    runtime: release::RuntimeStatus,
+}
+
+#[tauri::command]
+async fn cloudcli_status(webview: Webview, app: AppHandle) -> Result<CloudcliStatus, String> {
+    trusted(&webview)?;
+    let home = app.path().home_dir().map_err(error)?;
+    let installed = release::installed(&install_root(&app)?)?;
+    let external = if installed.is_none() { external_launcher(&home).await.ok().flatten() } else { None };
+    let external_detected = external.is_some();
+    let external_version = match external {
+        Some(command) => release::external_version(command).await,
+        None => None,
+    };
+    let runtime = release::runtime_status(&home).await;
+    let running = discover_impl(&app).await;
+    Ok(CloudcliStatus {
+        external_detected,
+        external_version,
+        installed_version: installed.map(|active| active.version),
+        running,
+        runtime,
+    })
+}
+
+#[tauri::command]
+fn open_node_download(webview: Webview) -> Result<(), String> {
+    trusted(&webview)?;
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(target_os = "windows")]
+    let opener = "explorer.exe";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let opener = "xdg-open";
+    Command::new(opener).arg("https://nodejs.org/en/download")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map(|_| ()).map_err(|_| "无法打开浏览器，请访问 nodejs.org/en/download".into())
+}
+
+#[tauri::command]
+async fn cloudcli_latest(webview: Webview) -> Result<release::Release, String> {
+    trusted(&webview)?;
+    release::latest().await
+}
+
+#[tauri::command]
+async fn cloudcli_install(webview: Webview, app: AppHandle, version: String) -> Result<String, String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _guard = state.install.try_lock().map_err(|_| "CloudCLI 正在安装，请稍候")?;
+    let root = install_root(&app)?;
+    let home = app.path().home_dir().map_err(error)?;
+    state.install_progress.begin(
+        format!("cloudcli-install-{}", state.next.fetch_add(1, Ordering::Relaxed)),
+        version.clone(),
+    );
+    let result = release::install_with_progress(&root, &home, &version, &state.install_progress).await;
+    state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
+    result.map(|active| active.version)
+}
+
+#[tauri::command]
+fn cloudcli_install_progress(webview: Webview, app: AppHandle) -> Result<Option<release::InstallProgress>, String> {
+    trusted(&webview)?;
+    Ok(app.state::<Host>().install_progress.snapshot())
+}
+
+fn spawn_background(mut command: Command) -> std::io::Result<tokio::process::Child> {
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The child must leave the app's session before executing CloudCLI.
+        // This hook runs between fork and exec, using only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    tokio::process::Command::from(command).spawn()
+}
+
+#[tauri::command]
+async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> {
+    trusted(&webview)?;
+    if let Some(found) = discover_impl(&app).await {
+        return Ok(found);
+    }
+    let root = install_root(&app)?;
+    std::fs::create_dir_all(&root).map_err(error)?;
+    let gate = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(root.join("start.lock")).map_err(error)?;
+    gate.try_lock().map_err(|_| "另一个窗口正在启动 CloudCLI，请稍后重新发现")?;
+    if let Some(found) = discover_impl(&app).await {
+        return Ok(found);
+    }
+
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 3001))
+        .map_err(|_| "3001 端口已被占用，且不是已识别的 CloudCLI；请手动启动或连接".to_string())?;
+    let home = app.path().home_dir().map_err(error)?;
+    let mut command = if std::env::var_os("CLOUDCLI_BIN").is_some() {
+        external_launcher(&home).await?.ok_or("未找到 CLOUDCLI_BIN")?
+    } else if let Some(active) = release::installed(&root)? {
+        let mut command = release::node_command(&home).await?;
+        command.arg(active.entry(&root)?);
+        command
+    } else {
+        external_launcher(&home).await?.ok_or("未检测到 CloudCLI，请先从灵妙 OSS 安装")?
+    };
+    command.arg("start").env("HOST", "127.0.0.1").env("SERVER_PORT", "3001").env("PORT", "3001")
+        .current_dir(home);
+    let target = normalize("http://127.0.0.1:3001/")?;
+    drop(socket);
+    // Keep the handle only for the readiness check. Dropping it leaves CloudCLI running.
+    let mut child = spawn_background(command)
+        .map_err(|_| "无法启动 CloudCLI，请检查 Node.js 和安装状态".to_string())?;
+    for _ in 0..30 {
+        if child.try_wait().map_err(error)?.is_some() {
+            return Err("CloudCLI 启动进程退出，请在终端检查安装和运行环境".into());
+        }
+        if let Ok(health) = probe(&target).await {
+            return Ok(Local { url: target.to_string(), health });
+        }
+        tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+    Err("CloudCLI 尚未就绪，服务会在后台继续启动，请稍后重新发现".into())
+}
+
+fn main() {
+    tauri::Builder::default().manage(Host::default())
+        .invoke_handler(tauri::generate_handler![health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress])
+        .setup(|app| {
+            let window = tauri::window::WindowBuilder::new(app, "main")
+                .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
+            #[cfg(target_os = "macos")]
+            let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+            let window = window.build()?;
+            let size = dimensions(&window)?;
+            let builder = WebviewBuilder::new(SHELL, WebviewUrl::App("index.html".into()))
+                .on_navigation(|url| url.scheme() == "tauri" ||
+                    ((url.scheme() == "http" || url.scheme() == "https") && url.host_str() == Some("tauri.localhost")))
+                .on_new_window(|_, _| NewWindowResponse::Deny);
+            window.add_child(builder, LogicalPosition::new(0.0, 0.0), size)?;
+            let handle = app.handle().clone();
+            let w = window.clone();
+            window.on_window_event(move |event| match event {
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Err(e) = layout(&w, &handle) { eprintln!("layout: {e}"); }
+                }
+                WindowEvent::CloseRequested { api, .. } => { api.prevent_close(); let _ = w.hide(); }
+                _ => {}
+            });
+            let show = MenuItem::with_id(app, "show", "显示灵妙", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出灵妙", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let mut rgba = Vec::with_capacity(16*16*4);
+            for y in 0..16 { for x in 0..16 {
+                let visible = (3..13).contains(&x) && (3..13).contains(&y);
+                rgba.extend_from_slice(&[35, 99, 215, if visible {255} else {0}]);
+            }}
+            TrayIconBuilder::new().icon(tauri::image::Image::new_owned(rgba, 16, 16))
+                .menu(&menu).tooltip("灵妙")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => { if let Some(w) = app.get_window("main") { let _ = w.show(); let _ = w.set_focus(); } }
+                    "quit" => app.exit(0),
+                    _ => {}
+                }).build(app)?;
+            Ok(())
+        }).run(tauri::generate_context!()).expect("error running Lingmiao");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_service_survives_launcher_exit() {
+        const PID_FILE: &str = "LINGMIAO_TEST_BACKGROUND_PID_FILE";
+        const TEST_NAME: &str = "tests::background_service_survives_launcher_exit";
+
+        if let Some(path) = std::env::var_os(PID_FILE) {
+            tauri::async_runtime::block_on(async {
+                let mut command = Command::new("/bin/sleep");
+                command.arg("20");
+                let child = spawn_background(command).unwrap();
+                std::fs::write(path, child.id().unwrap().to_string()).unwrap();
+            });
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("service.pid");
+        let launcher = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME])
+            .env(PID_FILE, &pid_file)
+            .output()
+            .unwrap();
+        assert!(launcher.status.success(), "{:?}", launcher);
+        let pid: libc::pid_t = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        // The launcher has already exited. The only process signalled here is our test child.
+        assert!(pid > 0);
+        let session = unsafe { libc::getsid(pid) };
+        let stopped = unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(session, pid, "background service must have its own live session");
+        assert_eq!(stopped, 0, "background service must outlive its launcher");
+    }
+    #[test]
+    fn keeps_recent_workspaces_and_replaces_reauthenticated_views() {
+        let mut layout = Layout::default();
+        let target = |number| normalize(&format!("https://machine-{number}.example/")).unwrap();
+        for number in 0..WORKSPACE_LIMIT {
+            assert!(layout.remember(target(number), number.to_string()).is_empty());
+        }
+        assert!(layout.remember(target(0), "0".into()).is_empty());
+        let retired = layout.remember(target(WORKSPACE_LIMIT), "new-machine".into());
+        assert_eq!(retired.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["1"]);
+
+        let retired = layout.remember(target(0), "signed-in-again".into());
+        assert_eq!(retired.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["0"]);
+        assert_eq!(layout.workspaces.last().unwrap().label, "signed-in-again");
+        assert_eq!(layout.workspaces.len(), WORKSPACE_LIMIT);
+    }
+
+}

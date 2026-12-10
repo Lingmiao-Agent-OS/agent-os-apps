@@ -1,0 +1,80 @@
+name: Build Lingmiao macOS preview
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - '.github/workflows/build-macos-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Verify source, architecture and native tests
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --test tests/*.test.cjs
+          node --check apps/desktop/ui/main.js
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Build native Tauri app and DMG
+        working-directory: apps/desktop
+        env:
+          CI: 'true'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/apps/desktop/src-tauri/target
+        run: |
+          set -euo pipefail
+          npx --yes @tauri-apps/cli@2.13.0 build --target aarch64-apple-darwin --bundles app,dmg --config '{"bundle":{"active":true}}' -- --locked
+      - name: Verify and prepare immutable preview artifact
+        run: |
+          set -euo pipefail
+          bundle=apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle
+          app="$(find "$bundle/macos" -maxdepth 1 -name '*.app' -type d -print -quit)"
+          dmg="$(find "$bundle/dmg" -maxdepth 1 -name '*.dmg' -type f -print -quit)"
+          test -n "$app" && test -d "$app"
+          test -n "$dmg" && test -s "$dmg"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          test "$version" = "$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          lipo "$app/Contents/MacOS/$executable" -verify_arch arm64
+          test "$(lipo -archs "$app/Contents/MacOS/$executable")" = arm64
+          hdiutil verify "$dmg"
+          mkdir -p preview-artifacts
+          name="lingmiao_${version}_aarch64_${GITHUB_SHA:0:12}.dmg"
+          cp "$dmg" "preview-artifacts/$name"
+          (
+            cd preview-artifacts
+            shasum -a 256 "$name" > SHA256SUMS.txt
+            printf '%s\n' "Version: $version" "Source: $GITHUB_SHA" 'Architecture: arm64 (aarch64-apple-darwin)' 'Preview build; Developer ID signing and notarization not performed by this workflow.' > build-info.txt
+            cat SHA256SUMS.txt
+            stat -f '%z bytes' "$name"
+          )
+          {
+            echo '### Lingmiao macOS ARM64 preview'
+            echo "Version: $version"
+            echo "Source: $GITHUB_SHA"
+            echo 'Developer ID signing and notarization are not performed.'
+            echo 'Download the DMG and its SHA-256 file from the workflow artifacts.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lingmiao-macos-arm64-${{ github.sha }}
+          path: preview-artifacts/
+          if-no-files-found: error
+          retention-days: 30

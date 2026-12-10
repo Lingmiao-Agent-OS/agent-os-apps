@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>灵妙</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="main.js"></script>
+</head>
+<body>
+<header class="bar" data-tauri-drag-region="deep">
+  <strong class="brand">灵妙</strong>
+  <button id="current" class="connection" aria-controls="quick-switcher" aria-expanded="false"><span id="currentName">选择工作环境</span><span aria-hidden="true">▾</span></button>
+  <div class="bar-actions">
+    <span class="connection-status"><span id="dot"></span><span id="status" role="status">未连接</span></span>
+    <button id="settings" aria-label="灵妙设置" aria-controls="panel">设置</button>
+  </div>
+</header>
+<section id="quick-switcher" aria-label="切换工作区" hidden>
+  <div id="quick-connections" class="quick-connections"></div>
+  <p id="quick-notice" class="detail" role="status"></p>
+  <button id="manage-connections" class="manage-connections">管理连接</button>
+</section>
+<main id="panel">
+  <div class="content">
+    <div class="row page-heading">
+      <div><h1 id="heading" tabindex="-1">选择你的工作环境</h1><p id="intro" class="muted">连接本机或远程 CloudCLI，继续已有项目和会话。</p></div>
+      <button id="back" hidden>返回工作区</button>
+    </div>
+    <div id="notice" role="status"></div>
+    <section class="card" id="preferences" hidden>
+      <h2 id="appearance-heading">外观</h2>
+      <div class="theme-picker" role="radiogroup" aria-labelledby="appearance-heading">
+        <label class="theme-option"><input type="radio" name="theme" value="system"><span><i class="theme-icon monitor" aria-hidden="true"></i>跟随系统</span></label>
+        <label class="theme-option"><input type="radio" name="theme" value="light"><span><i class="theme-icon sun" aria-hidden="true">☼</i>浅色</span></label>
+        <label class="theme-option"><input type="radio" name="theme" value="dark"><span><i class="theme-icon moon" aria-hidden="true"></i>深色</span></label>
+      </div>
+    </section>
+    <section class="card">
+      <div class="row card-heading"><h2>本地 CloudCLI</h2><button id="checkRelease">检查正式版</button></div>
+      <div class="version-grid">
+        <div><span class="version-label">本机安装</span><p id="installedVersion">正在检查</p></div>
+        <div><span class="version-label">本机运行</span><p id="runningVersion">正在检查</p></div>
+      </div>
+      <p class="service-note">CloudCLI 在后台独立运行，退出灵妙后仍可连接。</p>
+      <div id="runtime-guide" class="runtime-guide" hidden>
+        <strong>安装或更新需要 Node.js 和 npm</strong>
+        <p id="runtime-problem" class="detail" role="status"></p>
+        <p class="detail">从官网安装 Node.js 22 或更新版本的 LTS（含 npm），完成后回来重新检测。</p>
+        <div class="row actions"><button id="get-node">打开 Node.js 官网</button><button id="recheck-runtime">重新检测</button></div>
+      </div>
+      <p id="releaseInfo" role="status" class="detail"></p>
+      <section id="install-progress" class="install-progress" aria-label="安装进度" hidden>
+        <div class="row"><strong id="install-phase" role="status"></strong><span id="install-elapsed" class="muted"></span></div>
+        <progress id="install-bar" max="100" aria-label="当前阶段进度"></progress>
+        <p id="install-detail" class="detail"></p>
+        <details><summary>实时安装活动</summary><pre id="install-log"></pre></details>
+      </section>
+      <div class="row actions service-actions">
+        <button id="discover">发现本机服务</button><button id="start" class="primary">启动本机</button>
+        <button id="installRelease" class="primary" hidden>安装 CloudCLI</button>
+      </div>
+    </section>
+    <section class="card">
+      <div class="row card-heading"><h2>连接</h2><button id="new">＋ 添加连接</button></div>
+      <div id="connections"></div>
+    </section>
+    <div class="row footer" id="client-actions" hidden><span id="app-version">灵妙 · 开发预览</span><button id="reconnect">重新连接当前实例</button></div>
+  </div>
+</main>
+<dialog id="connection-dialog" aria-labelledby="connection-title">
+  <form id="editor">
+    <h2 id="connection-title">添加连接</h2>
+    <p class="muted">填写目标机器上 CloudCLI 的访问地址。</p>
+    <label>连接名称<input id="name" maxlength="60" required placeholder="例如：开发服务器" autofocus></label>
+    <label>服务地址<input id="url" maxlength="2048" required placeholder="https://cloudcli.example.com/" autocomplete="off" inputmode="url"></label>
+    <fieldset class="login-fields">
+      <legend>CloudCLI 账号登录</legend>
+      <label>用户名<input id="username" maxlength="256" autocomplete="username" spellcheck="false" placeholder="目标机上的用户名"></label>
+      <label>密码<input id="password" type="password" maxlength="4096" autocomplete="off" placeholder="目标机上的密码"></label>
+    </fieldset>
+    <p class="detail">灵妙会记住登录会话。会话过期后，可编辑连接重新登录。</p>
+    <p id="connection-feedback" class="detail" role="status"></p>
+    <div class="row dialog-actions">
+      <button type="button" id="test">检查连接</button>
+      <div class="row"><button type="button" id="cancel">取消</button><button class="primary" type="submit">保存并连接</button></div>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

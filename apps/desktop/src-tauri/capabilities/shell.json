@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "shell",
+  "description": "Local trusted control surface only. Never match main window or remote workspace webviews.",
+  "webviews": [
+    "shell"
+  ],
+  "permissions": [
+    "core:app:allow-version",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}
