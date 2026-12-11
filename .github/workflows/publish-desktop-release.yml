@@ -1,0 +1,235 @@
+name: Publish Lingmiao desktop releases
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/desktop-release.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: lingmiao-desktop-release
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      source: ${{ steps.plan.outputs.source }}
+      mac_run: ${{ steps.plan.outputs.mac_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate explicit release plan
+        id: plan
+        run: |
+          set -euo pipefail
+          version="$(jq -er '.version | strings' .github/desktop-release.json)"
+          source="$(jq -er '.source | strings' .github/desktop-release.json)"
+          mac_run="$(jq -er '.macRun | strings' .github/desktop-release.json)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$mac_run" =~ ^[0-9]+$ ]]
+          git merge-base --is-ancestor "$source" HEAD
+          test "$(git show "$source:apps/desktop/src-tauri/tauri.conf.json" | jq -er .version)" = "$version"
+          test "$(git show "$source:apps/desktop/src-tauri/tauri.conf.json" | jq -er .bundle.macOS.signingIdentity)" = "-"
+          printf '%s\n' "version=$version" "source=$source" "mac_run=$mac_run" >> "$GITHUB_OUTPUT"
+  macos:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      SOURCE: ${{ needs.plan.outputs.source }}
+      MAC_RUN: ${{ needs.plan.outputs.mac_run }}
+    steps:
+      - name: Retrieve verified main DMG
+        run: |
+          set -euo pipefail
+          check_run() {
+            gh run view "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --json headSha,event,headBranch,name,status,conclusion
+          }
+          check_run | jq -e --arg sha "$SOURCE" '.headSha == $sha and .event == "push" and .headBranch == "main" and .name == "Build Lingmiao macOS preview"'
+          gh run watch "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --exit-status
+          check_run | jq -e '.status == "completed" and .conclusion == "success"'
+          mkdir mac
+          gh run download "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --name "lingmiao-macos-arm64-$SOURCE" --dir mac
+          (
+            cd mac
+            name="lingmiao_${VERSION}_aarch64_${SOURCE:0:12}.dmg"
+            test -s "$name"
+            test -s SHA256SUMS.txt
+            test -s INSTALL-zh-CN.txt
+            grep -Fx "Source: $SOURCE" build-info.txt
+            grep -Fx 'Ad-hoc code signature verified before and inside the DMG.' build-info.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+      - name: Publish separate macOS Release
+        run: |
+          set -euo pipefail
+          tag="v$VERSION-macos-arm64"
+          name="lingmiao_${VERSION}_aarch64_${SOURCE:0:12}.dmg"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to replace assets."
+            exit 1
+          fi
+          printf '%s\n' '灵妙桌面客户端 · Apple Silicon（ARM64）' '' \
+            '下载 DMG，核对 SHA256SUMS.txt 后拖入 Applications。' \
+            '已通过原生编译、测试、Ad-hoc 签名及最终 DMG 签名完整性校验。' \
+            '未使用 Apple Developer ID 签名或公证。首次打开可能需系统授权；若提示真实损坏或恶意软件，应停止并核查。' \
+            '真实设备企业登录仍待现场验收。' '' "源码：$SOURCE" \
+            "构建：https://github.com/$GITHUB_REPOSITORY/actions/runs/$MAC_RUN" > notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" \
+            --title "灵妙 $VERSION · macOS ARM64" --notes-file notes.md --latest=false \
+            "mac/$name" mac/SHA256SUMS.txt mac/INSTALL-zh-CN.txt mac/build-info.txt
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
+  windows:
+    needs: plan
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      SOURCE: ${{ needs.plan.outputs.source }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/apps/desktop/src-tauri/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Verify native source and tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:SOURCE) { throw 'Source revision mismatch' }
+          node --test tests/*.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Node regression failed' }
+          node --check apps/desktop/ui/main.js
+          if ($LASTEXITCODE -ne 0) { throw 'JavaScript syntax failed' }
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows native tests failed' }
+      - name: Build NSIS current-user installer
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = @{
+            bundle = @{
+              active = $true
+              windows = @{
+                nsis = @{ installMode = 'currentUser'; languages = @('English', 'SimpChinese') }
+                webviewInstallMode = @{ type = 'downloadBootstrapper' }
+              }
+            }
+          }
+          $config | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 src-tauri/release-windows.json
+          npx --yes @tauri-apps/cli@2.13.0 build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/release-windows.json -- --locked
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed' }
+      - name: Validate installer and clean install/uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release'
+          $setups = @(Get-ChildItem -LiteralPath (Join-Path $bundle 'bundle/nsis') -Filter '*-setup.exe' -File)
+          if ($setups.Count -ne 1 -or $setups[0].Length -lt 100000) { throw 'Expected one NSIS setup executable' }
+          $setup = $setups[0]
+          $binary = Join-Path $bundle 'lingmiao.exe'
+          function Assert-X64PE([string] $path) {
+            $stream = [IO.File]::OpenRead($path)
+            try {
+              $reader = [IO.BinaryReader]::new($stream)
+              if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing MZ header' }
+              $stream.Position = 0x3c
+              $stream.Position = $reader.ReadUInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected x64 PE executable' }
+            } finally { $stream.Dispose() }
+          }
+          Assert-X64PE $binary
+          $signature = Get-AuthenticodeSignature -LiteralPath $setup.FullName
+          if ($signature.Status -notin @('NotSigned', 'Valid')) { throw "Unexpected installer signature: $($signature.Status)" }
+          Write-Host "Installer Authenticode: $($signature.Status)"
+          $target = Join-Path $env:RUNNER_TEMP ('lingmiao-install-' + [guid]::NewGuid().ToString('N'))
+          if ($target -match '\s') { throw 'Test installation path must not contain spaces' }
+          $process = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$target" -PassThru
+          if (-not $process.WaitForExit(180000)) { Stop-Process -Id $process.Id -Force; throw 'Installer timed out' }
+          if ($process.ExitCode -ne 0) { throw "Installer exited $($process.ExitCode)" }
+          $installed = Join-Path $target 'lingmiao.exe'
+          if (-not (Test-Path -LiteralPath $installed -PathType Leaf)) { throw 'Installed executable missing' }
+          Assert-X64PE $installed
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash $binary).Hash) { throw 'Installed executable differs from build' }
+          $uninstall = Join-Path $target 'uninstall.exe'
+          if (-not (Test-Path -LiteralPath $uninstall -PathType Leaf)) { throw 'Uninstaller missing' }
+          $process = Start-Process -FilePath $uninstall -ArgumentList '/S' -PassThru
+          if (-not $process.WaitForExit(120000)) { Stop-Process -Id $process.Id -Force; throw 'Uninstaller timed out' }
+          if ($process.ExitCode -ne 0) { throw "Uninstaller exited $($process.ExitCode)" }
+          for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $installed); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path -LiteralPath $installed) { throw 'Executable remains after uninstall' }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'windows-release'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $name = "lingmiao_$($env:VERSION)_x64-setup.exe"
+          Copy-Item -LiteralPath $setup.FullName -Destination (Join-Path $out $name)
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $out $name)).Hash.ToLowerInvariant()
+          "$digest  $name" | Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS.txt')
+          @("Version: $env:VERSION", "Source: $env:SOURCE", 'Architecture: x86_64-pc-windows-msvc', 'NSIS current-user installation and uninstall verified on Windows CI.', "Installer Authenticode: $($signature.Status)", 'Real-device GUI and enterprise sign-in not yet accepted.') | Set-Content -Encoding utf8 (Join-Path $out 'build-info.txt')
+          @('灵妙 Windows x64 安装程序', '下载 setup.exe 并核对 SHA256SUMS.txt，双击按安装向导操作。', '默认当前用户安装，支持卸载；缺少 WebView2 时安装器需要联网获取。', '未配置 Windows 商业代码签名证书，SmartScreen 可能提示未知发布者。请确认来源可信，遇到恶意软件警告停止运行。', '本地安装 CloudCLI 仍需要 Node.js 22 或更新版本及 npm；连接远程 CloudCLI 不需要本地安装。') | Set-Content -Encoding utf8 (Join-Path $out 'INSTALL-zh-CN.txt')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lingmiao-windows-x64-${{ needs.plan.outputs.source }}
+          path: windows-release/
+          if-no-files-found: error
+          retention-days: 30
+  publish-windows:
+    needs: [plan, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      SOURCE: ${{ needs.plan.outputs.source }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lingmiao-windows-x64-${{ needs.plan.outputs.source }}
+          path: windows
+      - name: Publish separate Windows Release
+        run: |
+          set -euo pipefail
+          tag="v$VERSION-windows-x64"
+          name="lingmiao_${VERSION}_x64-setup.exe"
+          (
+            cd windows
+            test -s "$name"
+            test -s INSTALL-zh-CN.txt
+            grep -Fx "Source: $SOURCE" build-info.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to replace existing assets."
+            exit 1
+          fi
+          printf '%s\n' '灵妙桌面客户端 · Windows 10/11 x64' '' \
+            '下载 setup.exe，核对 SHA256 后双击安装。采用 NSIS 安装向导，默认当前用户安装，支持卸载。' \
+            '缺少 Microsoft Edge WebView2 时安装程序需要联网。' \
+            '已通过 Windows CI 原生测试、编译、安装及卸载验证。' \
+            '未配置商业代码签名证书，SmartScreen 可能提示未知发布者；真实 Windows 桌面与企业登录仍待现场验收。' \
+            '' "源码：$SOURCE" \
+            "构建：https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > notes.md
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" \
+            --title "灵妙 $VERSION · Windows x64" --notes-file notes.md --latest=false \
+            "windows/$name" windows/SHA256SUMS.txt windows/INSTALL-zh-CN.txt windows/build-info.txt
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets
