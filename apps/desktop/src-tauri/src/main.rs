@@ -97,13 +97,17 @@ async fn connect(
     url: String,
     credentials: Option<connection::Credentials>,
     reload: Option<bool>,
+    enterprise_verifier: Option<String>,
 ) -> Result<(), String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
     let _gate = state.gate.lock().await;
     let target = normalize(&url)?;
     let window = app.get_window("main").ok_or("窗口不存在")?;
-    if credentials.is_none() && !reload.unwrap_or(false) {
+    if credentials.is_some() && enterprise_verifier.is_some() {
+        return Err("个人密码与企业登录不能同时提交".into());
+    }
+    if credentials.is_none() && enterprise_verifier.is_none() && !reload.unwrap_or(false) {
         let cached = state.layout.lock().map_err(error)?.workspaces.iter()
             .find(|workspace| workspace.url == target)
             .map(|workspace| workspace.label.clone());
@@ -111,7 +115,16 @@ async fn connect(
             return activate_workspace(&window, &app, target, &view);
         }
     }
-    probe(&target).await?;
+    let enterprise = if let Some(verifier) = enterprise_verifier.as_deref() {
+        let check = connection::check(&target).await?;
+        if !check.supports_enterprise() {
+            return Err("目标 CloudCLI 尚未启用企业认证或未初始化 Owner".into());
+        }
+        Some(connection::enterprise_handoff(&target, verifier)?)
+    } else {
+        probe(&target).await?;
+        None
+    };
     let token = match credentials {
         Some(credentials) => Some(connection::login(&target, credentials).await?),
         None => None,
@@ -121,14 +134,17 @@ async fn connect(
     let id = format!("workspace-{}", state.next.fetch_add(1, Ordering::Relaxed));
     // Workspace receives no capabilities and is never given native command access.
     // A login handoff is bound to the requested origin and installed before CloudCLI starts.
-    let script = if let Some(token) = token {
+    let script = if let Some((_, _, script)) = enterprise.as_ref() {
+        Some(script.clone())
+    } else if let Some(token) = token {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_err(error)?.as_nanos();
         Some(connection::session_script(&target, &token, &format!("{id}-{nonce}")))
     } else {
         None
     };
-    let mut builder = WebviewBuilder::new(&id, WebviewUrl::External(target.clone()))
+    let initial_url = enterprise.as_ref().map(|(_, wait, _)| wait.clone()).unwrap_or_else(|| target.clone());
+    let mut builder = WebviewBuilder::new(&id, WebviewUrl::External(initial_url))
         .on_navigation(move |url| url.origin() == origin)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .disable_drag_drop_handler()
@@ -138,6 +154,12 @@ async fn connect(
     }
     let view = window.add_child(builder, LogicalPosition::new(0.0, BAR),
         LogicalSize::new(size.width.max(1.0), (size.height-BAR).max(1.0))).map_err(error)?;
+    if let Some((start, _, _)) = enterprise.as_ref() {
+        if let Err(err) = open_https_browser(start) {
+            let _ = view.close();
+            return Err(err);
+        }
+    }
     if let Err(err) = activate_workspace(&window, &app, target, &view) {
         let _ = view.close();
         return Err(err);
@@ -361,18 +383,26 @@ async fn cloudcli_status(webview: Webview, app: AppHandle) -> Result<CloudcliSta
     })
 }
 
-#[tauri::command]
-fn open_node_download(webview: Webview) -> Result<(), String> {
-    trusted(&webview)?;
+// Only trusted shell commands call this with a URL constructed by Rust.
+fn open_https_browser(url: &Url) -> Result<(), String> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err("拒绝打开不安全的认证地址".into());
+    }
     #[cfg(target_os = "macos")]
     let opener = "/usr/bin/open";
     #[cfg(target_os = "windows")]
     let opener = "explorer.exe";
     #[cfg(all(unix, not(target_os = "macos")))]
     let opener = "xdg-open";
-    Command::new(opener).arg("https://nodejs.org/en/download")
+    Command::new(opener).arg(url.as_str())
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map(|_| ()).map_err(|_| "无法打开浏览器，请访问 nodejs.org/en/download".into())
+        .spawn().map(|_| ()).map_err(|_| "无法打开系统浏览器，请重试".into())
+}
+
+#[tauri::command]
+fn open_node_download(webview: Webview) -> Result<(), String> {
+    trusted(&webview)?;
+    open_https_browser(&Url::parse("https://nodejs.org/en/download").map_err(error)?)
 }
 
 #[tauri::command]

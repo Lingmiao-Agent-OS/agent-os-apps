@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use url::Url;
 
@@ -100,12 +101,17 @@ pub async fn probe(base: &Url) -> Result<Health, String> {
 pub struct ConnectionCheck {
     health: Health,
     needs_setup: bool,
+    enterprise_sso: bool,
+    owner_ready: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AuthStatus {
     needs_setup: bool,
+    #[serde(default)]
+    enterprise_sso: bool,
+    owner_ready: Option<bool>,
 }
 
 pub async fn check(base: &Url) -> Result<ConnectionCheck, String> {
@@ -124,6 +130,8 @@ pub async fn check(base: &Url) -> Result<ConnectionCheck, String> {
     Ok(ConnectionCheck {
         health,
         needs_setup: status.needs_setup,
+        enterprise_sso: status.enterprise_sso,
+        owner_ready: status.owner_ready.unwrap_or(!status.needs_setup),
     })
 }
 
@@ -197,9 +205,59 @@ pub fn session_script(base: &Url, token: &str, handoff: &str) -> String {
     )
 }
 
+/// Validate the exact HTTPS team endpoint; old personal/local path-prefix
+/// connections are unaffected. Only a SHA-256 challenge reaches the browser.
+pub fn enterprise_handoff(base: &Url, verifier: &str) -> Result<(Url, Url, String), String> {
+    if base.scheme() != "https" || base.path() != "/" || base.port().is_some()
+        || is_loopback(base) || base.host_str().is_none()
+        || !base.host_str().unwrap_or_default().contains('.')
+        || !base.username().is_empty() || base.password().is_some()
+        || base.query().is_some() || base.fragment().is_some()
+        || verifier.len() != 64 || !verifier.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("企业登录要求独立 HTTPS 域名和安全的一次性交接".into());
+    }
+    let challenge: String = Sha256::digest(verifier.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut start = base.join("api/auth/oidc/desktop/start").map_err(|_| "企业登录地址无效")?;
+    start.query_pairs_mut().append_pair("challenge", &challenge);
+    let wait = base.join("api/auth/oidc/desktop/wait").map_err(|_| "企业登录地址无效")?;
+    let fingerprint = challenge[..12].to_uppercase();
+    let params = serde_json::json!({
+        "origin": base.origin().ascii_serialization(),
+        "verifier": verifier,
+        "fingerprint": fingerprint,
+    });
+    let script = format!("({})({params});", include_str!("enterprise_handoff.js").trim());
+    Ok((start, wait, script))
+}
+
+impl ConnectionCheck {
+    pub fn supports_enterprise(&self) -> bool {
+        self.enterprise_sso && self.owner_ready && !self.needs_setup
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enterprise_handoff_has_exact_origin_and_no_verifier_in_browser_url() {
+        let verifier = "a".repeat(64);
+        let base = normalize("https://cloudcli.example.com").unwrap();
+        let (start, wait, script) = enterprise_handoff(&base, &verifier).unwrap();
+        assert_eq!(start.path(), "/api/auth/oidc/desktop/start");
+        let challenge = start.query_pairs().find(|(k, _)| k == "challenge").unwrap().1.into_owned();
+        assert_eq!(challenge.len(), 64);
+        assert_ne!(challenge, verifier);
+        assert!(!start.as_str().contains(&verifier));
+        assert_eq!(wait.as_str(), "https://cloudcli.example.com/api/auth/oidc/desktop/wait");
+        assert!(script.contains(&verifier));
+        assert!(script.contains(&challenge[..12].to_uppercase()));
+        for raw in ["http://127.0.0.1:3001", "https://cloudcli.example.com/path", "https://cloudcli.example.com:8443"] {
+            assert!(enterprise_handoff(&normalize(raw).unwrap(), &verifier).is_err());
+        }
+        assert!(enterprise_handoff(&base, "invalid").is_err());
+    }
     #[test]
     fn url_policy() {
         assert_eq!(

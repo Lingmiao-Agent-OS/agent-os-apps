@@ -13,6 +13,7 @@
   <button id="current" class="connection" aria-controls="quick-switcher" aria-expanded="false"><span id="currentName">选择工作环境</span><span aria-hidden="true">▾</span></button>
   <div class="bar-actions">
     <span class="connection-status"><span id="dot"></span><span id="status" role="status">未连接</span></span>
+    <button id="enterprise-login" type="button" hidden>企业登录</button>
     <button id="settings" aria-label="灵妙设置" aria-controls="panel">设置</button>
   </div>
 </header>
@@ -74,12 +75,13 @@
     <p class="muted">填写目标机器上 CloudCLI 的访问地址。</p>
     <label>连接名称<input id="name" maxlength="60" required placeholder="例如：开发服务器" autofocus></label>
     <label>服务地址<input id="url" maxlength="2048" required placeholder="https://cloudcli.example.com/" autocomplete="off" inputmode="url"></label>
-    <fieldset class="login-fields">
+    <fieldset class="login-fields" id="login-fields">
       <legend>CloudCLI 账号登录</legend>
       <label>用户名<input id="username" maxlength="256" autocomplete="username" spellcheck="false" placeholder="目标机上的用户名"></label>
       <label>密码<input id="password" type="password" maxlength="4096" autocomplete="off" placeholder="目标机上的密码"></label>
     </fieldset>
-    <p class="detail">灵妙会记住登录会话。会话过期后，可编辑连接重新登录。</p>
+    <p class="detail" id="enterprise-hint" hidden>使用 Agent-OS 员工账号。保存后在系统浏览器确认与灵妙一致的校验码，完成认证后返回客户端。不需要 Owner 密码。</p>
+    <p class="detail">灵妙保存连接地址，不保存密码。会话过期后可重新登录。</p>
     <p id="connection-feedback" class="detail" role="status"></p>
     <div class="row dialog-actions">
       <button type="button" id="test">检查连接</button>

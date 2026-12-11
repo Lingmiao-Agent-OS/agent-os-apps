@@ -79,6 +79,8 @@ function render(){
   }
   if(!state.items.length){const p=document.createElement('p');p.className='muted';p.textContent='还没有保存的连接。';root.append(p);}
   $('back').hidden=!active;
+  $('enterprise-login').hidden=!active?.enterprise;
+  $('enterprise-login').disabled=busy;
   $('current').setAttribute('aria-expanded',String(switcherOpen));
   $('settings').setAttribute('aria-expanded',String(expanded && panelMode==='settings'));
   for(const id of ['discover','start','test','new','reconnect','back','current','settings','cancel','checkRelease','installRelease','get-node','recheck-runtime'])$(id).disabled=busy;
@@ -157,12 +159,14 @@ async function toggleSwitcher(){
   $('quick-switcher').hidden=false;
   (list.querySelector('[aria-current]') || list.firstElementChild).focus();
 }
-async function connect(item, saveConnection=false, credentials=null, reload=false){
+async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false){
   const url=normalize(item.url);
   status('切换中');
   if(switcherOpen)$('quick-notice').textContent='';
   try{
-    await invoke('connect',{url,credentials,reload});
+    // A per-attempt verifier never enters saved connection metadata or a URL.
+    const enterpriseVerifier=enterpriseLogin?Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join(''):null;
+    await invoke('connect',{url,credentials,reload,enterpriseVerifier});
     active={...item,url};
     if(saveConnection){
       const index=state.items.findIndex(saved=>saved.id===item.id);
@@ -204,6 +208,8 @@ function edit(item){
   $('connection-title').textContent=item?'编辑连接':'添加连接';
   $('name').value=item?.name||'';
   $('url').value=item?.url||'';
+  $('login-fields').hidden=!!item?.enterprise;
+  $('enterprise-hint').hidden=!item?.enterprise;
   connectionFeedback();
   connectionDialog.showModal();
 }
@@ -211,7 +217,12 @@ async function checkConnection(url){
   connectionFeedback('正在检查目标 CloudCLI……');
   const result=await invoke('check_connection',{url});
   const version=result.health.version?' · '+result.health.version:'';
-  connectionFeedback(result.needsSetup
+  $('login-fields').hidden=!!result.enterpriseSso;
+  $('enterprise-hint').hidden=!result.enterpriseSso;
+  if(result.enterpriseSso){
+    $('username').value='';$('password').value='';
+    connectionFeedback(result.ownerReady?'服务可达'+version+'。将通过系统浏览器进行 Agent-OS 企业登录。':'实例 Owner 未初始化，请联系管理员。',!result.ownerReady);
+  }else connectionFeedback(result.needsSetup
     ? '服务可达'+version+'。打开后请在目标机创建首个 CloudCLI 账号。'
     : '服务可达'+version+'。可使用目标机上的 CloudCLI 账号登录。');
   return result;
@@ -347,15 +358,22 @@ connectionDialog.addEventListener('close',()=>{
   connectionFeedback();
   if(expanded)$('new').focus();
 });
-$('url').oninput=()=>connectionFeedback();
+$('url').oninput=()=>{connectionFeedback();$('login-fields').hidden=false;$('enterprise-hint').hidden=true;};
 $('test').onclick=()=>run(()=>checkConnection(normalize($('url').value)));
 $('editor').onsubmit=e=>{e.preventDefault();run(async()=>{
   const name=$('name').value.trim(),url=normalize($('url').value);
   if(!name)throw Error('请输入连接名称');
   const existing=state.items.find(item=>item.id===editing);
-  const username=$('username').value.trim(),password=$('password').value;
-  if(Boolean(username)!==Boolean(password))throw Error('请同时填写用户名和密码');
   const result=await checkConnection(url);
+  const username=$('username').value.trim(),password=$('password').value;
+  if(result.enterpriseSso){
+    if(!result.ownerReady)throw Error('实例 Owner 尚未初始化，请联系管理员。');
+    const item={id:editing||crypto.randomUUID(),name,url,enterprise:true};
+    connectionFeedback('正在打开系统浏览器，请核对客户端校验码。');
+    await connect(item,true,null,true,true);
+    return;
+  }
+  if(Boolean(username)!==Boolean(password))throw Error('请同时填写用户名和密码');
   if(result.needsSetup && (username||password)){
     throw Error('目标机还没有账号。请清空账号密码后连接，在 CloudCLI 中创建首个账号。');
   }
@@ -378,6 +396,7 @@ for(const theme of themes) theme.onchange=()=>{
   requestThemeSync();
 };
 $('reconnect').onclick=()=>run(async()=>{if(!active)throw Error('请先选择连接');await connect(active,false,null,true);});
+$('enterprise-login').onclick=()=>run(async()=>{if(!active?.enterprise)throw Error('请先选择企业实例');await connect(active,false,null,true,true);});
 appearance();render();
 setInterval(syncWorkspaceTheme,500);
 systemAppearance.addEventListener('change',()=>{
