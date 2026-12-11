@@ -1,0 +1,121 @@
+name: Build Lingmiao Windows preview
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'tests/**'
+      - '.github/workflows/build-windows-preview.yml'
+  pull_request:
+    paths:
+      - 'apps/desktop/**'
+      - 'tests/**'
+      - '.github/workflows/build-windows-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      SOURCE: ${{ github.sha }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/apps/desktop/src-tauri/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Verify native source and tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:SOURCE) { throw 'Source revision mismatch' }
+          $version = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid application version' }
+          "VERSION=$version" >> $env:GITHUB_ENV
+          node --test tests/*.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Node regression failed' }
+          node --check apps/desktop/ui/main.js
+          if ($LASTEXITCODE -ne 0) { throw 'JavaScript syntax failed' }
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows native tests failed' }
+      - name: Build NSIS current-user installer
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = @{
+            bundle = @{
+              active = $true
+              windows = @{
+                nsis = @{ installMode = 'currentUser'; languages = @('English', 'SimpChinese') }
+                webviewInstallMode = @{ type = 'downloadBootstrapper' }
+              }
+            }
+          }
+          $config | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 src-tauri/release-windows.json
+          # Tauri 2.13 restores the raw binary after bundling; single NSIS format
+          # needs no per-bundle updater marker. Preserve exact hash comparison.
+          npx --yes @tauri-apps/cli@2.13.0 build --target x86_64-pc-windows-msvc --bundles nsis --no-binary-patching --config src-tauri/release-windows.json -- --locked
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS build failed' }
+      - name: Validate installer and clean install/uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release'
+          $setups = @(Get-ChildItem -LiteralPath (Join-Path $bundle 'bundle/nsis') -Filter '*-setup.exe' -File)
+          if ($setups.Count -ne 1 -or $setups[0].Length -lt 100000) { throw 'Expected one NSIS setup executable' }
+          $setup = $setups[0]
+          $binary = Join-Path $bundle 'lingmiao.exe'
+          function Assert-X64PE([string] $path) {
+            $stream = [IO.File]::OpenRead($path)
+            try {
+              $reader = [IO.BinaryReader]::new($stream)
+              if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing MZ header' }
+              $stream.Position = 0x3c
+              $stream.Position = $reader.ReadUInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected x64 PE executable' }
+            } finally { $stream.Dispose() }
+          }
+          Assert-X64PE $binary
+          $signature = Get-AuthenticodeSignature -LiteralPath $setup.FullName
+          if ($signature.Status -notin @('NotSigned','Valid')) { throw "Unexpected installer signature: $($signature.Status)" }
+          Write-Host "Installer Authenticode: $($signature.Status)"
+          $target = Join-Path $env:RUNNER_TEMP ('lingmiao-install-' + [guid]::NewGuid().ToString('N'))
+          if ($target -match '\s') { throw 'Test installation path must not contain spaces' }
+          $process = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$target" -PassThru
+          if (-not $process.WaitForExit(180000)) { Stop-Process -Id $process.Id -Force; throw 'Installer timed out' }
+          if ($process.ExitCode -ne 0) { throw "Installer exited $($process.ExitCode)" }
+          $installed = Join-Path $target 'lingmiao.exe'
+          if (-not (Test-Path -LiteralPath $installed -PathType Leaf)) { throw 'Installed executable missing' }
+          Assert-X64PE $installed
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installed).Hash
+          $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash
+          if ($actual -ne $expected) { throw "Installed executable differs from build (installed=$actual, build=$expected)" }
+          $uninstall = Join-Path $target 'uninstall.exe'
+          if (-not (Test-Path -LiteralPath $uninstall -PathType Leaf)) { throw 'Uninstaller missing' }
+          $process = Start-Process -FilePath $uninstall -ArgumentList '/S' -PassThru
+          if (-not $process.WaitForExit(120000)) { Stop-Process -Id $process.Id -Force; throw 'Uninstaller timed out' }
+          if ($process.ExitCode -ne 0) { throw "Uninstaller exited $($process.ExitCode)" }
+          for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $installed); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path -LiteralPath $installed) { throw 'Executable remains after uninstall' }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'windows-release'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $name = "lingmiao_$($env:VERSION)_x64-setup.exe"
+          Copy-Item -LiteralPath $setup.FullName -Destination (Join-Path $out $name)
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $out $name)).Hash.ToLowerInvariant()
+          "$digest  $name" | Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS.txt')
+          @("Version: $env:VERSION", "Source: $env:SOURCE", 'Architecture: x86_64-pc-windows-msvc', 'NSIS current-user installation and uninstall verified on Windows CI.', "Installer Authenticode: $($signature.Status)", 'Real-device GUI and enterprise sign-in not yet accepted.') | Set-Content -Encoding utf8 (Join-Path $out 'build-info.txt')
+          @('灵妙 Windows x64 安装程序', '下载 setup.exe 并核对 SHA256SUMS.txt，双击按安装向导操作。', '默认当前用户安装，支持卸载；缺少 WebView2 时安装器需要联网获取。', '未配置 Windows 商业代码签名证书，SmartScreen 可能提示未知发布者。请确认来源可信，遇到恶意软件警告停止运行。', '本地安装 CloudCLI 仍需要 Node.js 22 或更新版本及 npm；连接远程 CloudCLI 不需要本地安装。') | Set-Content -Encoding utf8 (Join-Path $out 'INSTALL-zh-CN.txt')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lingmiao-windows-x64-${{ github.sha }}
+          path: windows-release/
+          if-no-files-found: error
+          retention-days: 30
