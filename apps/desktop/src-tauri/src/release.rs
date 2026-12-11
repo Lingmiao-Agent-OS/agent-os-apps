@@ -248,6 +248,7 @@ const MIN_NODE_MAJOR: u64 = 22;
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
     node_version: Option<String>,
+    npm_version: Option<String>,
     problem: Option<String>,
 }
 
@@ -255,6 +256,7 @@ impl RuntimeStatus {
     fn problem(node_version: Option<String>, message: impl Into<String>) -> Self {
         Self {
             node_version,
+            npm_version: None,
             problem: Some(message.into()),
         }
     }
@@ -369,31 +371,29 @@ fn npm_command(node: &Path, home: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
-async fn installation_runtime(home: &Path) -> Result<(PathBuf, String), RuntimeStatus> {
+async fn installation_runtime(home: &Path) -> Result<(PathBuf, String, String), RuntimeStatus> {
     installation_runtime_from(home, executable_paths("node", home)).await
 }
 
 async fn installation_runtime_from(
     home: &Path,
     paths: Vec<PathBuf>,
-) -> Result<(PathBuf, String), RuntimeStatus> {
+) -> Result<(PathBuf, String, String), RuntimeStatus> {
     let (node, version) = detected_node_from(paths).await?;
     let mut npm = npm_command(&node, home)
         .map_err(|message| RuntimeStatus::problem(Some(version.clone()), message))?;
     npm.arg("--version");
-    if run(npm, Duration::from_secs(4), "检测 npm").await.is_err() {
-        return Err(RuntimeStatus::problem(
-            Some(version),
-            "检测到 npm，但无法运行。",
-        ));
-    }
-    Ok((node, version))
+    let npm_version = run(npm, Duration::from_secs(4), "检测 npm").await
+        .ok().filter(|v| version_parts(v.trim_start_matches('v')).is_some())
+        .ok_or_else(|| RuntimeStatus::problem(Some(version.clone()), "检测到 npm，但无法运行或版本无效。"))?;
+    Ok((node, version, npm_version))
 }
 
 pub async fn runtime_status(home: &Path) -> RuntimeStatus {
     match installation_runtime(home).await {
-        Ok((_, version)) => RuntimeStatus {
+        Ok((_, version, npm_version)) => RuntimeStatus {
             node_version: Some(version),
+            npm_version: Some(npm_version),
             problem: None,
         },
         Err(status) => status,
@@ -699,7 +699,7 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rep
             return Ok(active);
         }
     }
-    let (node, _) = installation_runtime(home)
+    let (node, _, _) = installation_runtime(home)
         .await
         .map_err(RuntimeStatus::into_error)?;
     let mut npm = npm_command(&node, home)?;
@@ -814,11 +814,12 @@ mod tests {
                 .contains("检测到 npm，但无法运行"));
 
             fixture(root, "npm", "echo 10.9.0");
-            let (node, version) = installation_runtime_from(root, vec![old, current.clone()])
+            let (node, version, npm_version) = installation_runtime_from(root, vec![old, current.clone()])
                 .await
                 .unwrap();
             assert_eq!(node, current);
             assert_eq!(version, "v22.12.0");
+            assert_eq!(npm_version, "10.9.0");
         });
     }
 
