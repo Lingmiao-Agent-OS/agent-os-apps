@@ -148,6 +148,15 @@ fn mark_download(path:&Path)->Result<(),String> {
     Ok(())
 }
 
+// sha2 0.11 returns hybrid-array Array, which does not implement LowerHex.
+fn verify_payload(received:u64,expected_size:u64,sha:Sha256,expected_hash:&str)->Result<(),String>{
+    let digest=sha.finalize().iter().map(|byte|format!("{byte:02x}")).collect::<String>();
+    if received!=expected_size || digest!=expected_hash {
+        return Err("安装包 SHA-256 或长度不匹配，未保留文件".into());
+    }
+    Ok(())
+}
+
 pub async fn download(root:&Path,current:&str,expected:&str,report:impl Fn(&'static str,u64,Option<u64>))->Result<PathBuf,String>{
     let platform=Platform::current().ok_or("当前平台暂无桌面正式安装包")?;
     let key=version_key(current).ok_or("当前灵妙版本格式无效")?;
@@ -171,7 +180,7 @@ pub async fn download(root:&Path,current:&str,expected:&str,report:impl Fn(&'sta
         report("downloading",received,Some(a.size));
     }
     report("verifying",received,Some(a.size));
-    if received!=a.size || format!("{:x}",sha.finalize())!=a.sha256 {return Err("安装包 SHA-256 或长度不匹配，未保留文件".into());}
+    verify_payload(received,a.size,sha,&a.sha256)?;
     temp.as_file().sync_all().map_err(|_|"下载文件同步失败")?;
     mark_download(temp.path())?;
     temp.persist_noclobber(&target).map_err(|_|"保存失败或同名文件已存在，未覆盖原文件")?;
@@ -216,6 +225,16 @@ mod tests {
         }
         assert!(select(&json!([original.clone(),original]),Platform::MacArm64).is_err());
         for v in ["1.2.3-beta","1.2.3.4","01.2.3","../1.2.3","1.2","+1.2.3"] {assert!(version_key(v).is_none());}
+    }
+    #[test]
+    fn verifies_streamed_sha256_and_size_before_activation(){
+        // Published SHA-256 test vectors, including leading zero nibbles.
+        let expected="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let streamed=||{let mut sha=Sha256::new();sha.update(b"a");sha.update(b"bc");sha};
+        assert!(verify_payload(3,3,streamed(),expected).is_ok());
+        assert!(verify_payload(2,3,streamed(),expected).is_err());
+        assert!(verify_payload(3,3,streamed(),&"0".repeat(64)).is_err());
+        assert!(verify_payload(0,0,Sha256::new(),"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").is_ok());
     }
     #[test]
     fn restricts_cdn_redirects(){
