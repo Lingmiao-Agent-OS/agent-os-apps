@@ -61,6 +61,16 @@ jobs:
             gh run view "$1" --repo "$GITHUB_REPOSITORY" --json headSha,event,headBranch,name,status,conclusion |
               jq -e --arg sha "$SOURCE" --arg name "$2" '.headSha == $sha and .event == "push" and .headBranch == "main" and .name == $name and .status == "completed" and .conclusion == "success"'
           }
+          # Trigger publishing immediately; only the pinned, successful main
+          # artifacts can pass the existing digest and signature evidence checks.
+          check_identity() {
+            gh run view "$1" --repo "$GITHUB_REPOSITORY" --json headSha,event,headBranch,name |
+              jq -e --arg sha "$SOURCE" --arg name "$2" '.headSha == $sha and .event == "push" and .headBranch == "main" and .name == $name'
+          }
+          check_identity "$MAC_RUN" 'Build Lingmiao macOS preview'
+          check_identity "$WIN_RUN" 'Build Lingmiao Windows preview'
+          gh run watch "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status
+          gh run watch "$WIN_RUN" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status
           check_run "$MAC_RUN" 'Build Lingmiao macOS preview'
           check_run "$WIN_RUN" 'Build Lingmiao Windows preview'
           mkdir mac windows
