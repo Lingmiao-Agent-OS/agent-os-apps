@@ -44,6 +44,12 @@ try{
           case 'connect':case 'panel':case 'switcher':return;
           case 'health':return running.health;
           case 'workspace_theme':return null;
+          case 'catalog_start':return {userCode:'TEST-1234',retryAfterMs:1000};
+          case 'catalog_cancel':return;
+          case 'catalog_poll':
+            if(!window.__flags.catalogReady)return {status:'waiting',retryAfterMs:1000};
+            return {status:'ready',instances:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
+          case 'check_connection':return {enterpriseSso:true,ownerReady:true,needsSetup:false,health:running.health};
           case 'workspace_settings':return window.__flags.acceptNavigation;
           case 'cloudcli_status':return fixture.mode==='local'
             ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
@@ -128,6 +134,28 @@ try{
     await page.screenshot({path:path.join(out,'maintenance-ready.png'),fullPage:true});
     assert.deepEqual(errors,[]);
     report.push('local install progress survives tabs/workspace, pending activation, verified download UI');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'fresh'});
+    await page.locator('#tab-connections').click();await visible(page,'#employee-catalog');
+    await page.locator('#catalog-issuer').fill('https://iam.example.test/realms/agent-os');
+    await page.locator('#catalog-console').fill('https://console.example.test');
+    await page.locator('#catalog-discover').click();await includes(page,'#catalog-user-code','TEST-1234');
+    await page.locator('#tab-maintenance').click();await hidden(page,'#employee-catalog');
+    await page.evaluate(()=>{window.__flags.catalogReady=true;});
+    await page.locator('#tab-connections').click();await includes(page,'#catalog-instances','授权团队 A');
+    await visible(page,'#new');
+    await page.screenshot({path:path.join(out,'enterprise-catalog.png'),fullPage:true});
+    await page.locator('#catalog-instances button').click();await hidden(page,'#panel');
+    const call=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect').at(-1));
+    assert.equal(call.args.url,'https://team-a.example.test/');
+    assert.match(call.args.enterpriseVerifier,/^[0-9a-f]{64}$/);
+    assert.equal(call.args.credentials,null);
+    const saved=await page.evaluate(()=>localStorage.getItem('lingmiao.shell.connections.v1'));
+    assert.ok(!saved.includes(call.args.enterpriseVerifier));
+    assert.deepEqual(errors,[]);
+    report.push('employee catalog keeps connection tab, manual connection and enterprise handoff intact');
     await context.close();
   }
   await writeFile(path.join(out,'report.json'),JSON.stringify({status:'pass',scope:'Actual Chromium, mocked native IPC; not macOS/Windows native validation',scenarios:report},null,2));
