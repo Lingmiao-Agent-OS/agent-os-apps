@@ -347,6 +347,92 @@ document.addEventListener('keydown',event=>{
     run(closePanel);
   }
 });
+// Catalog authorization is kept separate from manual connection metadata.
+const catalogKey='lingmiao.shell.catalog.origin.v1';
+let catalogEpoch=0,catalogTimer=null,catalogRunning=false,catalogCancelling=false;
+try{
+  const config=JSON.parse(localStorage.getItem(catalogKey)||'{}');
+  $('catalog-issuer').value=typeof config.issuer==='string'?config.issuer:'';
+  $('catalog-console').value=typeof config.console==='string'?config.console:'';
+}catch{}
+$('catalog-settings').open=!$('catalog-issuer').value||!$('catalog-console').value;
+function catalogFeedback(message){$('catalog-feedback').textContent=message;}
+function catalogControls(){
+  $('catalog-discover').disabled=catalogRunning||catalogCancelling;
+  $('catalog-cancel').hidden=!catalogRunning;
+  $('catalog-issuer').disabled=catalogRunning||catalogCancelling;
+  $('catalog-console').disabled=catalogRunning||catalogCancelling;
+}
+function stopCatalog(){
+  catalogRunning=false;
+  clearTimeout(catalogTimer);
+  catalogTimer=null;
+  $('catalog-code').hidden=true;
+  $('catalog-user-code').textContent='';
+  catalogControls();
+}
+function renderCatalog(rows){
+  const root=$('catalog-instances');root.replaceChildren();
+  for(const item of rows){
+    const row=document.createElement('div');row.className='instance';
+    const details=document.createElement('div');details.className='details';
+    const title=document.createElement('strong');title.textContent=item.name;
+    const address=document.createElement('small');address.textContent=item.origin;
+    details.append(title,address);row.append(details);
+    const button=document.createElement('button');button.type='button';button.textContent='连接';
+    button.onclick=()=>run(async()=>{
+      const url=normalize(item.origin);
+      const result=await invoke('check_connection',{url});
+      if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
+        throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
+      const existing=state.items.find(x=>x.enterprise&&normalize(x.url)===url);
+      await connect({id:existing?.id||crypto.randomUUID(),name:item.name,url,enterprise:true},true,null,true,true);
+    });
+    row.append(button);root.append(row);
+  }
+  catalogFeedback(rows.length?'请选择已授权的实例。连接时仍需完成该实例的安全认证。':'当前员工没有已授权的可用实例。请联系管理员。');
+}
+async function pollCatalog(epoch,delay){
+  if(epoch!==catalogEpoch||!catalogRunning)return;
+  catalogTimer=setTimeout(async()=>{
+    if(epoch!==catalogEpoch||!catalogRunning)return;
+    try{
+      const result=await invoke('catalog_poll');
+      if(epoch!==catalogEpoch||!catalogRunning)return;
+      if(result.status==='waiting'){void pollCatalog(epoch,Math.max(1000,result.retryAfterMs));return;}
+      if(result.status!=='ready'||!Array.isArray(result.instances))throw Error('目录返回无效');
+      stopCatalog();renderCatalog(result.instances);
+    }catch(e){
+      if(epoch!==catalogEpoch)return;
+      stopCatalog();catalogFeedback(e?.message||String(e));
+    }
+  },delay);
+}
+$('catalog-discover').onclick=async()=>{
+  if(catalogRunning||catalogCancelling)return;
+  const issuer=$('catalog-issuer').value.trim(),consoleOrigin=$('catalog-console').value.trim();
+  if(!issuer||!consoleOrigin){$('catalog-settings').open=true;catalogFeedback('请填写可信的 IAM 与 Console 地址。');return;}
+  const epoch=++catalogEpoch;
+  catalogRunning=true;catalogControls();$('catalog-instances').replaceChildren();
+  catalogFeedback('正在打开系统浏览器进行员工认证……');
+  try{
+    const started=await invoke('catalog_start',{issuer,console:consoleOrigin});
+    if(epoch!==catalogEpoch)return;
+    localStorage.setItem(catalogKey,JSON.stringify({issuer,console:consoleOrigin}));
+    $('catalog-user-code').textContent=started.userCode;
+    $('catalog-code').hidden=false;
+    catalogFeedback('请在系统浏览器输入上方校验码并确认授权，返回灵妙即可。');
+    void pollCatalog(epoch,Math.max(1000,started.retryAfterMs));
+  }catch(e){if(epoch===catalogEpoch){stopCatalog();catalogFeedback(e?.message||String(e));}}
+};
+$('catalog-cancel').onclick=async()=>{
+  if(!catalogRunning)return;
+  ++catalogEpoch;catalogCancelling=true;stopCatalog();catalogFeedback('正在取消认证……');
+  try{await invoke('catalog_cancel');catalogFeedback('已取消本次目录认证，可关闭浏览器页面。');}
+  catch{catalogFeedback('取消未确认，请重启灵妙后重试。');}
+  finally{catalogCancelling=false;catalogControls();}
+};
+catalogControls();
 $('discover').onclick=()=>run(()=>local('discover'));
 $('start').onclick=()=>run(()=>local('start_local'));
 $('new').onclick=()=>edit(null);

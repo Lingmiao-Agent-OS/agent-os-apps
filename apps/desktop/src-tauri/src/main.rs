@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod connection;
+mod catalog;
 mod release;
 use connection::{normalize, probe, is_loopback, Health};
 use serde::Serialize;
@@ -43,6 +44,7 @@ struct Host {
     layout: Mutex<Layout>,
     gate: tokio::sync::Mutex<()>,
     install: tokio::sync::Mutex<()>,
+    catalog: tokio::sync::Mutex<Option<catalog::Pending>>,
     install_progress: release::InstallReporter,
     next: AtomicU64,
 }
@@ -400,6 +402,35 @@ fn open_https_browser(url: &Url) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn catalog_start(webview: Webview, app: AppHandle, issuer: String, console: String) -> Result<catalog::Started,String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let mut pending=state.catalog.lock().await;
+    if pending.is_some() { return Err("已有企业认证进行中，请先取消".into()); }
+    let (flow,started,browser)=catalog::start(&issuer,&console).await?;
+    open_https_browser(&browser)?;
+    *pending=Some(flow);
+    Ok(started)
+}
+
+#[tauri::command]
+async fn catalog_poll(webview: Webview, app: AppHandle) -> Result<catalog::Poll,String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let mut pending=state.catalog.lock().await;
+    let result=pending.as_mut().ok_or("没有进行中的企业认证")?.poll().await;
+    if !matches!(&result,Ok(p) if p.status=="waiting") { *pending=None; }
+    result
+}
+
+#[tauri::command]
+async fn catalog_cancel(webview: Webview, app: AppHandle) -> Result<(),String> {
+    trusted(&webview)?;
+    *app.state::<Host>().catalog.lock().await=None;
+    Ok(())
+}
+
+#[tauri::command]
 fn open_node_download(webview: Webview) -> Result<(), String> {
     trusted(&webview)?;
     open_https_browser(&Url::parse("https://nodejs.org/en/download").map_err(error)?)
@@ -509,7 +540,7 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress])
+        .invoke_handler(tauri::generate_handler![health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, catalog_start, catalog_poll, catalog_cancel])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
