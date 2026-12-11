@@ -91,6 +91,18 @@
       <div class="dependency-row"><div><strong>Playwright / 浏览器</strong><p class="detail">浏览器组件、缓存与运行检查</p></div><button data-settings-tab="browser" disabled>浏览器设置</button></div>
       <p class="detail">操作由当前实例的 CloudCLI 执行，远程依赖不会被装到本机。</p>
     </section>
+    <section class="card" id="employee-catalog" data-pane="connections">
+      <div class="row card-heading"><h2>企业授权实例</h2></div>
+      <p class="detail">通过 Agent-OS 员工身份查找已授权的 CloudCLI 实例，不需要 Owner 密码。</p>
+      <details id="catalog-settings"><summary>企业目录地址</summary>
+        <label>IAM Issuer<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
+        <label>Console 地址<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
+      </details>
+      <div class="row actions"><button class="primary" type="button" id="catalog-discover">登录并发现实例</button><button type="button" id="catalog-cancel" hidden>取消认证</button></div>
+      <p class="detail" id="catalog-feedback" role="status"></p>
+      <p id="catalog-code" hidden><strong>浏览器校验码：</strong><code id="catalog-user-code"></code></p>
+      <div id="catalog-instances" aria-label="当前员工授权的实例"></div>
+    </section>
     <section class="card" data-pane="connections">
       <div class="row card-heading"><h2>连接</h2><button id="new">＋ 添加连接</button></div>
       <div id="connections"></div>
