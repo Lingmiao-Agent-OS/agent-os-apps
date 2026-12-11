@@ -255,7 +255,7 @@ function renderMaintenanceControls(){
   $('app-download').hidden=!appCandidate||appCandidate===downloadedVersion;
   $('app-download').disabled=busy||checkingApp||appDownloading;
   $('app-downloads').hidden=!downloadedVersion;
-  $('update-dot').hidden=!(appCandidate&&appCandidate!==downloadedVersion
+  $('update-dot').hidden=!(appCandidate
     || candidate&&(cloudcli?.installedVersion||cloudcli?.externalDetected||cloudcli?.running)
     || maintenance.pendingActivation(cloudcli));
 }
@@ -523,17 +523,15 @@ invoke('plugin:app|version').then(version=>{
 }).catch(()=>{$('app-current').textContent='无法读取当前客户端版本';});
 selectPane('maintenance');
 const last=state.items.find(x=>x.id===state.last);
-void run(async()=>{
-  if(last){
-    try{await connect(last);return;}
-    catch(e){notice(e?.message||String(e),true);}
-  }
-  await refreshCloudcli();
-}).finally(()=>{
-  // Never wait for release sources before opening a remembered workspace.
-  // Even if local probes fail, remote connection management stays accessible.
-  if(state.autoCheck)void checkAllUpdates();
-  else if(active)void refreshCloudcli().catch(e=>{$('runtime-status').textContent=e?.message||String(e);});
-  else if(!active&&!cloudcli?.installedVersion&&!cloudcli?.externalDetected&&!cloudcli?.running&&cloudcli&&!cloudcli.runtime.problem)
-    void checkRelease(false).catch(()=>{});
-});
+function startMaintenanceChecks(){
+  if(state.autoCheck){void checkAllUpdates();return;}
+  void refreshCloudcli().then(()=>{
+    if(!active&&!cloudcli.installedVersion&&!cloudcli.externalDetected&&!cloudcli.running&&!cloudcli.runtime.problem)
+      void checkRelease(false).catch(()=>{});
+  }).catch(e=>{$('runtime-status').textContent='检查失败：'+(e?.message||String(e));});
+}
+// Only remembered connection restoration is awaited; local environment
+// probing and release queries never block a new remote connection.
+if(last){
+  void run(async()=>{try{await connect(last);}catch(e){notice(e?.message||String(e),true);}}).finally(startMaintenanceChecks);
+}else startMaintenanceChecks();

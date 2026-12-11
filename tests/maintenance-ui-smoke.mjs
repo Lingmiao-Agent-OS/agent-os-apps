@@ -1,0 +1,135 @@
+// Actual Chromium UI acceptance with a controlled native IPC fixture.
+// Run with LINGMIAO_PLAYWRIGHT_MODULE pointing to Playwright's index.mjs.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile, mkdir, writeFile } from 'node:fs/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+const root=fileURLToPath(new URL('../apps/desktop/ui/',import.meta.url));
+const out=path.resolve(process.env.LINGMIAO_SCREENSHOT_DIR||'maintenance-artifacts');
+await mkdir(out,{recursive:true});
+const modulePath=process.env.LINGMIAO_PLAYWRIGHT_MODULE;
+if(!modulePath)throw Error('Missing LINGMIAO_PLAYWRIGHT_MODULE');
+const {chromium}=await import(pathToFileURL(modulePath).href);
+const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8'};
+const assets=new Set(['index.html','main.js','maintenance-policy.js','style.css']);
+const server=createServer(async(req,res)=>{
+  const name=req.url==='/'?'index.html':req.url.slice(1);
+  if(!assets.has(name)){res.writeHead(404);res.end();return;}
+  try{res.writeHead(200,{'Content-Type':mime[path.extname(name)],'Cache-Control':'no-store'});res.end(await readFile(path.join(root,name)));}
+  catch{res.writeHead(500);res.end();}
+});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+const base='http://127.0.0.1:'+server.address().port;
+let browser;
+const report=[];
+try{
+  browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+  async function open(fixture,viewport={width:1100,height:850}){
+    const context=await browser.newContext({viewport});
+    const page=await context.newPage();
+    const errors=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.addInitScript(({fixture})=>{
+      const remote={id:'team',name:'远程团队',url:'https://team.example.test/'};
+      const local={id:'local',name:'本地 CloudCLI',url:'http://127.0.0.1:3001/'};
+      const saved=fixture.mode==='remote'?remote:fixture.mode==='local'?local:null;
+      localStorage.setItem('lingmiao.shell.connections.v1',JSON.stringify({items:saved?[saved]:[],last:saved?.id??null,theme:'light',autoCheck:true}));
+      window.__calls=[];window.__gates={};window.__flags={installed:false,installing:false,downloading:false,acceptNavigation:false};
+      const gate=name=>new Promise(resolve=>{window.__gates[name]=resolve;});
+      const running={url:local.url,health:{status:'ok',version:'1.37.9.1',installMode:'npm'}};
+      window.__TAURI__={core:{invoke:async(cmd,args={})=>{
+        window.__calls.push({cmd,args});
+        switch(cmd){
+          case 'plugin:app|version':return '1.0.0';
+          case 'connect':case 'panel':case 'switcher':return;
+          case 'health':return running.health;
+          case 'workspace_theme':return null;
+          case 'workspace_settings':return window.__flags.acceptNavigation;
+          case 'cloudcli_status':return fixture.mode==='local'
+            ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
+            :{installedVersion:null,externalDetected:false,externalVersion:null,running:null,runtime:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
+          case 'cloudcli_latest':return {version:'1.37.12.1'};
+          case 'desktop_update_check':
+            if(fixture.mode==='remote'){await gate('check');throw Error('fixture release network unavailable');}
+            return {currentVersion:'1.0.0',latestVersion:'1.1.0',available:true,supported:true,platform:'macOS ARM64',size:6291456};
+          case 'cloudcli_install_progress':return window.__flags.installing
+            ?{version:'1.37.12.1',phase:'downloading',running:true,startedAt:Date.now()-1000,updatedAt:Date.now(),receivedBytes:20,totalBytes:100,activity:[]}:null;
+          case 'cloudcli_install':
+            window.__flags.installing=true;await gate('install');window.__flags.installing=false;window.__flags.installed=true;return '1.37.12.1';
+          case 'desktop_update_progress':return window.__flags.downloading
+            ?{version:'1.1.0',phase:'downloading',running:true,receivedBytes:1048576,totalBytes:6291456}:null;
+          case 'desktop_update_download':
+            window.__flags.downloading=true;await gate('download');window.__flags.downloading=false;return '/fixture/lingmiao_1.1.0.dmg';
+          default:throw Error('Unexpected native invocation '+cmd);
+        }
+      }}};
+    },{fixture});
+    await page.goto(base);
+    return {page,context,errors};
+  }
+  const visible=async(page,selector)=>{await page.locator(selector).waitFor({state:'visible',timeout:10000});};
+  const hidden=async(page,selector)=>{await page.locator(selector).waitFor({state:'hidden',timeout:10000});};
+  const includes=async(page,selector,content)=>{await page.waitForFunction(({selector,content})=>document.querySelector(selector)?.textContent.includes(content),{selector,content});};
+  {
+    const {page,context,errors}=await open({mode:'fresh'});
+    await includes(page,'#runtime-status','未检测到');
+    await visible(page,'#tab-maintenance');
+    assert.equal(await page.locator('[data-settings-tab="agents"]').isDisabled(),true);
+    await page.locator('#tab-connections').click();await visible(page,'#new');
+    await hidden(page,'#runtime-card');
+    await page.locator('#tab-maintenance').click();await visible(page,'#runtime-card');
+    assert.equal(await page.locator('#installRelease').isDisabled(),true);
+    await page.screenshot({path:path.join(out,'first-launch.png'),fullPage:true});
+    assert.deepEqual(errors,[]);
+    report.push('fresh startup, missing local runtime and connection tab');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'remote'},{width:800,height:660});
+    await hidden(page,'#panel');await includes(page,'#currentName','远程团队');
+    await page.waitForFunction(()=>typeof window.__gates.check==='function');
+    await page.evaluate(()=>window.__gates.check());
+    await page.locator('#settings').click();await visible(page,'#instance-dependencies');
+    await includes(page,'#app-release','检查失败');
+    await includes(page,'#instance-scope','远程实例');
+    await page.locator('[data-settings-tab="agents"]').click();
+    await includes(page,'#notice','不支持快捷导航');
+    const call=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='workspace_settings').at(-1));
+    assert.deepEqual(call.args,{url:'https://team.example.test/',tab:'agents'});
+    await page.screenshot({path:path.join(out,'remote-scope.png'),fullPage:true});
+    await page.evaluate(()=>{window.__flags.acceptNavigation=true;});
+    await page.locator('[data-settings-tab="harness"]').click();await hidden(page,'#panel');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='cloudcli_install')),false);
+    assert.deepEqual(errors,[]);
+    report.push('remembered remote opens before release check, offline feedback, scoped navigation and fallback');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'local'});
+    await hidden(page,'#panel');await page.locator('#settings').click();
+    await visible(page,'#installRelease');await includes(page,'#installedVersion','1.37.9.1');
+    await page.locator('#installRelease').click();
+    await page.waitForFunction(()=>typeof window.__gates.install==='function');
+    await visible(page,'#install-progress');
+    await page.locator('#tab-general').click();await visible(page,'#preferences');
+    await page.locator('#tab-maintenance').click();await visible(page,'#install-progress');
+    await page.locator('#back').click();await hidden(page,'#panel');
+    await page.locator('#settings').click();await visible(page,'#install-progress');
+    await page.evaluate(()=>window.__gates.install());
+    await includes(page,'#installedVersion','1.37.12.1');
+    await includes(page,'#activation-info','后台仍运行旧版');
+    await visible(page,'#app-download');await page.locator('#app-download').click();
+    await page.waitForFunction(()=>typeof window.__gates.download==='function');
+    await page.locator('#tab-connections').click();await visible(page,'#new');
+    await page.locator('#tab-maintenance').click();await visible(page,'#app-download-progress');
+    await page.evaluate(()=>window.__gates.download());
+    await includes(page,'#app-download-result','安装包校验完成');
+    await visible(page,'#app-downloads');
+    await page.screenshot({path:path.join(out,'maintenance-ready.png'),fullPage:true});
+    assert.deepEqual(errors,[]);
+    report.push('local install progress survives tabs/workspace, pending activation, verified download UI');
+    await context.close();
+  }
+  await writeFile(path.join(out,'report.json'),JSON.stringify({status:'pass',scope:'Actual Chromium, mocked native IPC; not macOS/Windows native validation',scenarios:report},null,2));
+  console.log(JSON.stringify(report));
+}finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
