@@ -1,0 +1,211 @@
+//! Native-only employee directory authorization. Device and access tokens never reach a webview.
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, time::{Duration, Instant}};
+use url::Url;
+
+const CLIENT: &str = "agent-os-lingmiao-catalog";
+const REALM: &str = "/realms/agent-os";
+const PATH: &str = "/api/employee/instances";
+
+fn exact_https(raw: &str, path: &str) -> Result<Url, String> {
+    let u = Url::parse(raw.trim()).map_err(|_| "企业目录地址无效")?;
+    let host = u.host_str().ok_or("企业目录域名无效")?;
+    if u.scheme() != "https" || u.port().is_some() || !u.username().is_empty()
+        || u.password().is_some() || u.query().is_some() || u.fragment().is_some()
+        || u.path() != path || !host.contains('.') || host.parse::<std::net::IpAddr>().is_ok()
+        || ["tauri.localhost", "ipc.localhost", "asset.localhost", "app.localhost"].contains(&host)
+        || host.split('.').any(|p| p.is_empty() || p.len()>63 || p.starts_with('-') || p.ends_with('-')
+            || !p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b==b'-'))
+    {
+        return Err("企业目录要求精确 HTTPS 域名，不允许凭证、端口或额外路径".into());
+    }
+    let canonical = format!("https://{host}{path}");
+    if raw.trim() != canonical && !(path == "/" && raw.trim() == format!("https://{host}")) {
+        return Err("请输入规范的 HTTPS 地址".into());
+    }
+    Ok(u)
+}
+
+async fn json<T: serde::de::DeserializeOwned>(mut response: reqwest::Response) -> Result<T,String> {
+    let mut bytes = Vec::new();
+    while let Some(part) = response.chunk().await.map_err(|_| "企业目录响应读取失败")? {
+        if bytes.len()+part.len()>65536 { return Err("企业目录响应过大".into()); }
+        bytes.extend_from_slice(&part);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "企业目录响应格式无效".into())
+}
+
+fn opaque(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len()<=max && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[derive(Deserialize)]
+struct DeviceResponse {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    expires_in: u64,
+    interval: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct Started {
+    user_code: String,
+    retry_after_ms: u64,
+}
+
+pub struct Pending {
+    client: reqwest::Client,
+    issuer: Url,
+    console: Url,
+    device_code: String,
+    expires: Instant,
+    next: Instant,
+    interval: Duration,
+}
+
+#[derive(Deserialize)]
+struct DeviceToken {
+    access_token: Option<String>,
+    token_type: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+pub struct Instance {
+    instance_id: String,
+    name: String,
+    origin: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Directory { instances: Vec<Instance> }
+
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct Poll {
+    pub status: &'static str,
+    retry_after_ms: u64,
+    instances: Vec<Instance>,
+}
+fn waiting(delay: Duration) -> Poll {
+    Poll { status:"waiting", retry_after_ms:delay.as_millis().min(u64::MAX as u128) as u64, instances:vec![] }
+}
+fn validate(directory: Directory, issuer: &Url, console: &Url) -> Result<Vec<Instance>,String> {
+    if directory.instances.len()>100 { return Err("企业目录实例数量超限".into()); }
+    let mut ids=HashSet::new();
+    let mut origins=HashSet::new();
+    for instance in &directory.instances {
+        let id=&instance.instance_id;
+        let endpoint=exact_https(&instance.origin,"/")?;
+        if id.is_empty() || id.len()>48 || !id.as_bytes()[0].is_ascii_lowercase()
+            || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b==b'-')
+            || instance.name.trim().is_empty() || instance.name.chars().count()>80
+            || instance.name.chars().any(char::is_control)
+            || endpoint.origin()==issuer.origin() || endpoint.origin()==console.origin()
+            || !ids.insert(id.clone()) || !origins.insert(endpoint.origin().ascii_serialization()) {
+            return Err("企业目录包含不符合契约的实例".into());
+        }
+    }
+    Ok(directory.instances)
+}
+
+pub async fn start(issuer: &str, console: &str) -> Result<(Pending, Started, Url),String> {
+    let issuer=exact_https(issuer, REALM)?;
+    let console=exact_https(console, "/")?;
+    if issuer.origin()==console.origin() { return Err("IAM 与 Console 须使用独立 HTTPS origin".into()); }
+    let client=reqwest::Client::builder().timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "企业认证初始化失败")?;
+    let endpoint=format!("{}/protocol/openid-connect/auth/device", issuer.as_str());
+    let response=client.post(endpoint).form(&[("client_id",CLIENT),("scope","openid")])
+        .send().await.map_err(|_| "无法访问企业 IAM")?;
+    if !response.status().is_success() { return Err("企业 IAM 未启用目录设备授权，请联系管理员".into()); }
+    let device:DeviceResponse=json(response).await?;
+    let browser=Url::parse(&device.verification_uri).map_err(|_| "企业认证地址无效")?;
+    // Do not open verification_uri_complete: the employee must compare and type the displayed code.
+    if browser.origin()!=issuer.origin() || browser.path()!=format!("{REALM}/device")
+        || browser.query().is_some() || browser.fragment().is_some()
+        || !browser.username().is_empty() || browser.password().is_some()
+        || !opaque(&device.device_code,4096) || device.user_code.len()<4 || device.user_code.len()>24
+        || !device.user_code.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-')
+        || !(30..=900).contains(&device.expires_in) {
+        return Err("企业 IAM 返回了不安全的设备认证信息".into());
+    }
+    let interval=Duration::from_secs(device.interval.unwrap_or(5).clamp(5,60));
+    let now=Instant::now();
+    let started=Started { user_code:device.user_code, retry_after_ms:interval.as_millis() as u64 };
+    Ok((Pending { client, issuer, console, device_code:device.device_code,
+        expires:now+Duration::from_secs(device.expires_in.min(600)), next:now+interval, interval },started,browser))
+}
+
+impl Pending {
+    pub async fn poll(&mut self) -> Result<Poll,String> {
+        let now=Instant::now();
+        if now>=self.expires { return Err("员工认证已过期，请重新发现实例".into()); }
+        if now<self.next { return Ok(waiting(self.next-now)); }
+        self.next=now+self.interval;
+        let endpoint=format!("{}/protocol/openid-connect/token", self.issuer.as_str());
+        let response=self.client.post(endpoint).form(&[
+            ("grant_type","urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id",CLIENT),("device_code",self.device_code.as_str())])
+            .send().await.map_err(|_| "企业 IAM 连接中断，请重新发现实例")?;
+        let status=response.status();
+        let token:DeviceToken=json(response).await?;
+        if Instant::now()>=self.expires { return Err("员工认证已过期，请重新发现实例".into()); }
+        if !status.is_success() {
+            if status==reqwest::StatusCode::BAD_REQUEST {
+                match token.error.as_deref() {
+                    Some("authorization_pending")=>return Ok(waiting(self.interval)),
+                    Some("slow_down")=>{
+                        self.interval=(self.interval+Duration::from_secs(5)).min(Duration::from_secs(120));
+                        self.next=Instant::now()+self.interval;
+                        return Ok(waiting(self.interval));
+                    },
+                    _=>{}
+                }
+            }
+            return Err("员工认证被拒绝、取消或已失效".into());
+        }
+        let value=token.access_token.ok_or("企业目录没有返回访问凭证")?;
+        if token.error.is_some() || !token.token_type.as_deref().is_some_and(|v|v.eq_ignore_ascii_case("bearer"))
+            || !opaque(&value,32768) || value.split('.').count()!=3 {
+            return Err("企业目录凭证格式无效".into());
+        }
+        let endpoint=self.console.join(PATH).map_err(|_| "企业目录地址无效")?;
+        let response=self.client.get(endpoint).bearer_auth(value)
+            .send().await.map_err(|_| "企业目录不可达，请联系管理员")?;
+        if !response.status().is_success() { return Err("企业目录拒绝访问，请检查员工授权及服务配置".into()); }
+        let directory:Directory=json(response).await?;
+        Ok(Poll { status:"ready", retry_after_ms:0, instances:validate(directory,&self.issuer,&self.console)? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_issuer_and_console_policy() {
+        assert!(exact_https("https://iam.example.test/realms/agent-os",REALM).is_ok());
+        assert!(exact_https("https://console.example.test","/").is_ok());
+        for raw in ["http://console.example.test","https://127.0.0.1","https://tauri.localhost",
+            "https://console.example.test:8443","https://a@console.example.test",
+            "https://console.example.test/?token=secret","https://console.example.test/path",
+            "https://console.example.test/#hash"] {
+            assert!(exact_https(raw,"/").is_err(),"{raw}");
+        }
+    }
+    #[test]
+    fn accepts_only_exact_safe_projection() {
+        let issuer=exact_https("https://iam.example.test/realms/agent-os",REALM).unwrap();
+        let console=exact_https("https://console.example.test","/").unwrap();
+        let input=r#"{"instances":[{"instanceId":"dev-a","name":"Dev A","origin":"https://dev-a.example.test"}]}"#;
+        assert_eq!(validate(serde_json::from_str(input).unwrap(),&issuer,&console).unwrap().len(),1);
+        let duplicate=r#"{"instances":[{"instanceId":"dev-a","name":"A","origin":"https://dev.example.test"},{"instanceId":"dev-b","name":"B","origin":"https://dev.example.test"}]}"#;
+        assert!(validate(serde_json::from_str(duplicate).unwrap(),&issuer,&console).is_err());
+        assert!(validate(serde_json::from_str(&input.replace("https://dev-a.example.test","https://console.example.test")).unwrap(),&issuer,&console).is_err());
+        assert!(serde_json::from_str::<Directory>(&input.replace("\"name\":", "\"secret\":\"bad\",\"name\":")).is_err());
+    }
+}

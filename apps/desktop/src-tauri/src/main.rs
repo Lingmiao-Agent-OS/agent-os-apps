@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod connection;
+mod catalog;
 mod release;
+mod app_update;
 use connection::{normalize, probe, is_loopback, Health};
 use serde::Serialize;
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
@@ -43,7 +45,10 @@ struct Host {
     layout: Mutex<Layout>,
     gate: tokio::sync::Mutex<()>,
     install: tokio::sync::Mutex<()>,
+    catalog: tokio::sync::Mutex<Option<catalog::Pending>>,
     install_progress: release::InstallReporter,
+    desktop_download: tokio::sync::Mutex<()>,
+    desktop_progress: Mutex<Option<app_update::DownloadProgress>>,
     next: AtomicU64,
 }
 fn trusted(view: &Webview) -> Result<(), String> {
@@ -252,6 +257,30 @@ async fn workspace_theme(
 }
 
 #[tauri::command]
+async fn workspace_settings(webview: Webview, app: AppHandle, url: String, tab: String) -> Result<bool,String> {
+    trusted(&webview)?;
+    if !["agents","harness","browser"].contains(&tab.as_str()) {return Err("不支持的设置入口".into());}
+    let target=normalize(&url)?;
+    let state=app.state::<Host>();
+    let _gate=state.gate.lock().await;
+    let workspace={
+        let layout=state.layout.lock().map_err(error)?;
+        layout.workspaces.iter().find(|w|Some(&w.label)==layout.active.as_ref() && w.url==target).cloned()
+    };
+    let Some(workspace)=workspace else {return Ok(false);};
+    let Some(view)=app.get_webview(&workspace.label) else {return Ok(false);};
+    let parameters=serde_json::json!({"origin":workspace.url.origin().ascii_serialization(),"path":workspace.url.path(),"tab":tab});
+    let script=format!("({})({parameters})",include_str!("workspace_settings.js").trim());
+    let (sender,receiver)=tokio::sync::oneshot::channel();
+    let sender=Mutex::new(Some(sender));
+    view.eval_with_callback(script,move |result| {
+        if let Ok(mut sender)=sender.lock(){if let Some(sender)=sender.take(){let _=sender.send(result);}}
+    }).map_err(error)?;
+    let Ok(Ok(response))=tokio::time::timeout(Duration::from_secs(2),receiver).await else{return Ok(false);};
+    Ok(serde_json::from_str::<bool>(&response).unwrap_or(false))
+}
+
+#[tauri::command]
 async fn switcher(webview: Webview, app: AppHandle, open: bool) -> Result<(), String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
@@ -357,6 +386,7 @@ struct CloudcliStatus {
     installed_version: Option<String>,
     external_detected: bool,
     external_version: Option<String>,
+    launcher_override: bool,
     running: Option<Local>,
     runtime: release::RuntimeStatus,
 }
@@ -377,6 +407,7 @@ async fn cloudcli_status(webview: Webview, app: AppHandle) -> Result<CloudcliSta
     Ok(CloudcliStatus {
         external_detected,
         external_version,
+        launcher_override: std::env::var_os("CLOUDCLI_BIN").is_some(),
         installed_version: installed.map(|active| active.version),
         running,
         runtime,
@@ -397,6 +428,93 @@ fn open_https_browser(url: &Url) -> Result<(), String> {
     Command::new(opener).arg(url.as_str())
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map(|_| ()).map_err(|_| "无法打开系统浏览器，请重试".into())
+}
+
+#[tauri::command]
+async fn desktop_update_check(webview: Webview, app: AppHandle) -> Result<app_update::UpdateStatus,String> {
+    trusted(&webview)?;
+    app_update::check(&app.package_info().version.to_string()).await
+}
+
+#[tauri::command]
+async fn desktop_update_download(webview: Webview, app: AppHandle, version: String) -> Result<String,String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let _guard=state.desktop_download.try_lock().map_err(|_|"已有灵妙安装包正在下载")?;
+    let root=app.path().download_dir().map_err(error)?;
+    let current=app.package_info().version.to_string();
+    let report=|phase:&'static str,received_bytes:u64,total_bytes:Option<u64>| {
+        if let Ok(mut p)=state.desktop_progress.lock(){
+            *p=Some(app_update::DownloadProgress{version:version.clone(),phase,
+                running:!matches!(phase,"complete"|"failed"),received_bytes,total_bytes});
+        }
+    };
+    report("checking",0,None);
+    let result=app_update::download(&root,&current,&version,report).await;
+    if result.is_err(){
+        if let Ok(mut progress)=state.desktop_progress.lock(){
+            if let Some(p)=progress.as_mut(){p.phase="failed";p.running=false;}
+        }
+    }
+    result.map(|p|p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn desktop_update_progress(webview: Webview, app: AppHandle) -> Result<Option<app_update::DownloadProgress>,String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let progress=state.desktop_progress.lock().map_err(error)?.clone();
+    Ok(progress)
+}
+
+#[tauri::command]
+fn open_desktop_releases(webview: Webview) -> Result<(),String> {
+    trusted(&webview)?;
+    open_https_browser(&app_update::releases_url()?)
+}
+
+#[tauri::command]
+fn open_downloads(webview: Webview, app: AppHandle) -> Result<(),String> {
+    trusted(&webview)?;
+    let dir=app.path().download_dir().map_err(error)?;
+    if !dir.is_dir(){return Err("系统下载目录不可用".into());}
+    #[cfg(target_os="macos")]
+    let opener="/usr/bin/open";
+    #[cfg(target_os="windows")]
+    let opener="explorer.exe";
+    #[cfg(all(unix,not(target_os="macos")))]
+    let opener="xdg-open";
+    Command::new(opener).arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map(|_|()).map_err(|_|"无法打开下载目录".into())
+}
+
+#[tauri::command]
+async fn catalog_start(webview: Webview, app: AppHandle, issuer: String, console: String) -> Result<catalog::Started,String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let mut pending=state.catalog.lock().await;
+    if pending.is_some() { return Err("已有企业认证进行中，请先取消".into()); }
+    let (flow,started,browser)=catalog::start(&issuer,&console).await?;
+    open_https_browser(&browser)?;
+    *pending=Some(flow);
+    Ok(started)
+}
+
+#[tauri::command]
+async fn catalog_poll(webview: Webview, app: AppHandle) -> Result<catalog::Poll,String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let mut pending=state.catalog.lock().await;
+    let result=pending.as_mut().ok_or("没有进行中的企业认证")?.poll().await;
+    if !matches!(&result,Ok(p) if p.status=="waiting") { *pending=None; }
+    result
+}
+
+#[tauri::command]
+async fn catalog_cancel(webview: Webview, app: AppHandle) -> Result<(),String> {
+    trusted(&webview)?;
+    *app.state::<Host>().catalog.lock().await=None;
+    Ok(())
 }
 
 #[tauri::command]
@@ -509,7 +627,7 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress])
+        .invoke_handler(tauri::generate_handler![health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

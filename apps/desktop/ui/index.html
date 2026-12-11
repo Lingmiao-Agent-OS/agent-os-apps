@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>灵妙</title>
   <link rel="stylesheet" href="style.css">
+  <script defer src="maintenance-policy.js"></script>
   <script defer src="main.js"></script>
 </head>
 <body>
@@ -14,7 +15,7 @@
   <div class="bar-actions">
     <span class="connection-status"><span id="dot"></span><span id="status" role="status">未连接</span></span>
     <button id="enterprise-login" type="button" hidden>企业登录</button>
-    <button id="settings" aria-label="灵妙设置" aria-controls="panel">设置</button>
+    <button id="settings" aria-label="灵妙设置" aria-controls="panel">设置<span id="update-dot" class="update-dot" hidden aria-label="发现可用更新"></span></button>
   </div>
 </header>
 <section id="quick-switcher" aria-label="切换工作区" hidden>
@@ -29,7 +30,12 @@
       <button id="back" hidden>返回工作区</button>
     </div>
     <div id="notice" role="status"></div>
-    <section class="card" id="preferences" hidden>
+    <nav class="settings-tabs" aria-label="设置分类">
+      <button type="button" id="tab-general" data-tab="general">常规设置</button>
+      <button type="button" id="tab-maintenance" data-tab="maintenance" aria-current="page">环境与更新</button>
+      <button type="button" id="tab-connections" data-tab="connections">连接管理</button>
+    </nav>
+    <section class="card" id="preferences" data-pane="general" hidden>
       <h2 id="appearance-heading">外观</h2>
       <div class="theme-picker" role="radiogroup" aria-labelledby="appearance-heading">
         <label class="theme-option"><input type="radio" name="theme" value="system"><span><i class="theme-icon monitor" aria-hidden="true"></i>跟随系统</span></label>
@@ -37,19 +43,34 @@
         <label class="theme-option"><input type="radio" name="theme" value="dark"><span><i class="theme-icon moon" aria-hidden="true"></i>深色</span></label>
       </div>
     </section>
-    <section class="card">
+    <section class="card update-header" data-pane="maintenance">
+      <div class="row card-heading"><div><h2>环境与更新</h2><p class="detail">首次安装与日常维护共用，检查不影响正在运行的任务。</p></div><button id="check-all">检查全部</button></div>
+      <label class="auto-check"><input id="auto-check" type="checkbox">启动后自动检查更新（仅检查，不自动安装）</label>
+      <p id="maintenance-summary" class="detail" role="status"></p>
+    </section>
+    <section class="card" data-pane="maintenance">
+      <div class="row card-heading"><div><h2>灵妙 APP</h2><p id="app-current" class="detail">正在读取当前版本</p></div><button id="app-check">检查更新</button></div>
+      <p id="app-release" class="detail" role="status">正式版由 GitHub Releases 提供。</p>
+      <div id="app-download-progress" class="install-progress" hidden><div class="row"><strong id="app-download-phase"></strong><span id="app-download-bytes" class="muted"></span></div><progress id="app-download-bar" max="100" aria-label="APP 下载进度"></progress></div>
+      <p id="app-download-result" class="detail" role="status"></p>
+      <div class="row actions"><button id="app-download" class="primary" hidden>下载安装包</button><button id="app-downloads" hidden>打开下载目录</button><button id="app-releases">正式发布页</button></div>
+      <p class="detail">下载后校验 SHA-256，由你手动安装；不会自动覆盖 APP 或跳过系统安全检查。</p>
+    </section>
+    <section class="card" id="runtime-card" data-pane="maintenance">
+      <div class="row card-heading"><h2>Node.js / npm</h2><button id="recheck-runtime">重新检测</button></div>
+      <p id="runtime-status" class="detail" role="status">正在检查本地环境</p>
+      <div id="runtime-guide" class="runtime-guide" hidden><strong>本地 CloudCLI 安装要求 Node.js 22+ 及 npm</strong><p id="runtime-problem" class="detail" role="status"></p></div>
+      <div class="row actions"><button id="get-node">官方安装 / 更新 Node.js</button></div>
+      <p class="detail">仅连接远程实例时，不要求安装本地 Node.js。</p>
+    </section>
+    <section class="card" data-pane="maintenance">
       <div class="row card-heading"><h2>本地 CloudCLI</h2><button id="checkRelease">检查正式版</button></div>
       <div class="version-grid">
         <div><span class="version-label">本机安装</span><p id="installedVersion">正在检查</p></div>
         <div><span class="version-label">本机运行</span><p id="runningVersion">正在检查</p></div>
       </div>
       <p class="service-note">CloudCLI 在后台独立运行，退出灵妙后仍可连接。</p>
-      <div id="runtime-guide" class="runtime-guide" hidden>
-        <strong>安装或更新需要 Node.js 和 npm</strong>
-        <p id="runtime-problem" class="detail" role="status"></p>
-        <p class="detail">从官网安装 Node.js 22 或更新版本的 LTS（含 npm），完成后回来重新检测。</p>
-        <div class="row actions"><button id="get-node">打开 Node.js 官网</button><button id="recheck-runtime">重新检测</button></div>
-      </div>
+      <p id="activation-info" class="detail" role="status"></p>
       <p id="releaseInfo" role="status" class="detail"></p>
       <section id="install-progress" class="install-progress" aria-label="安装进度" hidden>
         <div class="row"><strong id="install-phase" role="status"></strong><span id="install-elapsed" class="muted"></span></div>
@@ -62,11 +83,31 @@
         <button id="installRelease" class="primary" hidden>安装 CloudCLI</button>
       </div>
     </section>
-    <section class="card">
+    <section class="card" data-pane="maintenance" id="instance-dependencies">
+      <div class="row card-heading"><h2>当前实例的开发依赖</h2><span id="instance-scope" class="scope-tag">尚未连接</span></div>
+      <p id="dependency-target" class="detail">先连接 CloudCLI，再管理该实例的开发工具。</p>
+      <div class="dependency-row"><div><strong>Claude Code / Codex</strong><p class="detail">检测版本、安装更新和模型认证</p></div><button data-settings-tab="agents" disabled>Agents 设置</button></div>
+      <div class="dependency-row"><div><strong>Agent-OS Harness</strong><p class="detail">Skills、Hooks、MCP 与诊断</p></div><button data-settings-tab="harness" disabled>Harness 设置</button></div>
+      <div class="dependency-row"><div><strong>Playwright / 浏览器</strong><p class="detail">浏览器组件、缓存与运行检查</p></div><button data-settings-tab="browser" disabled>浏览器设置</button></div>
+      <p class="detail">操作由当前实例的 CloudCLI 执行，远程依赖不会被装到本机。</p>
+    </section>
+    <section class="card" id="employee-catalog" data-pane="connections">
+      <div class="row card-heading"><h2>企业授权实例</h2></div>
+      <p class="detail">通过 Agent-OS 员工身份查找已授权的 CloudCLI 实例，不需要 Owner 密码。</p>
+      <details id="catalog-settings"><summary>企业目录地址</summary>
+        <label>IAM Issuer<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
+        <label>Console 地址<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
+      </details>
+      <div class="row actions"><button class="primary" type="button" id="catalog-discover">登录并发现实例</button><button type="button" id="catalog-cancel" hidden>取消认证</button></div>
+      <p class="detail" id="catalog-feedback" role="status"></p>
+      <p id="catalog-code" hidden><strong>浏览器校验码：</strong><code id="catalog-user-code"></code></p>
+      <div id="catalog-instances" aria-label="当前员工授权的实例"></div>
+    </section>
+    <section class="card" data-pane="connections">
       <div class="row card-heading"><h2>连接</h2><button id="new">＋ 添加连接</button></div>
       <div id="connections"></div>
     </section>
-    <div class="row footer" id="client-actions" hidden><span id="app-version">灵妙 · 开发预览</span><button id="reconnect">重新连接当前实例</button></div>
+    <div class="row footer" id="client-actions" data-pane="general" hidden><span id="app-version">灵妙 · 开发预览</span><button id="reconnect">重新连接当前实例</button></div>
   </div>
 </main>
 <dialog id="connection-dialog" aria-labelledby="connection-title">

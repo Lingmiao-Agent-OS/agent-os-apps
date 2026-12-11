@@ -53,7 +53,8 @@ button:focus-visible, input:focus-visible, .theme-option:has(input:focus-visible
 .bar-actions { justify-self: end; gap: 10px; }
 .connection-status { gap: 5px; }
 #status { font-size: 11px; color: var(--muted); white-space: nowrap; }
-#settings { font-size: 12px; padding: 4px 8px; }
+#settings { font-size: 12px; padding: 4px 8px; position: relative; }
+.update-dot { position:absolute; right:2px; top:2px; width:6px; height:6px; border-radius:50%; background:#ef4444; }
 #dot { width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; flex: none; }
 #dot[data-ok=true] { background: #10b981; }
 .content { width: min(100%, 800px); margin: 0 auto; padding: 28px 24px 32px; }
@@ -163,3 +164,15 @@ h2 { font-size: 15px; line-height: 1.45; }
 .install-progress summary { cursor: pointer; }
 .install-progress pre { max-height: 136px; overflow: auto; white-space: pre-wrap; font: 11px ui-monospace, monospace; }
 .install-progress[data-failed=true] strong { color: var(--danger); }
+.settings-tabs { display:flex; gap:6px; border-bottom:1px solid var(--line); padding:0 0 8px; }
+.settings-tabs button { border-color:transparent; background:transparent; color:var(--muted); }
+.settings-tabs button[aria-current=page] { background:var(--wash); color:var(--accent); border-color:var(--selected); }
+.auto-check { display:flex; gap:8px; align-items:center; color:var(--muted); margin-top:12px; }
+.dependency-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 0; border-bottom:1px solid var(--line); }
+.dependency-row .detail { margin-top:3px; }
+.dependency-row button { flex:none; }
+.scope-tag { background:var(--subtle); color:var(--muted); padding:4px 8px; border-radius:7px; font-size:11px; }
+#activation-info:not(:empty), #maintenance-summary:not(:empty) { overflow-wrap:anywhere; }
+#app-download-result { overflow-wrap:anywhere; }
+@media(max-width:700px){.content{padding:18px 14px 24px}.dependency-row{flex-wrap:wrap}.update-header .row{flex-wrap:wrap}}
+

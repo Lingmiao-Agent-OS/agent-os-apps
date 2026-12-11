@@ -1,0 +1,43 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const vm=require('node:vm');
+const policy=require('../apps/desktop/ui/maintenance-policy.js');
+const read=p=>fs.readFileSync(path.resolve(__dirname,'..',p),'utf8');
+test('numeric versions and external installs never trigger a downgrade',()=>{
+  assert.equal(policy.newer('1.37.12.10','1.37.12.2'),true);
+  assert.equal(policy.newer('bad','1.2.3'),false);
+  assert.equal(policy.localCandidate({installedVersion:'1.37.12.2'},'1.37.12.10'),'1.37.12.10');
+  assert.equal(policy.localCandidate({externalDetected:true,externalVersion:'2.0.0'},'1.9.9'),null);
+  assert.equal(policy.localCandidate({running:{health:{version:'2.0.0'}}},'1.9.9'),null);
+  assert.equal(policy.localCandidate({},'1.2.3'),'1.2.3');
+  assert.equal(policy.pendingActivation({installedVersion:'2.0.0',running:{health:{version:'1.0.0'}}}),true);
+});
+test('scope and native settings intent are restricted to the selected instance',()=>{
+  assert.equal(policy.workspaceScope({url:'http://127.0.0.1:3001/'}),'local');
+  assert.equal(policy.workspaceScope({url:'https://cloud.example.com/'}),'remote');
+  assert.equal(policy.workspaceScope(null),'none');
+  const src=read('apps/desktop/src-tauri/src/workspace_settings.js');
+  let events=[];
+  class CustomEvent {constructor(name,opts){this.type=name;Object.assign(this,opts);}}
+  const context={location:{origin:'https://cloud.example.com',pathname:'/cloud/'},CustomEvent,
+    window:{dispatchEvent:event=>{events.push(event);return false;}}};
+  const open=(tab,origin='https://cloud.example.com',p='/cloud/')=>vm.runInNewContext('('+src+')('+JSON.stringify({origin,path:p,tab})+')',context);
+  assert.equal(open('harness'),true);assert.equal(events.length,1);assert.equal(events[0].detail.tab,'harness');
+  assert.equal(open('agents','https://other.example.com'),false);
+  assert.equal(open('browser',undefined,'/other/'),false);
+  assert.equal(open('exec'),false);assert.equal(events.length,1);
+  context.window.dispatchEvent=()=>true;assert.equal(open('agents'),false,'older server does not acknowledge navigation');
+});
+test('maintenance UI exposes persistent tabs and manual update paths without expanding remote IPC',()=>{
+  const html=read('apps/desktop/ui/index.html'),js=read('apps/desktop/ui/main.js'),rust=read('apps/desktop/src-tauri/src/main.rs');
+  for(const id of ['tab-general','tab-maintenance','tab-connections','app-check','app-download','check-all','auto-check','runtime-card','instance-dependencies'])
+    assert.match(html,new RegExp('id="'+id+'"'));
+  assert.match(js,/void checkAllUpdates\(/);
+  assert.match(js,/workspace_settings/);
+  assert.match(rust,/async fn desktop_update_download/);
+  assert.match(rust,/trusted\(&webview\)\?/);
+  const cap=JSON.parse(read('apps/desktop/src-tauri/capabilities/shell.json'));
+  assert.deepEqual(cap.webviews,['shell']);
+});
