@@ -4,18 +4,20 @@ on:
     branches: [main]
     paths:
       - 'apps/desktop/**'
+      - '.github/scripts/check-distribution.cjs'
       - 'tests/**'
       - '.github/workflows/build-windows-preview.yml'
   pull_request:
     paths:
       - 'apps/desktop/**'
+      - '.github/scripts/check-distribution.cjs'
       - 'tests/**'
       - '.github/workflows/build-windows-preview.yml'
   workflow_dispatch:
 permissions:
   contents: read
 
-# Optional public origins and Ed25519 verification keys only. No private signing material.
+# Public origins and Ed25519 verification keys only. Required for main builds.
 env:
   LINGMIAO_DISTRIBUTION: ${{ vars.LINGMIAO_DISTRIBUTION }}
 jobs:
@@ -32,6 +34,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Verify public distribution settings
+        if: github.ref == 'refs/heads/main'
+        run: node .github/scripts/check-distribution.cjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -99,6 +104,10 @@ jobs:
           $installed = Join-Path $target 'lingmiao.exe'
           if (-not (Test-Path -LiteralPath $installed -PathType Leaf)) { throw 'Installed executable missing' }
           Assert-X64PE $installed
+          if ($env:GITHUB_REF -eq 'refs/heads/main') {
+            node .github/scripts/check-distribution.cjs "$installed"
+            if ($LASTEXITCODE -ne 0) { throw 'Installed distribution profile verification failed' }
+          }
           $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installed).Hash
           $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash
           if ($actual -ne $expected) { throw "Installed executable differs from build (installed=$actual, build=$expected)" }

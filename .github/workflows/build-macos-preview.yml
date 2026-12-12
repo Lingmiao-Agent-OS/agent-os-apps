@@ -4,17 +4,19 @@ on:
     branches: [main]
     paths:
       - 'apps/desktop/**'
+      - '.github/scripts/check-distribution.cjs'
       - '.github/workflows/build-macos-preview.yml'
   pull_request:
     paths:
       - 'apps/desktop/**'
+      - '.github/scripts/check-distribution.cjs'
       - '.github/workflows/build-macos-preview.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Optional public origins and Ed25519 verification keys only. No private signing material.
+# Public origins and Ed25519 verification keys only. Required for main builds.
 env:
   LINGMIAO_DISTRIBUTION: ${{ vars.LINGMIAO_DISTRIBUTION }}
 
@@ -30,6 +32,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Verify public distribution settings
+        if: github.ref == 'refs/heads/main'
+        run: node .github/scripts/check-distribution.cjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
@@ -80,6 +85,9 @@ jobs:
           grep -Fx 'Signature=adhoc' <<< "$mounted_signature"
           executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
           cmp "$app/Contents/MacOS/$executable" "$mounted/Contents/MacOS/$executable"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            node .github/scripts/check-distribution.cjs "$mounted/Contents/MacOS/$executable"
+          fi
           # Ad-hoc signing is not Developer ID notarization. An assessment
           # rejection is diagnostic only and must never be reported as acceptance.
           spctl --assess --type execute --verbose=4 "$mounted" || echo 'Gatekeeper assessment not accepted (expected for unnotarized preview).'
