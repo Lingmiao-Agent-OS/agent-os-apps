@@ -335,6 +335,28 @@ async fn agent_command(path: &Path, home: &Path) -> Command {
     }
     cmd
 }
+// Only update a verified global npm launcher in its original Node prefix.
+// An arbitrary wrapper or a different Node installation must not be replaced.
+fn npm_prefix(agent: Agent, path: &Path) -> Option<PathBuf> {
+    let bin = path.parent()?;
+    let prefix = bin.parent()?;
+    let expected = prefix
+        .join("lib/node_modules")
+        .join(agent.package())
+        .join(match agent {
+            Agent::Codex => "bin/codex.js",
+            Agent::Claude => "cli.js",
+        });
+    if !cfg!(unix)
+        || bin.file_name()? != "bin"
+        || !bin.join("node").is_file()
+        || !bin.join("npm").is_file()
+        || path.canonicalize().ok()? != expected.canonicalize().ok()?
+    {
+        return None;
+    }
+    Some(prefix.to_owned())
+}
 async fn package(agent: Agent, home: &Path, action: &str) -> Result<(), String> {
     let existing = find(agent, home);
     let managed = existing
@@ -351,6 +373,16 @@ async fn package(agent: Agent, home: &Path, action: &str) -> Result<(), String> 
             cmd.arg("update");
             execute(cmd, home, 240).await?;
             return Ok(());
+        }
+        if action == "update" {
+            if let Some(prefix) = npm_prefix(agent, &path) {
+                let mut npm = release::npm_command(&prefix.join("bin/node"), home)?;
+                npm.args(["install", "--global", "--no-audit", "--no-fund", "--prefix"])
+                    .arg(prefix)
+                    .arg(format!("{}@latest", agent.package()));
+                execute(npm, home, 300).await?;
+                return Ok(());
+            }
         }
         return Err("外部安装请通过原安装工具管理，灵妙不会覆盖或卸载".into());
     }
@@ -423,6 +455,7 @@ pub async fn run(
     status["managed"] = json!(path
         .as_ref()
         .is_some_and(|p| p.parent() == Some(bin(home).as_path())));
+    status["npm"] = json!(path.as_ref().and_then(|p| npm_prefix(agent, p)).is_some());
     status["native"] = json!(
         agent == Agent::Claude
             && path
@@ -480,6 +513,41 @@ mod tests {
             config(agent, &p, "restore", Some(&edit)).unwrap();
             assert_eq!(read(&p).unwrap(), raw);
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn npm_update_requires_an_exact_launcher_in_the_same_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let cli = dir
+            .path()
+            .join("lib/node_modules/@openai/codex/bin/codex.js");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        for file in [bin.join("npm"), bin.join("node"), cli.clone()] {
+            fs::write(file, "").unwrap()
+        }
+        std::os::unix::fs::symlink(&cli, bin.join("codex")).unwrap();
+        assert_eq!(
+            npm_prefix(Agent::Codex, &bin.join("codex")).as_deref(),
+            Some(dir.path())
+        );
+        assert!(npm_prefix(Agent::Claude, &bin.join("codex")).is_none());
+        assert!(npm_prefix(Agent::Codex, &bin.join("npm")).is_none());
+    }
+    #[test]
+    fn model_only_edit_in_empty_claude_file_does_not_create_null_env() {
+        let edit = Edit {
+            revision: revision(""),
+            model: "demo".into(),
+            endpoint: String::new(),
+            key: String::new(),
+        };
+        let (_, text) = fields(Agent::Claude, "", Some(&edit)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"model":"demo"})
+        );
     }
     #[test]
     fn reject_invalid_and_sensitive_urls() {

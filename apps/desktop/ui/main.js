@@ -677,7 +677,7 @@ if(last){
 let agentRevision='',agentRequest=0,pendingAction='';
 const confirmations={
   install:'使用 npm 在本机用户目录安装最新稳定版，仅供灵妙托管服务使用。',
-  update:'使用原生 Claude 更新器或灵妙托管的 npm 目录更新程序。正在运行的会话不会重启。',
+  update:'使用 Claude 原生更新器或在原 npm 安装目录更新程序，终端也会使用更新后的版本。正在运行的会话不会重启。',
   repair:'在灵妙托管目录重新安装最新版本，保留用户配置。',
   remove:'仅卸载灵妙安装的工具，保留配置与备份。',
   save:'更新用户配置并保留上一个版本。填写的新密钥将以明文写入工具配置，备份可能含旧密钥。请核对地址是否可信。',
@@ -704,7 +704,7 @@ async function agentAction(action){
     if(request!==agentRequest||pane!==agent)return;
     if(action==='test'){result.textContent=data.result;return;}
     agentRevision=data.revision;
-    $('agent-version').textContent=data.executable?(data.version+' · '+(data.managed?'灵妙托管':'外部安装')):'未找到可执行程序';
+    $('agent-version').textContent=data.executable?(data.version+' · '+(data.managed?'灵妙托管':data.npm?'npm 安装':data.native?'原生安装':'外部安装')):'未找到可执行程序';
     $('agent-executable').textContent=data.executable||'可以先填写配置，或使用 npm 安装。';
     $('agent-auth').textContent=data.auth;
     $('agent-path').textContent=data.path;
@@ -713,9 +713,9 @@ async function agentAction(action){
     $('agent-endpoint').value=data.endpoint;
     $('agent-key').value='';
     $('agent-note').textContent=(agent==='codex'?'自定义供应商使用 Responses API。切换地址需同时提供新密钥。':'保留现有认证方式。')+' 密钥写入用户配置文件。环境变量和项目配置可能影响实际生效值。';
-    const show={install:!data.executable,update:data.managed||data.native,remove:data.managed,repair:data.managed,restore:data.backup};
+    const show={install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
     for(const b of buttons)b.hidden=show[b.dataset.agent]===false;
-    result.textContent=action==='inspect'?'检测完成。外部安装由原安装工具维护。':'操作完成。新配置将在下次启动工具时读取。';
+    result.textContent=action==='inspect'?'检测完成。灵妙只会卸载自己安装的工具。':'操作完成。新配置将在下次启动工具时读取。';
   }catch(error){
     if(request!==agentRequest||pane!==agent)return;
     if(action==='inspect')$('agent-version').textContent='检测未完成';
