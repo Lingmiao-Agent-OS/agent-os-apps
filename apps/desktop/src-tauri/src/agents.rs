@@ -330,7 +330,7 @@ async fn execute(mut command: Command, home: &Path, seconds: u64) -> Result<Stri
 }
 async fn agent_command(path: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(path);
-    if let Ok(node) = release::node_command(home).await {
+    if let Ok(Ok(node)) = tokio::time::timeout(Duration::from_secs(3), release::node_command(home)).await {
         cmd.envs(node.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
     }
     cmd
@@ -418,38 +418,11 @@ pub async fn run(
     if matches!(action, "install" | "update" | "remove" | "repair") {
         package(agent, home, action).await?
     }
-    let mut status = config(agent, &file, action, edit.as_ref())?;
     if action == "test" {
-        let raw = status["endpoint"].as_str().unwrap_or("");
-        let base = if raw.is_empty() {
-            if agent == Agent::Claude {
-                "https://api.anthropic.com"
-            } else {
-                "https://api.openai.com/v1"
-            }
-        } else {
-            raw
-        };
-        let suffix = if agent == Agent::Claude && !base.trim_end_matches('/').ends_with("/v1") {
-            "/v1/models"
-        } else {
-            "/models"
-        };
-        let url = endpoint_url(&format!("{}{suffix}", base.trim_end_matches('/')))?;
-        let response = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|_| "无法初始化连接")?
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| "连接失败，请检查地址、网络和证书")?;
-        status["result"] = json!(format!(
-            "服务响应 HTTP {}，仅测试网络连通性，未发送密钥。",
-            response.status().as_u16()
-        ));
+        let path = find(agent, home).ok_or("未找到本机可执行程序")?;
+        return probe_model(agent, agent_command(&path, home).await).await;
     }
+    let mut status = config(agent, &file, action, edit.as_ref())?;
     let path = find(agent, home);
     status["executable"] = json!(path);
     status["managed"] = json!(path
@@ -466,7 +439,7 @@ pub async fn run(
     if let Some(path) = path {
         let mut cmd = agent_command(&path, home).await;
         cmd.arg("--version");
-        status["version"] = json!(execute(cmd, home, 8)
+        status["version"] = json!(execute(cmd, home, 5)
             .await
             .ok()
             .and_then(|s| s
@@ -563,4 +536,65 @@ mod tests {
         assert!(fields(Agent::Codex, "malformed =", None).is_err());
         assert!(fields(Agent::Claude, "[]", None).is_err());
     }
+}
+
+fn check_reply(success: bool, reply: &str, diagnostic: &str) -> Result<(), String> {
+    if success && reply.trim() == "OK" {
+        return Ok(());
+    }
+    // Never forward provider responses, paths or CLI logs to the webview.
+    let err = diagnostic.to_ascii_lowercase();
+    let has = |items: &[&str]| items.iter().any(|s| err.contains(*s));
+    Err(if has(&["operation not permitted", "permission denied", "readonly database"]) {
+        "CLI 无法访问本机目录，请检查配置与缓存目录的读写权限"
+    } else if has(&["401", "403", "unauthorized", "authentication", "not logged in", "api key"]) {
+        "认证失败，请检查本机登录状态和密钥"
+    } else if has(&["429", "quota", "rate limit", "insufficient"]) {
+        "请求被限流或额度不足"
+    } else if has(&["model not", "unsupported model", "model_not_found", "does not exist", "not supported"]) {
+        "当前供应商不支持该测试模型，请检查模型权限"
+    } else if has(&["connection refused", "network", "timeout", "certificate", "dns", "timed out", "error sending request"]) {
+        "连接失败，请检查网络、代理和服务地址"
+    } else if has(&["unexpected argument", "unknown option"]) {
+        "本机 CLI 不支持检测参数，请先更新"
+    } else {
+        "未收到预期回复，请检查 CLI 登录、模型权限和本机配置"
+    }.into())
+}
+
+async fn probe_model(agent: Agent, mut cmd: Command) -> Result<Value, String> {
+    let tmp = tempfile::tempdir().map_err(|_| "无法创建临时检测目录")?;
+    let file = tmp.path().join("reply.txt");
+    let model = match agent {
+        Agent::Claude => {
+            cmd.args(["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config",
+                "--no-session-persistence", "--disable-slash-commands", "--settings",
+                r#"{"disableAllHooks":true}"#, "--output-format", "text"]);
+            "Haiku"
+        }
+        Agent::Codex => {
+            cmd.args(["exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
+                "--ignore-rules", "-m", "gpt-6-luna", "-c", r#"model_reasoning_effort="low""#, "-o"]).arg(&file);
+            "gpt-6-luna"
+        }
+    };
+    cmd.current_dir(tmp.path()).stdin(Stdio::null())
+        .arg("Reply with exactly OK and nothing else. Do not use tools.");
+    let output = tokio::time::timeout(Duration::from_secs(30),
+        tokio::process::Command::from(cmd).kill_on_drop(true).output()).await
+        .map_err(|_| "模型请求超过 30 秒，请检查网络或稍后重试")?
+        .map_err(|_| "无法运行本机 CLI")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reply = if agent == Agent::Codex { fs::read_to_string(file).unwrap_or_default() } else { stdout.to_string() };
+    check_reply(output.status.success(), &reply, &format!("{} {}", stdout, String::from_utf8_lossy(&output.stderr)))?;
+    Ok(json!({"result":format!("{model} 检测通过，已收到模型回复 OK。")}))
+}
+
+#[test]
+fn require_real_reply() {
+    assert!(check_reply(true, "OK\n", "").is_ok());
+    assert!(check_reply(false, "OK", "401 secret").is_err());
+    assert!(check_reply(true, "HTTP 200", "").is_err());
+    assert!(!check_reply(false, "", "401 secret").unwrap_err().contains("secret"));
+    assert!(check_reply(false, "", "Operation not permitted").unwrap_err().contains("权限"));
 }

@@ -308,9 +308,14 @@ function showCloudcli(){
   $('runtime-guide').hidden=!runtime.problem;
   $('runtime-problem').textContent=runtime.problem||'';
   $('activation-info').textContent=launcherOverride?'已指定 CLOUDCLI_BIN，实际启动仍使用该外部路径；灵妙托管更新不会覆盖它。'
-    :maintenance.pendingActivation(cloudcli)?'新版本已安装，后台仍运行旧版。当前任务不会被停止；在确认旧服务安全退出后，使用「启动本机」启动新版本。'
+    :maintenance.pendingActivation(cloudcli)?'新版本已安装，后台仍运行旧版。请先保存任务，再点击「重启」切换到已安装版本。'
     :running&&installedVersion&&running.health.version&&running.health.version!==installedVersion?'安装版本与运行版本不同，当前运行服务不会被自动替换。'
     :externalDetected?'外部安装继续由原安装方式维护。若选择安装灵妙托管版本，将保留原外部安装。':'';
+  const locked=busy||installRequested||installSnapshot?.running||!running||!cloudcli.serviceId;
+  $('stop-service').disabled=Boolean(locked);
+  $('restart-service').disabled=Boolean(locked||!installedVersion||launcherOverride);
+  $('restart-service').textContent=maintenance.pendingActivation(cloudcli)?'重启至 '+installedVersion:'重启服务';
+  if(running&&!cloudcli.serviceId)$('activation-info').textContent='无法确认当前进程由灵妙托管，请在原启动位置管理该服务。';
   $('start').textContent=running?'连接本机':'启动本机';
   $('start').disabled=busy||(!installedVersion&&!externalDetected&&!running);
   $('checkRelease').disabled=busy||checkingCloudcli||installRequested;
@@ -472,9 +477,9 @@ $('installRelease').onclick=async()=>{
 async function local(cmd){
   notice(cmd==='start_local'?'正在启动本机服务……':'正在查找本机实例……');
   const found=await invoke(cmd);if(!found)throw Error('未发现本机 CloudCLI');
-  if(cloudcli){cloudcli.running=found;showCloudcli();}
+  if(cloudcli){cloudcli.running=found;showCloudcli();void refreshCloudcli().catch(()=>{});}
   const item={id:'local',name:'本地 CloudCLI',url:normalize(found.url)};
-  state.items=state.items.filter(x=>x.id!=='local');state.items.unshift(item);save();await connect(item);
+  state.items=state.items.filter(x=>x.id!=='local');state.items.unshift(item);save();await connect(item,false,null,true);
 }
 $('current').onclick=()=>run(toggleSwitcher);
 $('manage-connections').onclick=()=>run(()=>showPanel('connect'));
@@ -696,11 +701,21 @@ async function agentAction(action){
   }
   for(const b of buttons)b.disabled=true;
   const result=$('agent-result');
-  result.textContent='正在处理本机 '+name+'…';
+  const model=agent==='claude'?'Haiku':'gpt-6-luna';
+  if(action==='inspect')$('probe-note').hidden=true;
+  document.querySelector('[data-agent="test"]').textContent='检测模型 · '+model;
+  result.textContent=action==='test'?'正在请求 '+model+'，模型响应等待上限 30 秒…':'正在处理本机 '+name+'…';
   const edit=['save','restore'].includes(action)?{revision:agentRevision,model:$('agent-model').value.trim(),endpoint:$('agent-endpoint').value.trim(),key:$('agent-key').value.trim()}:null;
   if(edit)$('agent-key').value='';
   try{
-    const data=await invoke('local_agent',{agent,action,edit});
+    const task=invoke('local_agent',{agent,action,edit});
+    const timeout=action==='inspect'?11000:action==='test'?38000:0;
+    let timer,data;
+    try{
+      data=timeout?await Promise.race([task,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('检测超时，请重试。')),timeout);
+      })]):await task;
+    }finally{clearTimeout(timer);}
     if(request!==agentRequest||pane!==agent)return;
     if(action==='test'){result.textContent=data.result;return;}
     agentRevision=data.revision;
@@ -713,9 +728,10 @@ async function agentAction(action){
     $('agent-endpoint').value=data.endpoint;
     $('agent-key').value='';
     $('agent-note').textContent=(agent==='codex'?'自定义供应商使用 Responses API。切换地址需同时提供新密钥。':'保留现有认证方式。')+' 密钥写入用户配置文件。环境变量和项目配置可能影响实际生效值。';
-    const show={install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
+    $('probe-note').hidden=!data.executable;
+    const show={test:Boolean(data.executable),install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
     for(const b of buttons)b.hidden=show[b.dataset.agent]===false;
-    result.textContent=action==='inspect'?'检测完成。灵妙只会卸载自己安装的工具。':'操作完成。新配置将在下次启动工具时读取。';
+    result.textContent=action==='inspect'?'本机信息已刷新，尚未请求模型。':'操作完成。新配置将在下次启动工具时读取。';
   }catch(error){
     if(request!==agentRequest||pane!==agent)return;
     if(action==='inspect')$('agent-version').textContent='检测未完成';
@@ -725,10 +741,43 @@ async function agentAction(action){
 for(const b of document.querySelectorAll('[data-agent]'))b.onclick=()=>{
   const action=b.dataset.agent;
   if(!confirmations[action])return void agentAction(action);
-  pendingAction=action;
+  pendingAction=()=>agentAction(action);
   $('agent-confirm-title').textContent=b.textContent+' · '+$('agent-name').textContent;
   $('agent-confirm-text').textContent=confirmations[action]+(action==='save'?' 目标地址为 '+($('agent-endpoint').value.trim()||'默认地址')+'。':'');
   $('agent-confirm').showModal();
 };
-$('agent-accept').onclick=()=>{$('agent-confirm').close();void agentAction(pendingAction);};
+$('agent-accept').onclick=()=>{$('agent-confirm').close();void pendingAction();};
 $('agent-cancel').onclick=()=>$('agent-confirm').close();
+
+for(const restart of [true,false]){
+  const button=$(restart?'restart-service':'stop-service');
+  button.onclick=()=>{
+    const serviceId=cloudcli?.serviceId;
+    if(!serviceId||busy)return;
+    $('agent-confirm-title').textContent=button.textContent+' · 本地 CloudCLI';
+    $('agent-confirm-text').textContent='将断开所有连接到本机服务的客户端，正在执行的任务可能中断。请先保存工作。'+
+      (restart?'随后启动已安装版本 '+cloudcli.installedVersion+'。':'之后可随时点击「启动本机」。');
+    pendingAction=()=>run(()=>controlService(serviceId,restart));
+    $('agent-confirm').showModal();
+  };
+}
+async function controlService(serviceId,restart){
+  const result=$('service-result');
+  result.textContent=restart?'正在重启本机服务…':'正在停止本机服务…';
+  const previous=isOwnerTarget(active)?active:null;
+  try{
+    const found=await invoke('control_local',{serviceId,restart});
+    if(previous){
+      clearInterval(poll);active=null;
+      $('currentName').textContent='选择工作区';status('已断开');
+    }
+    if(state.last==='local'){state.last=null;save();}
+    result.textContent=found?'已重启，本机运行 '+found.health.version:'服务已停止。';
+    if(found&&previous)await connect(previous,false,null,true);
+  }catch(error){
+    result.textContent=error?.message||String(error);
+  }finally{
+    await localCheckPromise?.catch(()=>{});
+    await refreshCloudcli().catch(()=>{result.textContent+=' 请重新检查运行状态。';});
+  }
+}

@@ -50,10 +50,15 @@ try{
             if(!window.__flags.catalogReady)return {status:'waiting',retryAfterMs:1000};
             return {status:'ready',instances:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
           case 'check_connection':return {enterpriseSso:true,ownerReady:true,needsSetup:false,health:running.health};
-          case 'local_agent':return {version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:'',auth:'CLI',path:'/fixture/config',result:'HTTP 401'};
+          case 'control_local':
+            if(args.serviceId!=='managed')throw Error('wrong identity');
+            window.__flags.stopped=!args.restart;
+            if(args.restart)running.health.version='1.37.12.1';
+            return args.restart?running:null;
+          case 'local_agent':return {version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:'',auth:'CLI',path:'/fixture/config',result:'收到模型回复 OK'};
           case 'workspace_settings':return window.__flags.acceptNavigation;
           case 'cloudcli_status':return fixture.mode==='local'
-            ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
+            ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,serviceId:'managed',running:window.__flags.stopped?null:running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
             :{installedVersion:null,externalDetected:false,externalVersion:null,running:null,runtime:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
           case 'cloudcli_latest':return {version:'1.37.12.1'};
           case 'desktop_update_check':
@@ -120,6 +125,9 @@ try{
     const {page,context,errors}=await open({mode:'local'});
     await hidden(page,'#panel');await page.locator('#settings').click();
     await visible(page,'#installRelease');await includes(page,'#installedVersion','1.37.9.1');
+    await page.locator('#stop-service').click();
+    await page.locator('#agent-cancel').click();
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='control_local')),false);
     await page.locator('#installRelease').click();
     await page.waitForFunction(()=>typeof window.__gates.install==='function');
     await visible(page,'#install-progress');
@@ -139,6 +147,15 @@ try{
     await visible(page,'#app-downloads');
     await page.screenshot({path:path.join(out,'maintenance-ready.png'),fullPage:true});
     assert.deepEqual(errors,[]);
+    await page.locator('#restart-service').click();
+    await page.locator('#agent-accept').click();
+    await hidden(page,'#panel');
+    await page.locator('#settings').click();
+    await includes(page,'#runningVersion','1.37.12.1');
+    await page.locator('#stop-service').click();
+    await page.locator('#agent-accept').click();
+    await includes(page,'#runningVersion','未发现服务');
+    assert.equal(await page.locator('#stop-service').isDisabled(),true);
     report.push('local install progress survives tabs/workspace, pending activation, verified download UI');
     await context.close();
   }
@@ -148,6 +165,9 @@ try{
       await page.locator('[data-tab="'+agent+'"]').click();
       await includes(page,'#agent-executable','/fixture/bin/'+agent);
       await hidden(page,'[data-agent="remove"]');
+      assert.equal(await page.evaluate(a=>window.__calls.some(c=>c.cmd==='local_agent'&&c.args.agent===a&&c.args.action==='test'),agent),false);
+      await page.locator('[data-agent="test"]').click();
+      await includes(page,'#agent-result','回复 OK');
       await page.locator('#agent-model').fill('custom');
       await page.locator('#agent-key').fill('synthetic-only');
       await page.locator('[data-agent="save"]').click();

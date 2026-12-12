@@ -113,7 +113,7 @@ pub async fn latest() -> Result<Release, String> {
     select(&serde_json::from_slice(&body).map_err(|_| "OSS 版本索引无效")?)
 }
 
-fn package_dir(prefix: &Path) -> PathBuf {
+pub(super) fn package_dir(prefix: &Path) -> PathBuf {
     let modules = if cfg!(windows) {
         "node_modules"
     } else {
@@ -122,7 +122,7 @@ fn package_dir(prefix: &Path) -> PathBuf {
     prefix.join(modules).join(PACKAGE)
 }
 
-fn verify_package(prefix: &Path, version: &str) -> Result<PathBuf, String> {
+pub(super) fn verify_package(prefix: &Path, version: &str) -> Result<PathBuf, String> {
     let package = package_dir(prefix);
     let manifest: Value = serde_json::from_slice(
         &fs::read(package.join("package.json")).map_err(|_| "找不到 CloudCLI 安装清单")?,

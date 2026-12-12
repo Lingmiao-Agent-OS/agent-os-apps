@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agents;
+mod service;
 mod managed;
 mod connection;
 mod catalog;
@@ -404,6 +405,7 @@ struct CloudcliStatus {
     external_detected: bool,
     external_version: Option<String>,
     launcher_override: bool,
+    service_id: Option<String>,
     running: Option<Local>,
     runtime: release::RuntimeStatus,
 }
@@ -421,7 +423,9 @@ async fn cloudcli_status(webview: Webview, app: AppHandle) -> Result<CloudcliSta
     };
     let runtime = release::runtime_status(&home).await;
     let running = discover_impl(&app).await;
+    let root = install_root(&app)?;
     Ok(CloudcliStatus {
+        service_id: running.as_ref().and_then(|local| service::identity(&home, &root, local)),
         external_detected,
         external_version,
         launcher_override: std::env::var_os("CLOUDCLI_BIN").is_some(),
@@ -602,23 +606,41 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
     if let Some(found) = discover_impl(&app).await {
         return Ok(found);
     }
-    let root = install_root(&app)?;
+    lifecycle(&app, None).await?.ok_or_else(|| "未启动服务".into())
+}
+
+#[tauri::command]
+async fn control_local(webview: Webview, app: AppHandle, service_id: String, restart: bool) -> Result<Option<Local>, String> {
+    trusted(&webview)?;
+    lifecycle(&app, Some((service_id, restart))).await
+}
+
+async fn lifecycle(app: &AppHandle, control: Option<(String, bool)>) -> Result<Option<Local>, String> {
+    let host = app.state::<Host>();
+    let _guard = host.install.try_lock().map_err(|_| "CloudCLI 正在安装或切换服务，请稍候")?;
+    let root = install_root(app)?;
     std::fs::create_dir_all(&root).map_err(error)?;
     let gate = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(root.join("start.lock")).map_err(error)?;
-    gate.try_lock().map_err(|_| "另一个窗口正在启动 CloudCLI，请稍后重新发现")?;
-    if let Some(found) = discover_impl(&app).await {
-        return Ok(found);
-    }
-
-    let socket = std::net::TcpListener::bind(("127.0.0.1", 3001))
-        .map_err(|_| "3001 端口已被占用，且不是已识别的 CloudCLI；请手动启动或连接".to_string())?;
+    gate.try_lock().map_err(|_| "另一个窗口正在操作 CloudCLI，请稍后重新发现")?;
     let home = app.path().home_dir().map_err(error)?;
+    if let Some((id, false)) = &control {
+        service::stop(&home, &root, id).await?;
+        return Ok(None);
+    }
+    if control.is_none() {
+        if let Some(found) = discover_impl(app).await { return Ok(Some(found)); }
+    } else if std::env::var_os("CLOUDCLI_BIN").is_some() || release::installed(&root)?.is_none() {
+        return Err("重启需要可用的托管安装且未指定外部启动路径".into());
+    }
+    // Resolve the active package and runtime before interrupting a running service.
+    let mut expected_version = None;
     let mut command = if std::env::var_os("CLOUDCLI_BIN").is_some() {
         external_launcher(&home).await?.ok_or("未找到 CLOUDCLI_BIN")?
     } else if let Some(active) = release::installed(&root)? {
         let mut command = release::node_command(&home).await?;
         let entry=active.entry(&root)?;
+        expected_version = Some(active.version);
         if entry.parent().and_then(Path::parent).is_some_and(|p|p.join("auth/desktop-proof.js").is_file()){
             let _=managed::prepare(&mut command);
         }
@@ -627,6 +649,11 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
     } else {
         external_launcher(&home).await?.ok_or("未检测到 CloudCLI，请先从灵妙 OSS 安装")?
     };
+    if let Some((id, true)) = &control {
+        service::stop(&home, &root, id).await?;
+    }
+    let socket = std::net::TcpListener::bind(("127.0.0.1", 3001))
+        .map_err(|_| "3001 端口已被占用，请重新发现服务".to_string())?;
     command.arg("start").env("HOST", "127.0.0.1").env("SERVER_PORT", "3001").env("PORT", "3001")
         .current_dir(home);
     let target = normalize("http://127.0.0.1:3001/")?;
@@ -639,7 +666,11 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
             return Err("CloudCLI 启动进程退出，请在终端检查安装和运行环境".into());
         }
         if let Ok(health) = probe(&target).await {
-            return Ok(Local { url: target.to_string(), health });
+            let local = Local { url: target.to_string(), health };
+            if control.is_some() && (local.health.version != expected_version || service::identity(&home, &root, &local).is_none()) {
+                continue;
+            }
+            return Ok(Some(local));
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
@@ -650,13 +681,24 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
 async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:String,edit:Option<agents::Edit>)->Result<serde_json::Value,String>{
     trusted(&webview)?;
     let host=app.state::<Host>();
-    let _guard=host.agent_gate.lock().await;
-    agents::run(agent,&app.path().home_dir().map_err(error)?,&action,edit).await
+    let home = app.path().home_dir().map_err(error)?;
+    let _guard = if action == "inspect" { None } else {
+        Some(host.agent_gate.try_lock().map_err(|_| "另一项本机操作正在进行，请稍后重试")?)
+    };
+    let task = agents::run(agent, &home, &action, edit);
+    match action.as_str() {
+        "inspect" | "test" => {
+            let seconds = if action == "inspect" { 9 } else { 35 };
+            tokio::time::timeout(Duration::from_secs(seconds), task).await
+                .map_err(|_| "检测超时，请重试")?
+        }
+        _ => task.await,
+    }
 }
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
+        .invoke_handler(tauri::generate_handler![control_local, local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

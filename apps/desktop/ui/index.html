@@ -46,12 +46,14 @@
         <div id="agent-auth"></div>
       </div>
       <div class="row actions">
-        <button data-agent="inspect">重新检测</button>
+        <button data-agent="inspect">刷新本机信息</button>
+        <button class="primary" data-agent="test" hidden>检测模型</button>
         <button data-agent="install" hidden>安装</button>
         <button data-agent="update" hidden>更新</button>
         <button data-agent="repair" hidden>重新安装</button>
         <button data-agent="remove" hidden>卸载</button>
       </div>
+      <p id="probe-note" class="detail" hidden>检测会使用本机 CLI 的生效配置发送一次简短请求，可能计费。未保存的修改不参与检测。</p>
       <div id="agent-form" hidden>
         <h3>用户配置</h3>
         <p class="detail" id="agent-path"></p>
@@ -63,7 +65,7 @@
         <p class="detail" id="agent-note"></p>
         <div class="row actions">
           <button class="primary" data-agent="save">备份并保存</button>
-          <button data-agent="test">测试已保存地址</button>
+
           <button data-agent="restore">恢复上次备份</button>
         </div>
       </div>
@@ -105,6 +107,11 @@
       </div>
       <p class="service-note">CloudCLI 在后台独立运行，退出灵妙后仍可连接。</p>
       <p id="activation-info" class="detail" role="status"></p>
+      <div class="row actions">
+        <button id="restart-service" disabled>重启服务</button>
+        <button id="stop-service" disabled>停止服务</button>
+      </div>
+      <p class="detail" role="status" id="service-result"></p>
       <p id="releaseInfo" role="status" class="detail"></p>
       <section id="install-progress" class="install-progress" aria-label="安装进度" hidden>
         <div class="row"><strong id="install-phase" role="status"></strong><span id="install-elapsed" class="muted"></span></div>
