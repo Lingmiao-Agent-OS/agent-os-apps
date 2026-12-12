@@ -518,7 +518,7 @@ document.addEventListener('keydown',event=>{
 const catalogKey='lingmiao.shell.catalog.origin.v1';
 let catalogEpoch=0,catalogTimer=null,catalogRunning=false,catalogCancelling=false;
 try{
-  const config=JSON.parse(localStorage.getItem(catalogKey)||'{}');
+  const config=JSON.parse(localStorage.getItem(catalogKey)??'{"issuer":"https://auth.agent-os.lingmiaoai.com/realms/agent-os","console":"https://console.agent-os.lingmiaoai.com"}');
   $('catalog-issuer').value=typeof config.issuer==='string'?config.issuer:'';
   $('catalog-console').value=typeof config.console==='string'?config.console:'';
 }catch{}
