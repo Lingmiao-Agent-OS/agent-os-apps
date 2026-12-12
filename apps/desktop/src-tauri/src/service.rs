@@ -45,7 +45,10 @@ fn target(root: &Path, home: &Path, version: &str) -> Result<(i32, PathBuf, Stri
             return Ok((
                 marker.pid,
                 release::verify_package(&dir, version)?,
-                format!("{:x}", Sha256::digest(&bytes)),
+                Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
             ));
         }
     }

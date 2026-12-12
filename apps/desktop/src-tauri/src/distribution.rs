@@ -21,12 +21,27 @@ struct Config {
     keys: HashMap<String, String>,
 }
 fn config() -> Result<Config, String> {
-    let profile: Config = serde_json::from_str(option_env!("LINGMIAO_DISTRIBUTION").ok_or(CONFIG)?)
-        .map_err(|_| CONFIG)?;
-    if profile.keys.is_empty() {
+    // The public client can authenticate and activate without a package trust anchor.
+    // Installer trust is checked separately, before requesting any release.
+    let Some(raw) = option_env!("LINGMIAO_DISTRIBUTION").filter(|s| !s.is_empty()) else {
+        return Ok(Config {
+            issuer: "https://auth.agent-os.lingmiaoai.com/realms/agent-os".into(),
+            console: "https://console.agent-os.lingmiaoai.com".into(),
+            keys: HashMap::new(),
+        });
+    };
+    let profile: Config = serde_json::from_str(raw).map_err(|_| CONFIG)?;
+    if profile.keys.values().any(|k| !valid(k, 64)) {
         return Err(CONFIG.into());
     }
     Ok(profile)
+}
+
+fn package_keys(profile: &Config) -> Result<&HashMap<String, String>, String> {
+    if profile.keys.is_empty() {
+        return Err("此版本未配置工作台验签公钥，已停止下载。企业登录、设备激活和已有工作台不受影响。".into());
+    }
+    Ok(&profile.keys)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -265,9 +280,11 @@ impl Session {
 
     async fn item(&self, tenant: &str, channel: &str) -> Result<Item, String> {
         scope(tenant, channel)?;
+        let profile = config()?;
+        let keys = package_keys(&profile)?;
         let path = format!("{BASE}/releases?tenant={tenant}&channel={channel}");
         let env = catalog::json(self.signed(Method::GET, &path, vec![]).await?).await?;
-        verify(env, &config()?.keys, tenant, channel)
+        verify(env, keys, tenant, channel)
     }
 
     pub(crate) async fn latest(
@@ -379,6 +396,16 @@ pub(crate) async fn distribution_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_without_trust_anchor_cannot_start_a_download() {
+        let profile = Config {
+            issuer: "https://iam.example.test/realms/agent-os".into(),
+            console: "https://console.example.test".into(),
+            keys: HashMap::new(),
+        };
+        assert!(package_keys(&profile).is_err());
+    }
 
     // Only exercise the system vault on disposable runners or by explicit local opt-in.
     // Use a random namespace, even when several binaries test concurrently.
