@@ -1,6 +1,6 @@
 [package]
 name = "lingmiao"
-version = "1.2.3"
+version = "1.2.4"
 description = "Thin desktop client for CloudCLI"
 edition = "2021"
 
@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["sync", "time", "process", "io-util"] }
 url = "2"
 tempfile = "3"
 sha2 = "0.11"
+ring = "0.17.14"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

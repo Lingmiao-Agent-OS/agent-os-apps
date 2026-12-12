@@ -4,6 +4,7 @@ mod service;
 mod managed;
 mod connection;
 mod catalog;
+mod distribution;
 mod release;
 mod app_update;
 use connection::{normalize, probe, is_loopback, Health};
@@ -49,7 +50,8 @@ struct Host {
     gate: tokio::sync::Mutex<()>,
     agent_gate: tokio::sync::Mutex<()>,
     install: tokio::sync::Mutex<()>,
-    catalog: tokio::sync::Mutex<Option<catalog::Pending>>,
+    delivery: tokio::sync::Mutex<distribution::Session>,
+    catalog: tokio::sync::Mutex<catalog::Session>,
     install_progress: release::InstallReporter,
     desktop_download: tokio::sync::Mutex<()>,
     desktop_progress: Mutex<Option<app_update::DownloadProgress>>,
@@ -108,18 +110,29 @@ async fn connect(
     reload: Option<bool>,
     enterprise_verifier: Option<String>,
     local_auth: Option<String>,
+    catalog_instance: Option<bool>,
 ) -> Result<(), String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
     let _gate = state.gate.lock().await;
     let target = normalize(&url)?;
     let window = app.get_window("main").ok_or("窗口不存在")?;
+    let from_catalog = catalog_instance.unwrap_or(false);
+    if from_catalog {
+        if enterprise_verifier.is_none() || credentials.is_some() || local_auth.is_some() {
+            return Err("请通过企业账号连接已授权实例。".into());
+        }
+        let current = state.catalog.lock().await.instances().await?;
+        if !current.instances.iter().any(|row| Url::parse(&row.origin).ok().as_ref()==Some(&target)) {
+            return Err("该实例的授权已变更，请刷新列表。".into());
+        }
+    }
     if credentials.is_some() && enterprise_verifier.is_some() {
         return Err("个人密码与企业登录不能同时提交".into());
     }
     if credentials.is_none() && enterprise_verifier.is_none() && !reload.unwrap_or(false) {
         let cached = state.layout.lock().map_err(error)?.workspaces.iter()
-            .find(|workspace| workspace.url == target)
+            .find(|workspace| workspace.url == target && !workspace.label.starts_with("workspace-catalog-"))
             .map(|workspace| workspace.label.clone());
         if let Some(view) = cached.and_then(|label| app.get_webview(&label)) {
             return activate_workspace(&window, &app, target, &view);
@@ -150,7 +163,8 @@ async fn connect(
     };
     let origin = target.origin();
     let size = dimensions(&window).map_err(error)?;
-    let id = format!("workspace-{}", state.next.fetch_add(1, Ordering::Relaxed));
+    let prefix = if from_catalog { "workspace-catalog" } else { "workspace" };
+    let id = format!("{prefix}-{}", state.next.fetch_add(1, Ordering::Relaxed));
     // Workspace receives no capabilities and is never given native command access.
     // A login handoff is bound to the requested origin and installed before CloudCLI starts.
     let script = if let Some((_, _, script)) = enterprise.as_ref() {
@@ -165,9 +179,16 @@ async fn connect(
     let initial_url = enterprise.as_ref().map(|(_, wait, _)| wait.clone()).unwrap_or_else(|| target.clone());
     let mut builder = WebviewBuilder::new(&id, WebviewUrl::External(initial_url))
         .on_navigation(move |url| url.origin() == origin)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_new_window(|url, _| {
+            if cnb_project_link(url.as_str()) {
+                let _ = open_https_browser(&url);
+            }
+            NewWindowResponse::Deny
+        })
         .disable_drag_drop_handler()
         .enable_clipboard_access();
+    // Directory workspaces have an ephemeral cookie store independent of personal connections.
+    if from_catalog { builder=builder.incognito(true); }
     if let Some(script) = script {
         builder = builder.initialization_script(script);
     }
@@ -273,7 +294,7 @@ async fn workspace_theme(
 #[tauri::command]
 async fn workspace_settings(webview: Webview, app: AppHandle, url: String, tab: String) -> Result<bool,String> {
     trusted(&webview)?;
-    if !["agents","harness","browser"].contains(&tab.as_str()) {return Err("不支持的设置入口".into());}
+    if !["agents","harness","browser","zentao"].contains(&tab.as_str()) {return Err("不支持的设置入口".into());}
     let target=normalize(&url)?;
     let state=app.state::<Host>();
     let _gate=state.gate.lock().await;
@@ -353,11 +374,19 @@ fn local_candidates(app: &AppHandle) -> Vec<Url> {
     result
 }
 #[derive(Serialize)]
-struct Local { url: String, health: Health }
+#[serde(rename_all="camelCase")]
+struct Local { url: String, health: Health, service_id: Option<String> }
+fn local_info(app: &AppHandle, url: &Url, health: Health) -> Local {
+    let service_id = (|| {
+        if url.as_str() != "http://127.0.0.1:3001/" { return None; }
+        service::identity(&install_root(app).ok()?, &app.path().home_dir().ok()?, health.version.as_deref()?)
+    })();
+    Local { url:url.to_string(), health, service_id }
+}
 async fn discover_impl(app: &AppHandle) -> Option<Local> {
     for url in local_candidates(app) {
         if let Ok(health) = probe(&url).await {
-            return Some(Local { url: url.to_string(), health });
+            return Some(local_info(app, &url, health));
         }
     }
     None
@@ -432,7 +461,56 @@ async fn cloudcli_status(webview: Webview, app: AppHandle) -> Result<CloudcliSta
     })
 }
 
-// Only trusted shell commands call this with a URL constructed by Rust.
+// CNB_LINK_POLICY_BEGIN
+// Only canonical CNB job and personal preview links may leave a workspace.
+// No query string, alternate authority, encoded separator, or handoff token.
+fn cnb_project_link(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://cnb.cool/") else { return false };
+    let Some((repo, route)) = rest.split_once("/-/") else { return false };
+    if repo.len() > 256 || !repo.contains('/') || repo.contains("..") ||
+        !repo.split('/').all(|p| p.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && !p.ends_with('.') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
+        return false;
+    }
+    let route = route.strip_suffix('/').unwrap_or(route);
+    let (id, preview) = if let Some(id) = route.strip_prefix("workspace/vscode-web/cnb-") {
+        (id, true)
+    } else if let Some(id) = route.strip_prefix("build/logs/cnb-") {
+        (id, false)
+    } else { return false };
+    let mut segments = id.split('-');
+    let part = |p: &str| !p.is_empty() && p.len() <= 64 &&
+        p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !segments.next().is_some_and(part) || !segments.next().is_some_and(part) { return false; }
+    if preview && !segments.next().is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    segments.next().is_none()
+}
+
+#[cfg(test)]
+mod cnb_project_tests {
+    use super::cnb_project_link;
+    #[test]
+    fn exact_job_links_only() {
+        let root = "https://cnb.cool/example.com/Team/repo/-/";
+        let preview = format!("{root}workspace/vscode-web/cnb-123-abcd-001");
+        assert!(cnb_project_link(&preview));
+        assert!(cnb_project_link(&format!("{preview}/")));
+        assert!(cnb_project_link(&format!("{root}build/logs/cnb-123-abcd")));
+        for bad in ["?secret=anything", "#extra", "/file", "%2f", "-extra", "//"] {
+            assert!(!cnb_project_link(&format!("{preview}{bad}")));
+        }
+        for bad in ["http://cnb.cool", "https://cnb.cool.fake.invalid", "https://user@cnb.cool", "https://cnb.cool:444"] {
+            assert!(!cnb_project_link(&preview.replace("https://cnb.cool", bad)));
+        }
+        assert!(!cnb_project_link(&format!("{root}build/logs/cnb-123-abcd-001")));
+        assert!(!cnb_project_link(&format!("{root}workspace/vscode-web/cnb-123-abcd")));
+    }
+}
+// CNB_LINK_POLICY_END
+
+// Authentication flow URLs and the allowlisted CNB navigation above use this system browser helper.
 fn open_https_browser(url: &Url) -> Result<(), String> {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return Err("拒绝打开不安全的认证地址".into());
@@ -449,15 +527,16 @@ fn open_https_browser(url: &Url) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn desktop_update_check(webview: Webview, app: AppHandle) -> Result<app_update::UpdateStatus,String> {
+async fn desktop_update_check(webview: Webview, app: AppHandle, channel: app_update::Channel) -> Result<app_update::UpdateStatus,String> {
     trusted(&webview)?;
-    app_update::check(&app.package_info().version.to_string()).await
+    app_update::check(&app.package_info().version.to_string(),channel).await
 }
 
 #[tauri::command]
-async fn desktop_update_download(webview: Webview, app: AppHandle, version: String) -> Result<String,String> {
+async fn desktop_update_download(webview: Webview, app: AppHandle, selection: app_update::Selection) -> Result<String,String> {
     trusted(&webview)?;
     let state=app.state::<Host>();
+    let version=&selection.version;
     let _guard=state.desktop_download.try_lock().map_err(|_|"已有灵妙安装包正在下载")?;
     let root=app.path().download_dir().map_err(error)?;
     let current=app.package_info().version.to_string();
@@ -468,7 +547,7 @@ async fn desktop_update_download(webview: Webview, app: AppHandle, version: Stri
         }
     };
     report("checking",0,None);
-    let result=app_update::download(&root,&current,&version,report).await;
+    let result=app_update::download(&root,&current,&selection,report).await;
     if result.is_err(){
         if let Ok(mut progress)=state.desktop_progress.lock(){
             if let Some(p)=progress.as_mut(){p.phase="failed";p.running=false;}
@@ -507,32 +586,73 @@ fn open_downloads(webview: Webview, app: AppHandle) -> Result<(),String> {
 }
 
 #[tauri::command]
-async fn catalog_start(webview: Webview, app: AppHandle, issuer: String, console: String) -> Result<catalog::Started,String> {
+async fn catalog_start(webview: Webview, app: AppHandle, issuer: String, console: String, username: String) -> Result<catalog::Started,String> {
     trusted(&webview)?;
+    let username=username.trim();
+    if username.is_empty() || username.chars().count()>255 || username.chars().any(char::is_control) {
+        return Err("请填写管理中心创建的员工用户名。".into());
+    }
     let state=app.state::<Host>();
-    let mut pending=state.catalog.lock().await;
-    if pending.is_some() { return Err("已有企业认证进行中，请先取消".into()); }
+    let mut session=state.catalog.lock().await;
+    if session.pending.is_some() || session.signed_in() { return Err("请先取消认证或退出当前企业账号。".into()); }
     let (flow,started,browser)=catalog::start(&issuer,&console).await?;
     open_https_browser(&browser)?;
-    *pending=Some(flow);
+    session.pending=Some((flow,username.to_owned()));
     Ok(started)
 }
 
 #[tauri::command]
 async fn catalog_poll(webview: Webview, app: AppHandle) -> Result<catalog::Poll,String> {
     trusted(&webview)?;
-    let state=app.state::<Host>();
-    let mut pending=state.catalog.lock().await;
-    let result=pending.as_mut().ok_or("没有进行中的企业认证")?.poll().await;
-    if !matches!(&result,Ok(p) if p.status=="waiting") { *pending=None; }
-    result
+    app.state::<Host>().catalog.lock().await.poll().await
 }
 
 #[tauri::command]
 async fn catalog_cancel(webview: Webview, app: AppHandle) -> Result<(),String> {
     trusted(&webview)?;
-    *app.state::<Host>().catalog.lock().await=None;
+    let state=app.state::<Host>();
+    let mut session=state.catalog.lock().await;
+    session.pending=None;
+    // A final poll can complete while cancellation is queued.
+    if session.signed_in() { session.logout().await?; }
     Ok(())
+}
+
+#[tauri::command]
+async fn catalog_restore(webview: Webview, app: AppHandle) -> Result<Option<catalog::Poll>,String> {
+    trusted(&webview)?;
+    app.state::<Host>().catalog.lock().await.restore().await
+}
+
+#[tauri::command]
+async fn catalog_instances(webview: Webview, app: AppHandle) -> Result<Option<catalog::Listing>,String> {
+    trusted(&webview)?;
+    app.state::<Host>().catalog.lock().await.listing().await
+}
+
+#[tauri::command]
+async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let _gate=state.gate.lock().await;
+    let labels: Vec<_>=state.layout.lock().map_err(error)?.workspaces.iter()
+        .filter(|w| w.label.starts_with("workspace-catalog-"))
+        .map(|w| w.label.clone()).collect();
+    for label in &labels {
+        if let Some(view)=app.get_webview(label) { view.close().map_err(error)?; }
+    }
+    {
+        let mut display=state.layout.lock().map_err(error)?;
+        display.workspaces.retain(|w|!labels.contains(&w.label));
+        if display.active.as_ref().is_some_and(|label|labels.contains(label)) {
+            display.active=None;
+            display.panel=true;
+        }
+    }
+    let window=app.get_window("main").ok_or("窗口不存在")?;
+    layout(&window,&app).map_err(error)?;
+    let mut session=state.catalog.lock().await;
+    session.logout().await
 }
 
 #[tauri::command]
@@ -542,14 +662,18 @@ fn open_node_download(webview: Webview) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn cloudcli_latest(webview: Webview) -> Result<release::Release, String> {
+async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>, channel:Option<String>) -> Result<distribution::Details, String> {
     trusted(&webview)?;
-    release::latest().await
+    let state=app.state::<Host>();
+    let mut session=state.delivery.lock().await;
+    let tenant=tenant.filter(|t|!t.is_empty()).ok_or("请先验证工作台授权。已有工作台可直接使用。")?;
+    session.latest(&install_root(&app)?,&tenant,channel.as_deref().unwrap_or("stable")).await
 }
 
 #[tauri::command]
-async fn cloudcli_install(webview: Webview, app: AppHandle, version: String) -> Result<String, String> {
+async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribution::Selection) -> Result<String, String> {
     trusted(&webview)?;
+    let version=selection.version.clone();
     let state = app.state::<Host>();
     let _guard = state.install.try_lock().map_err(|_| "CloudCLI 正在安装，请稍候")?;
     let root = install_root(&app)?;
@@ -558,7 +682,10 @@ async fn cloudcli_install(webview: Webview, app: AppHandle, version: String) -> 
         format!("cloudcli-install-{}", state.next.fetch_add(1, Ordering::Relaxed)),
         version.clone(),
     );
-    let result = release::install_with_progress(&root, &home, &version, &state.install_progress).await;
+    let result = async {
+        let (release,response)=state.delivery.lock().await.package(&root,&selection).await?;
+        release::install_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref()).await
+    }.await;
     state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
     result.map(|active| active.version)
 }
@@ -616,7 +743,7 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
 }
 
 #[tauri::command]
-async fn control_local(webview: Webview, app: AppHandle, restart: bool, version: String) -> Result<Option<Local>, String> {
+async fn control_local(webview: Webview, app: AppHandle, restart: bool, version: String, service_id: String) -> Result<Option<Local>, String> {
     trusted(&webview)?;
     let root = install_root(&app)?;
     let lock = |name: &str| -> Result<std::fs::File,String> {
@@ -637,7 +764,7 @@ async fn control_local(webview: Webview, app: AppHandle, restart: bool, version:
     if current.url != "http://127.0.0.1:3001/" || current.health.version.as_deref()!=Some(version.as_str()) {
         return Err("服务已变化或不属于本机托管地址，请刷新".into());
     }
-    service::stop(&root,&home,&version).await?;
+    service::stop(&root,&home,&version,&service_id).await?;
     if !restart { return Ok(None); }
     launch(&app,&root).await.map(Some).map_err(|e| format!("旧服务已停止，启动失败：{e}"))
 }
@@ -671,7 +798,7 @@ async fn launch(app: &AppHandle, root: &Path) -> Result<Local,String> {
             return Err("CloudCLI 启动进程退出，请在终端检查安装和运行环境".into());
         }
         if let Ok(health) = probe(&target).await {
-            return Ok(Local { url: target.to_string(), health });
+            return Ok(local_info(app, &target, health));
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
@@ -697,7 +824,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

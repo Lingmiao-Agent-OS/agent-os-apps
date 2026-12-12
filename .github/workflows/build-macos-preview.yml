@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+# Optional public origins and Ed25519 verification keys only. No private signing material.
+env:
+  LINGMIAO_DISTRIBUTION: ${{ vars.LINGMIAO_DISTRIBUTION }}
+
 jobs:
   macos-arm64:
     runs-on: macos-15

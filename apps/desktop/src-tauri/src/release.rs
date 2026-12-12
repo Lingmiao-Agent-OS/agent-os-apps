@@ -9,16 +9,28 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
 const OSS: &str = "https://lingmiao-website.oss-cn-beijing.aliyuncs.com/download/cloudcli";
 const PACKAGE: &str = "@cloudcli-ai/cloudcli";
 const ENTRY: &str = "dist-server/server/modules/cli/cli.js";
 
-fn version_parts(version: &str) -> Option<[u64; 4]> {
+pub(crate) fn version_parts(version: &str) -> Option<[u64; 6]> {
+    let (version, suffix) = match version.split_once('-') {
+        Some((base, pre)) => {
+            if base.split('.').count()!=4 {return None;}
+            let (name,n)=pre.split_once('.')?;
+            let rank=match name {"beta"=>0,"rc"=>1,_=>return None};
+            if n.starts_with('0') || n.len()>9 || !n.bytes().all(|b|b.is_ascii_digit()) {return None;}
+            (base,[rank,n.parse().ok()?])
+        },
+        None => (version,[2,0]),
+    };
     let parts: Vec<_> = version.split('.').collect();
     if !(3..=4).contains(&parts.len()) {
         return None;
     }
-    let mut result = [0; 4];
+    let mut result = [0; 6];
+    result[4..].copy_from_slice(&suffix);
     for (i, part) in parts.into_iter().enumerate() {
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -32,15 +44,17 @@ fn version_parts(version: &str) -> Option<[u64; 4]> {
 pub struct Release {
     pub version: String,
     #[serde(skip)]
-    sha256: Option<String>,
+    pub(crate) sha256: String,
 }
 
+#[cfg(test)]
 impl Release {
     fn url(&self) -> String {
         format!("{OSS}/cloudcli-ai-cloudcli-{}.tgz", self.version)
     }
 }
 
+#[cfg(test)]
 fn select(index: &Value) -> Result<Release, String> {
     let (version, digest) = match index["schemaVersion"].as_u64() {
         Some(2) if index["product"] == PACKAGE => {
@@ -63,15 +77,25 @@ fn select(index: &Value) -> Result<Release, String> {
             }
             (
                 &latest["version"],
-                digest.as_str().map(str::to_ascii_lowercase),
+                digest.as_str().unwrap().to_ascii_lowercase(),
             )
         }
-        None | Some(1) if index["name"] == PACKAGE => (&index["latest"], None),
+        None | Some(1) if index["name"] == PACKAGE && (index.get("schemaVersion").is_none() || index["schemaVersion"]==1) => {
+            let latest=&index["latest"];
+            let mut entries=index["versions"].as_array().ok_or("缺少版本摘要")?.iter().filter(|v| v["version"]==*latest);
+            let entry=entries.next().ok_or("找不到对应版本")?;
+            let digest=entry["sha256"].as_str().filter(|d| d.len()==64 && d.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("缺少有效版本摘要")?;
+            if entries.next().is_some() || entry.get("name").is_some_and(|v|v!=PACKAGE) ||
+                index.get("sha256").is_some_and(|d|d!=digest) || entry.get("artifact").and_then(|a|a.get("sha256")).is_some_and(|d|d!=digest) {
+                return Err("历史索引重复或摘要冲突".into());
+            }
+            (latest,digest.to_ascii_lowercase())
+        },
         _ => return Err("OSS 版本索引格式或包名无效".into()),
     };
     let version = version
         .as_str()
-        .filter(|v| version_parts(v).is_some())
+        .filter(|v| !v.contains('-') && version_parts(v).is_some())
         .ok_or("OSS 正式版本号无效")?;
     Ok(Release {
         version: version.into(),
@@ -79,6 +103,7 @@ fn select(index: &Value) -> Result<Release, String> {
     })
 }
 
+#[cfg(test)]
 async fn request(url: String, timeout: Duration) -> Result<reqwest::Response, String> {
     let response = reqwest::Client::builder()
         .https_only(true)
@@ -97,6 +122,7 @@ async fn request(url: String, timeout: Duration) -> Result<reqwest::Response, St
     Ok(response)
 }
 
+#[cfg(test)]
 pub async fn latest() -> Result<Release, String> {
     let mut response = request(format!("{OSS}/versions.json"), Duration::from_secs(10)).await?;
     let mut body = Vec::new();
@@ -136,7 +162,7 @@ pub(crate) fn verify_package(prefix: &Path, version: &str) -> Result<PathBuf, St
         || !package.join("dist/index.html").is_file()
         || !package.join("dist-server/server/index.js").is_file()
     {
-        return Err("CloudCLI 安装内容与 OSS 正式版本不匹配".into());
+        return Err("CloudCLI 安装内容与选定版本不匹配".into());
     }
     Ok(entry)
 }
@@ -561,8 +587,8 @@ async fn run_install(
     }
 }
 
-async fn download(release: &Release, file: &mut fs::File, reporter: &InstallReporter) -> Result<(), String> {
-    let mut response = request(release.url(), Duration::from_secs(120)).await?;
+async fn download(mut response:reqwest::Response, release: &Release, file: &mut fs::File, reporter: &InstallReporter) -> Result<(), String> {
+
     let total = response.content_length();
     reporter.download(0, total);
     let mut hash = Sha256::new();
@@ -583,13 +609,13 @@ async fn download(release: &Release, file: &mut fs::File, reporter: &InstallRepo
     }
     reporter.phase("checksum");
     if size == 0
-        || release.sha256.as_ref().is_some_and(|expected| {
+        || {
             hash.finalize()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
-                != *expected
-        })
+                != release.sha256
+        }
     {
         return Err("CloudCLI 安装包完整性校验失败".into());
     }
@@ -628,7 +654,7 @@ async fn validate_candidate(
     let mut node = isolated_node(executable, probe_home)?;
     node.arg(entry).arg("--version");
     if run(node, Duration::from_secs(30), "验证 CloudCLI").await? != version {
-        return Err("CloudCLI 可执行版本与 OSS 版本不一致".into());
+        return Err("CloudCLI 可执行版本与选定版本不一致".into());
     }
 
     let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(crate::error)?;
@@ -690,7 +716,25 @@ async fn validate_candidate(
     result.map_err(|_| "候选 CloudCLI 未在隔离环境中就绪，请检查 Node.js 和安装环境")?
 }
 
-pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, reporter: &InstallReporter) -> Result<Installed, String> {
+// Invoked under the cross-process install lock. Never lower the signed sequence
+// of either channel. Only the user's installed preview may be replaced by stable.
+fn should_install(active: Option<&str>, target: &str, confirmed_from: Option<&str>) -> Result<bool, String> {
+    let next = version_parts(target).ok_or("工作台版本无效")?;
+    let Some(current) = active else {
+        return if confirmed_from.is_none() {Ok(true)} else {Err("安装记录已变化，请重新检查".into())};
+    };
+    let previous = version_parts(current).ok_or("已安装版本无效")?;
+    if let Some(confirmed) = confirmed_from {
+        if current == confirmed && previous[4] < 2 && next[4] == 2 && next < previous {
+            return Ok(true);
+        }
+        return Err("回退目标或本机版本已变化，请重新确认".into());
+    }
+    if next < previous {return Err("禁止自动降级，请检查发行渠道并确认回退".into());}
+    Ok(next != previous)
+}
+
+pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
     let lock = fs::OpenOptions::new()
@@ -701,14 +745,13 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rep
         .map_err(crate::error)?;
     lock.try_lock()
         .map_err(|_| "另一个灵妙窗口正在安装 CloudCLI，请稍后重试")?;
-    let release = latest().await?;
+
     if release.version != expected {
-        return Err("OSS 正式版本已变化，请重新检查后安装".into());
+        return Err("定向发行版本已变化，请重新检查后安装".into());
     }
-    if let Some(active) = installed(root)? {
-        if version_parts(&active.version) >= version_parts(&release.version) {
-            return Ok(active);
-        }
+    let active = installed(root)?;
+    if !should_install(active.as_ref().map(|a|a.version.as_str()), &release.version, confirmed_from)? {
+        return active.ok_or_else(|| "本机版本已变化，请重新检查".into());
     }
     let (node, _, _) = installation_runtime(home)
         .await
@@ -719,7 +762,7 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rep
         .tempfile_in(root)
         .map_err(crate::error)?;
     reporter.phase("downloading");
-    download(&release, archive.as_file_mut(), reporter).await?;
+    download(response,&release, archive.as_file_mut(), reporter).await?;
     let stage = tempfile::Builder::new()
         .prefix("package-")
         .tempdir_in(root)
@@ -758,11 +801,28 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rep
     Ok(active)
 }
 
+#[test]
+fn explicit_preview_return_never_weakens_same_channel_checks() {
+    let rc = Some("1.37.12.6-rc.2");
+    let stable = "1.37.12.5";
+    assert!(should_install(rc, stable, None).is_err());
+    assert!(should_install(rc, stable, rc).unwrap());
+    assert!(should_install(None, stable, rc).is_err());
+    assert!(should_install(rc, stable, Some("1.37.12.6-rc.1")).is_err());
+    assert!(should_install(rc, "1.37.12.6-beta.2", rc).is_err());
+    assert!(should_install(Some(stable), "1.37.12.4", Some(stable)).is_err());
+    assert!(should_install(rc, "1.37.12.6", None).unwrap());
+    assert!(!should_install(Some(stable),stable,None).unwrap());
+}
+
 #[cfg(test)]
 async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, String> {
     let reporter = InstallReporter::default();
     reporter.begin("test".into(), expected.into());
-    install_with_progress(root, home, expected, &reporter).await
+    let release=latest().await?;
+    if release.version!=expected { return Err("版本变更".into()) }
+    let response=request(release.url(),Duration::from_secs(120)).await?;
+    install_with_progress(root, home, expected, release,response,&reporter,None).await
 }
 
 #[cfg(test)]
@@ -837,7 +897,16 @@ mod tests {
     #[test]
     fn selects_only_stable_pinned_oss_package() {
         let legacy = json!({"name": PACKAGE, "latest":"1.37.8.10",
+            "versions":[{"version":"1.37.8.10","sha256":"a".repeat(64)}],
             "latestUrl":"https://registry.npmjs.org/example"});
+        let mut invalid=legacy.clone();
+        invalid["versions"]=json!([]);
+        assert!(select(&invalid).is_err());
+        invalid["versions"]=json!([legacy["versions"][0],legacy["versions"][0]]);
+        assert!(select(&invalid).is_err());
+        invalid=legacy.clone();
+        invalid["sha256"]=json!("b".repeat(64));
+        assert!(select(&invalid).is_err());
         let release = select(&legacy).unwrap();
         assert_eq!(
             release.url(),
@@ -853,10 +922,93 @@ mod tests {
         let index = json!({"schemaVersion":2,"product":PACKAGE,"channels":{
             "stable":{"latest":candidate},"preview":{"latest":{"version":"9.9.9"}}
         }});
-        assert_eq!(select(&index).unwrap().sha256, Some("a".repeat(64)));
+        assert_eq!(select(&index).unwrap().sha256, "a".repeat(64));
         let mut index = index;
         index["channels"]["stable"]["latest"]["channel"] = json!("preview");
         assert!(select(&index).is_err());
+    }
+
+    // Exercise the normal installer without sharing a private build, a signing
+    // key or a tenant profile with public CI. This fixture has no dependencies.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn local_package(version: &str, guarded: bool) -> Vec<u8> {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("package");
+        fs::create_dir_all(pkg.join(ENTRY).parent().unwrap()).unwrap();
+        fs::create_dir_all(pkg.join("dist")).unwrap();
+        fs::write(pkg.join("dist/index.html"), "fixture").unwrap();
+        fs::write(pkg.join("dist-server/server/index.js"), "").unwrap();
+        let manifest = json!({
+            "name": PACKAGE, "version": version, "bin": {"cloudcli": ENTRY}
+        });
+        fs::write(pkg.join("package.json"), manifest.to_string()).unwrap();
+        let cli = r#"#!/usr/bin/env node
+const {version} = require('../../../../package.json');
+if (process.argv[2] === '--version') {
+    console.log(version);
+} else if (process.argv[2] === 'start') {
+    require('node:http').createServer((req, res) => {
+        if (req.url === '/health') {
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({version, status:'ok', runtime:'node', installMode:'test'}));
+        } else {
+            res.writeHead(GUARD_STATUS).end();
+        }
+    }).listen(Number(process.env.SERVER_PORT), '127.0.0.1');
+}
+"#;
+        fs::write(pkg.join(ENTRY), cli.replace("GUARD_STATUS", if guarded { "401" } else { "200" })).unwrap();
+        assert!(Command::new("tar")
+            .current_dir(tmp.path())
+            .args(["-czf", "fixture.tgz", "package"])
+            .status().unwrap().success());
+        fs::read(tmp.path().join("fixture.tgz")).unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn native_install_upgrade_and_failed_update_preserve_working_copy() {
+        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            && env::var("LINGMIAO_TEST_NATIVE_INSTALL").as_deref() != Ok("1")
+        {
+            return;
+        }
+        async fn attempt(root: &Path, version: &str, guarded: bool, corrupt: bool) -> Result<Installed, String> {
+            let mut bytes = local_package(version, guarded);
+            let sha256 = Sha256::digest(&bytes).iter()
+                .map(|b| format!("{b:02x}")).collect::<String>();
+            if corrupt {
+                bytes[0] ^= 1;
+            }
+            let response = reqwest::Response::from(tauri::http::Response::new(bytes));
+            let reporter = InstallReporter::default();
+            reporter.begin("fixture".into(), version.into());
+            let item = Release { version: version.into(), sha256 };
+            install_with_progress(root, root, version, item, response, &reporter, None).await
+        }
+
+        tauri::async_runtime::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let first = attempt(root, "1.37.12.6-rc.1", true, false).await.unwrap();
+            let next = "1.37.12.6-rc.2";
+            let prior = fs::read(root.join("active.json")).unwrap();
+            let error = attempt(root, next, true, true).await.err().unwrap();
+            assert!(error.contains("完整性"), "{error}");
+            assert_eq!(fs::read(root.join("active.json")).unwrap(), prior);
+            let error = attempt(root, next, false, false).await.err().unwrap();
+            assert!(error.contains("认证检查"), "{error}");
+            assert_eq!(fs::read(root.join("active.json")).unwrap(), prior);
+            let updated = attempt(root, next, true, false).await.unwrap();
+            assert_ne!(first.directory, updated.directory);
+            assert_eq!(installed(root).unwrap().unwrap().version, next);
+            // No delivery session or network access is needed to run either copy.
+            for copy in [first, updated] {
+                let mut node = node_command(root).await.unwrap();
+                node.arg(copy.entry(root).unwrap()).arg("--version");
+                assert_eq!(run(node, Duration::from_secs(10), "fixture").await.unwrap(), copy.version);
+            }
+        });
     }
 
     #[test]

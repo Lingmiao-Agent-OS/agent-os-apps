@@ -96,11 +96,18 @@
     </section>
     <section class="card" data-pane="maintenance">
       <div class="row card-heading"><div><h2>灵妙 APP</h2><p id="app-current" class="detail">正在读取当前版本</p></div><button id="app-check">检查更新</button></div>
-      <p id="app-release" class="detail" role="status">正式版由 GitHub Releases 提供。</p>
+      <label class="app-channel">发行渠道
+        <select id="app-channel"><option value="stable">正式版</option><option value="preview">预览版（Beta / RC）</option></select>
+      </label>
+      <p id="app-release" class="detail" role="status">由 GitHub Releases 提供。</p>
+      <div id="app-metadata" class="release-metadata" hidden>
+        <span id="app-published"></span>
+        <details><summary>更新说明</summary><p id="app-notes" dir="auto"></p></details>
+      </div>
       <div id="app-download-progress" class="install-progress" hidden><div class="row"><strong id="app-download-phase"></strong><span id="app-download-bytes" class="muted"></span></div><progress id="app-download-bar" max="100" aria-label="APP 下载进度"></progress></div>
       <p id="app-download-result" class="detail" role="status"></p>
-      <div class="row actions"><button id="app-download" class="primary" hidden>下载安装包</button><button id="app-downloads" hidden>打开下载目录</button><button id="app-releases">正式发布页</button></div>
-      <p class="detail">下载后校验 SHA-256，由你手动安装；不会自动覆盖 APP 或跳过系统安全检查。</p>
+      <div class="row actions"><button id="app-download" class="primary" hidden>下载安装包</button><button id="app-downloads" hidden>打开下载目录</button><button id="app-releases">发布页</button></div>
+      <p class="detail">下载后校验 SHA-256，请手动安装。APP 不会自动覆盖或跳过系统安全检查。</p>
     </section>
     <section class="card" id="runtime-card" data-pane="maintenance">
       <div class="row card-heading"><h2>Node.js / npm</h2><button id="recheck-runtime">重新检测</button></div>
@@ -110,7 +117,24 @@
       <p class="detail">仅连接远程实例时，不要求安装本地 Node.js。</p>
     </section>
     <section class="card" data-pane="maintenance">
-      <div class="row card-heading"><h2>本地 CloudCLI</h2><button id="checkRelease">检查正式版</button></div>
+      <div class="row card-heading"><h2>本机灵妙工作台</h2><button id="checkRelease">检查版本</button></div>
+      <div class="delivery">
+        <div class="row card-heading"><strong>工作台授权</strong>
+          <button id="delivery-login">验证企业授权</button><button id="delivery-logout" hidden>退出授权</button>
+        </div>
+        <p id="delivery-note" class="detail" role="status">仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。</p>
+        <div id="delivery-fields" class="catalog-fields" hidden>
+          <label>所属企业<select id="delivery-tenant"></select></label>
+          <label>发行渠道<select id="delivery-channel"></select></label>
+        </div>
+        <div id="delivery-form" hidden>
+          <div class="catalog-fields">
+            <label>设备名称<input id="delivery-label" maxlength="64" value="我的电脑"></label>
+            <label>企业序列号<input id="delivery-serial" type="password" autocomplete="off" maxlength="128" placeholder="仅在激活时使用"></label>
+          </div>
+          <div class="row actions"><button class="primary" id="delivery-activate">激活本机</button></div>
+        </div>
+      </div>
       <div class="version-grid">
         <div><span class="version-label">本机安装</span><p id="installedVersion">正在检查</p></div>
         <div><span class="version-label">本机运行</span><p id="runningVersion">正在检查</p></div>
@@ -125,6 +149,10 @@
       </div>
       <p class="detail" role="status" id="service-result"></p>
       <p id="releaseInfo" role="status" class="detail"></p>
+      <div id="workbench-metadata" class="release-metadata" hidden>
+        <span id="workbench-published"></span>
+        <details><summary>更新说明</summary><p id="workbench-notes" dir="auto"></p></details>
+      </div>
       <section id="install-progress" class="install-progress" aria-label="安装进度" hidden>
         <div class="row"><strong id="install-phase" role="status"></strong><span id="install-elapsed" class="muted"></span></div>
         <progress id="install-bar" max="100" aria-label="当前阶段进度"></progress>
@@ -136,6 +164,7 @@
       <div class="row card-heading"><h2>当前实例的开发依赖</h2><span id="instance-scope" class="scope-tag">尚未连接</span></div>
       <p id="dependency-target" class="detail">先连接 CloudCLI，再管理该实例的开发工具。</p>
       <div class="dependency-row"><div><strong>Claude Code / Codex</strong><p class="detail">检测版本、安装更新和模型认证</p></div><button data-settings-tab="agents" disabled>Agents 设置</button></div>
+      <div class="dependency-row"><div><strong>我的禅道</strong><p class="detail">关联个人账号，查看当前实例待办与项目工单</p></div><button data-settings-tab="zentao" disabled>打开禅道</button></div>
       <div class="dependency-row"><div><strong>Agent-OS Harness</strong><p class="detail">Skills、Hooks、MCP 与诊断</p></div><button data-settings-tab="harness" disabled>Harness 设置</button></div>
       <div class="dependency-row"><div><strong>Playwright / 浏览器</strong><p class="detail">浏览器组件、缓存与运行检查</p></div><button data-settings-tab="browser" disabled>浏览器设置</button></div>
       <p id="navigation-feedback" role="status"></p>
@@ -143,21 +172,50 @@
     </section>
     <section class="card" id="employee-catalog" data-pane="connections">
       <div class="catalog-title">
-        <h2>企业授权实例</h2>
-        <button type="button" id="catalog-help" aria-label="了解企业授权实例" aria-describedby="catalog-tip" aria-expanded="false">?</button>
-        <div id="catalog-tip" role="tooltip" hidden>仅使用本机时可跳过。默认连接灵妙企业目录，私有部署可在「企业目录地址」中修改。登录企业账号后，灵妙会列出你有权访问的 CloudCLI 实例。选择「连接」才会切换工作区，届时可能需要再次验证身份。无需提供实例管理员密码，也不会在本机安装服务。</div>
+        <h2>企业账号</h2>
+        <button type="button" id="catalog-help" aria-label="了解企业登录" aria-describedby="catalog-tip" aria-expanded="false">?</button>
+        <div id="catalog-tip" role="tooltip" hidden>只使用本机可跳过。管理员在「身份中心 → 账户」创建员工并发送设置密码邀请，授予灵妙 APP 和 CloudCLI 权限，再到「应用接入 → 实例管理」分配机器。</div>
+        <span class="scope-tag" id="catalog-status">未登录</span>
       </div>
-      <p class="detail">用管理中心账号登录，查看分配给你的 CloudCLI 实例。</p>
-      <details id="catalog-settings"><summary>企业目录地址</summary>
+      <div id="catalog-login">
+        <p class="detail">请先让管理员在管理中心创建员工账号。本机 CloudCLI 账号仅用于本地连接。</p>
+        <form id="catalog-form" novalidate>
+          <label for="catalog-username">员工用户名</label>
+          <div class="row">
+            <input id="catalog-username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="255" placeholder="输入管理中心的用户名" required>
+            <button class="primary" type="submit" id="catalog-discover">登录企业账号</button>
+          </div>
+        </form>
+        <p class="detail">在系统浏览器输入校验码，用企业账号和密码完成验证。</p>
+        <details id="catalog-settings"><summary>企业目录地址</summary>
         <div class="catalog-fields">
           <label>身份认证地址（IAM Issuer）<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
           <label>管理中心地址（Console）<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
         </div>
-      </details>
-      <div class="row actions"><button class="primary" type="button" id="catalog-discover">登录并发现实例</button><button type="button" id="catalog-cancel" hidden>取消认证</button></div>
+        </details>
+      </div>
+      <div id="catalog-challenge" hidden>
+        <p id="catalog-code"><span>浏览器校验码</span> <code id="catalog-user-code"></code></p>
+        <p class="detail">请核对浏览器中的员工账号。如需换账号，可在无痕窗口打开以下地址。</p>
+        <div class="row"><code id="catalog-verification"></code><button type="button" id="catalog-cancel">取消登录</button></div>
+      </div>
+      <div id="catalog-identity" hidden>
+        <div class="row catalog-person">
+          <div><strong id="catalog-name"></strong><span id="catalog-account"></span><small id="catalog-company"></small></div>
+          <div class="row"><button type="button" id="catalog-switch">切换账号</button><button type="button" id="catalog-logout">退出企业账号</button></div>
+        </div>
+        <p class="detail" id="catalog-storage" hidden>本次仅在运行期间保持登录。重启后需重新验证。</p>
+      </div>
       <p class="detail" id="catalog-feedback" role="status"></p>
-      <p id="catalog-code" hidden><strong>浏览器校验码：</strong><code id="catalog-user-code"></code></p>
-      <div id="catalog-instances" aria-label="当前员工授权的实例"></div>
+      <div class="row actions" id="catalog-recovery" hidden>
+        <button type="button" id="catalog-retry">重试登录</button>
+        <button type="button" id="catalog-forget">退出企业账号</button>
+      </div>
+      <div id="catalog-directory" hidden>
+        <div class="row"><h3>已授权实例 <span id="catalog-count"></span></h3><button type="button" id="catalog-refresh">刷新列表</button></div>
+        <p class="detail" id="catalog-result" role="status"></p>
+        <div id="catalog-instances" aria-label="当前员工授权的实例"></div>
+      </div>
     </section>
     <section class="card" data-pane="connections">
       <div class="row card-heading"><h2>连接</h2><button id="new">＋ 添加连接</button></div>
@@ -171,6 +229,13 @@
     <div class="row footer" id="client-actions" data-pane="general" hidden><span id="app-version">灵妙 · 开发预览</span><button id="reconnect">重新连接当前实例</button></div>
   </div>
 </main>
+<dialog id="update-confirm" aria-labelledby="update-title" aria-describedby="update-warning">
+  <form method="dialog">
+    <h2 id="update-title"></h2>
+    <p class="detail" id="update-warning"></p>
+    <div class="row actions"><button value="cancel" autofocus>取消</button><button class="primary" id="update-accept" value="accept">确认</button></div>
+  </form>
+</dialog>
 <dialog id="agent-confirm" aria-labelledby="agent-confirm-title">
   <h2 id="agent-confirm-title"></h2><p class="detail" id="agent-confirm-text"></p>
   <div class="row actions"><button id="agent-cancel">取消</button><button class="primary" id="agent-accept">继续</button></div>

@@ -1859,13 +1859,14 @@ dependencies = [
 
 [[package]]
 name = "lingmiao"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "getrandom 0.3.4",
  "hmac",
  "keyring",
  "libc",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

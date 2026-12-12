@@ -1,6 +1,7 @@
 // Never accept a PID, path or command from the webview.
 use crate::release;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -12,18 +13,24 @@ struct Marker {
     pid: i32,
     port: u16,
     app_root: PathBuf,
+    host: String,
+    updated_at: String,
 }
 
-fn target(root: &Path, home: &Path, version: &str) -> Result<(i32, PathBuf), String> {
+fn target(root: &Path, home: &Path, version: &str) -> Result<(i32, PathBuf, String), String> {
     let invalid = "无法确认是灵妙托管的本机服务，请从原启动方式停止。";
     let file = home.join(".cloudcli/local-server.json");
     let meta = file.symlink_metadata().map_err(|_| invalid)?;
     if !meta.is_file() || meta.len() > 65536 {
         return Err(invalid.into());
     }
-    let marker: Marker =
-        serde_json::from_slice(&std::fs::read(file).map_err(|_| invalid)?).map_err(|_| invalid)?;
-    if marker.pid <= 1 || marker.port != 3001 {
+    let bytes = std::fs::read(file).map_err(|_| invalid)?;
+    let marker: Marker = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    if marker.pid <= 1
+        || marker.port != 3001
+        || marker.host != "127.0.0.1"
+        || marker.updated_at.is_empty()
+    {
         return Err(invalid.into());
     }
     // An upgrade changes active.json. Keep supporting the previous package.
@@ -35,7 +42,14 @@ fn target(root: &Path, home: &Path, version: &str) -> Result<(i32, PathBuf), Str
             continue;
         }
         if release::package_dir(&dir) == marker.app_root {
-            return Ok((marker.pid, release::verify_package(&dir, version)?));
+            return Ok((
+                marker.pid,
+                release::verify_package(&dir, version)?,
+                Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            ));
         }
     }
     Err(invalid.into())
@@ -121,8 +135,15 @@ $p.Kill()
     Ok(())
 }
 
-pub async fn stop(root: &Path, home: &Path, version: &str) -> Result<(), String> {
-    let (pid, entry) = target(root, home, version)?;
+pub fn identity(root: &Path, home: &Path, version: &str) -> Option<String> {
+    target(root, home, version).ok().map(|(_, _, id)| id)
+}
+
+pub async fn stop(root: &Path, home: &Path, version: &str, confirmed: &str) -> Result<(), String> {
+    let (pid, entry, identity) = target(root, home, version)?;
+    if identity != confirmed {
+        return Err("确认后本机实例已变化，请刷新后重试。".into());
+    }
     tokio::time::timeout(Duration::from_secs(10), terminate(pid, &entry, 3001))
         .await
         .map_err(|_| "检查进程超时，请刷新状态")??;
@@ -155,13 +176,22 @@ mod tests {
         let write = |pid: i32, port: u16, path: &Path| {
             fs::write(
                 &marker,
-                serde_json::json!({"pid":pid,"port":port,"appRoot":path}).to_string(),
+                serde_json::json!({"pid":pid,"port":port,"appRoot":path,"host":"127.0.0.1","updatedAt":"2026-12-12"}).to_string(),
             )
             .unwrap()
         };
         let lookup = || target(&root, tmp.path(), "1.37.12.1");
         write(123, 3001, &package);
-        assert_eq!(lookup().unwrap(), (123, package.join(entry)));
+        let (pid, path, confirmed) = lookup().unwrap();
+        assert_eq!((pid, path), (123, package.join(entry)));
+        write(124, 3001, &package);
+        assert_ne!(confirmed, lookup().unwrap().2);
+        tauri::async_runtime::block_on(async {
+            assert!(stop(&root, tmp.path(), "1.37.12.1", &confirmed)
+                .await
+                .unwrap_err()
+                .contains("实例已变化"));
+        });
         assert!(target(&root, tmp.path(), "1.37.12.5").is_err());
         write(123, 3001, tmp.path());
         assert!(lookup().is_err());

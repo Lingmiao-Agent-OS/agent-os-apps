@@ -1,0 +1,8 @@
+{
+  "publicKey": "de08a2d861937253bc381f85fb0b6e5543e7ca59fc72fb3f9bc66448b33b9627",
+  "envelope": {
+    "keyId": "test",
+    "payload": "{\"keyId\":\"test\",\"tenant\":\"demo\",\"channel\":\"preview\",\"sequence\":10,\"package\":\"@cloudcli-ai/cloudcli\",\"version\":\"1.37.12.6-rc.1\",\"commit\":\"7777777777777777777777777777777777777777\",\"sha256\":\"21ba21a9ff8c7f863a9bf59bfad7264b365269bcd25a11111c462d4a18efc655\",\"sourceSha256\":\"81d5b894399ccc634d2142b465db3448841088cd4a2682667d599a83ed7bfabd\",\"releaseId\":\"35294756f577181cd191c96b6dda05e2eaf9331bc98fc8f2733573deea50b57b\"}",
+    "signature": "bce292e0208c49a1a53b91226b4edc587ef99c836a658f553a1e0bdd24c475507022081ea55705004e5758e055326403433cba37096a216964128c8147160b03"
+  }
+}

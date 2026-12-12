@@ -10,8 +10,8 @@ const KEY = 'lingmiao.shell.connections.v1';
 function load() {
   try {
     const data = JSON.parse(localStorage.getItem(KEY) || '{}');
-    return {items:Array.isArray(data.items)?data.items.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&typeof x.url==='string'):[],last:typeof data.last==='string'?data.last:null,theme:['light','dark','system'].includes(data.theme)?data.theme:'dark',autoCheck:data.autoCheck!==false};
-  } catch { return {items:[],last:null,theme:'dark',autoCheck:true}; }
+    return {items:Array.isArray(data.items)?data.items.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&typeof x.url==='string'):[],last:typeof data.last==='string'?data.last:null,appChannel:data.appChannel==='preview'?'preview':'stable',theme:['light','dark','system'].includes(data.theme)?data.theme:'dark',autoCheck:data.autoCheck!==false};
+  } catch { return {items:[],last:null,theme:'dark',appChannel:'stable',autoCheck:true}; }
 }
 const state=load();
 let active=null, editing=null, busy=false, poll=null, expanded=true, panelMode='connect';
@@ -20,6 +20,39 @@ let installSnapshot=null, installPollBusy=false, installRequested=false;
 let pane='maintenance',localCheckPromise=null,checkingCloudcli=false,checkingApp=false,checkingAll=false;
 let appStatus=null,appCandidate=null,appDownloading=false,appProgress=null,downloadedVersion=null,appPollBusy=false;
 const maintenance=window.LingmiaoMaintenance;
+const updateDialog=$('update-confirm');
+$('app-channel').value=state.appChannel;
+const channelName=channel=>channel==='preview'?'预览版（Beta / RC）':'正式版';
+function confirmUpdate(title,warning,button){
+  if(updateDialog.open)return Promise.resolve(false);
+  $('update-title').textContent=title;
+  $('update-warning').textContent=warning;
+  $('update-accept').textContent=button;
+  updateDialog.returnValue='cancel';
+  return new Promise(resolve=>{
+    updateDialog.addEventListener('close',()=>resolve(updateDialog.returnValue==='accept'),{once:true});
+    updateDialog.showModal();
+  });
+}
+function confirmChannel(product,channel){
+  return confirmUpdate(product+' · 切换至'+channelName(channel),
+    channel==='preview'?'预览版可能存在兼容问题，适合提前验证新功能。切换后只检查版本，不会自动安装。'
+      :'切换后只检查正式版。若要安装较早的正式版，还需单独确认回退。','切换渠道');
+}
+function confirmReturn(product,current,target,action){
+  return confirmUpdate(product+' · 回退到正式版',
+    '将从 '+current+' 回退到 '+target+'。较早的版本可能无法读取新设置，请先保存工作并备份数据。'+action,
+    '确认回退至 '+target);
+}
+function releaseDetails(prefix,info){
+  const box=$(prefix+'-metadata');
+  box.hidden=!info;
+  box.querySelector('details').open=false;
+  const date=Date.parse(info?.publishedAt);
+  $(prefix+'-published').textContent=!info?'':Number.isFinite(date)
+    ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
+  $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
+}
 const installLabels={checking:'检查环境与版本',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
@@ -93,7 +126,7 @@ function render(){
   if(cloudcli?.runtime.problem || installSnapshot?.running || installRequested) $('installRelease').disabled=true;
   for(const field of $('editor').elements) field.disabled=busy;
   connectionDialog.setAttribute('aria-busy',String(busy && connectionDialog.open));
-  showCloudcli();renderMaintenanceControls();
+  showCloudcli();renderMaintenanceControls();catalogControls();
 }
 async function run(fn){
   if(busy)return;busy=true;render();
@@ -174,14 +207,14 @@ async function connect(item, saveConnection=false, credentials=null, reload=fals
     // A per-attempt verifier never enters saved connection metadata or a URL.
     const enterpriseVerifier=enterpriseLogin?Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join(''):null;
     const localAuth=isOwnerTarget(item)?(auth||(!credentials?'auto':null)):null;
-    await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth});
+    await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth,catalogInstance:!!item.catalog});
     active={...item,url};
     if(saveConnection){
       const index=state.items.findIndex(saved=>saved.id===item.id);
       if(index===-1)state.items.push(active);
       else state.items[index]=active;
     }
-    state.last=active.id;save();
+    if(!active.catalog){state.last=active.id;save();}
     $('currentName').textContent=label(active);status('工作区已打开');
     expanded=false;$('panel').hidden=true;
     hideQuickSwitcher();
@@ -255,6 +288,7 @@ function selectPane(next){
     else item.removeAttribute('aria-current');
   }
   if(pane==='maintenance')renderMaintenanceControls();
+  if(pane==='connections'&&employee&&Date.now()-lastListing>30000)void refreshCatalog();
   if(!$('local-agent').hidden)void agentAction('inspect');
 }
 function renderMaintenanceControls(){
@@ -270,11 +304,16 @@ function renderMaintenanceControls(){
   $('auto-check').checked=state.autoCheck;
   $('check-all').disabled=busy||checkingAll||checkingApp||checkingCloudcli||installRequested||appDownloading;
   $('app-check').disabled=busy||checkingApp||appDownloading;
+  $('app-channel').disabled=busy||checkingApp||appDownloading;
+  $('app-download').textContent=appStatus?.downgrade?'下载正式版并手动回退':'下载安装包';
+  $('delivery-channel').disabled=busy||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
+  $('delivery-tenant').disabled=installRequested;
+  $('delivery-logout').disabled=installRequested;
   $('app-download').hidden=!appCandidate||appCandidate===downloadedVersion;
   $('app-download').disabled=busy||checkingApp||appDownloading;
   $('app-downloads').hidden=!downloadedVersion;
-  $('update-dot').hidden=!(appCandidate
-    || candidate&&(cloudcli?.installedVersion||cloudcli?.externalDetected||cloudcli?.running)
+  $('update-dot').hidden=!(appCandidate&&!appStatus?.downgrade
+    || candidate&&!candidate.downgradeFrom&&(cloudcli?.installedVersion||cloudcli?.externalDetected||cloudcli?.running)
     || maintenance.pendingActivation(cloudcli));
 }
 for(const button of document.querySelectorAll('[data-tab]'))button.onclick=()=>{
@@ -289,6 +328,10 @@ for(const button of document.querySelectorAll('[data-settings-tab]'))button.oncl
   try{
     const opened=await invoke('workspace_settings',{url:active.url,tab:button.dataset.settingsTab});
     if(opened){await closePanel();feedback.textContent='';return;}
+    if(button.dataset.settingsTab==='zentao'){
+      feedback.textContent='请在支持禅道的企业工作区中登录，进入看板或选择项目后再试。';
+      return;
+    }
     const next=maintenance.workspaceScope(active)==='local'
       ?'请更新并重启本机 CloudCLI，登录后重试。'
       :'请确认已登录，或联系管理员更新远程 CloudCLI。';
@@ -313,14 +356,14 @@ function showCloudcli(){
     :externalDetected?'外部安装继续由原安装方式维护。若选择安装灵妙托管版本，将保留原外部安装。':'';
   for(const id of ['restart-service','stop-service']){
     $(id).hidden=!running||!installedVersion||running.url!=='http://127.0.0.1:3001/';
-    $(id).disabled=busy||installRequested||Boolean(installSnapshot?.running)||!running?.health.version||(id==='restart-service'&&launcherOverride);
+    $(id).disabled=busy||installRequested||Boolean(installSnapshot?.running)||!running?.health.version||!running?.serviceId||(id==='restart-service'&&launcherOverride);
   }
   $('start').textContent=running?'连接本机':'启动本机';
   $('start').disabled=busy||(!installedVersion&&!externalDetected&&!running);
   $('checkRelease').disabled=busy||checkingCloudcli||installRequested;
   $('installRelease').hidden=!candidate;
   $('installRelease').disabled=Boolean(runtime.problem)||busy||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
-  $('installRelease').textContent=candidate?(installedVersion?'更新至 '+candidate:externalDetected||running?'安装托管版 '+candidate:'安装 '+candidate):'安装 CloudCLI';
+  $('installRelease').textContent=candidate?(candidate.downgradeFrom?'回退至正式版 ':installedVersion?'更新至 ':externalDetected||running?'安装托管版 ':'安装 ')+candidate.version:'安装 CloudCLI';
 }
 async function refreshCloudcli(){
   if(localCheckPromise)return localCheckPromise;
@@ -330,41 +373,171 @@ async function refreshCloudcli(){
   })();
   try{return await localCheckPromise;}finally{localCheckPromise=null;}
 }
+let chosenChannel='stable';
+let deliveryRows=[], deliveryEpoch=0, deliveryTimer, deliveryRevision=0;
+const deliveryRow=()=>deliveryRows.find(r=>r.tenant===$('delivery-tenant').value);
+function resetCandidate(){
+  releaseDetails('workbench',null);
+  deliveryRevision++; candidate=null; $('installRelease').hidden=true; $('releaseInfo').textContent='';
+}
+function displayGrant(){
+  resetCandidate();
+  const row=deliveryRow();
+  $('delivery-serial').value='';
+  $('delivery-form').hidden=!row || Boolean(row.device) || row.status!=='active';
+  $('delivery-fields').hidden=!row;
+  if(!row)return;
+  const state=({active:'有效',expired:'授权已到期',revoked:'授权已撤销',paused:'授权已暂停'})[row.status];
+  $('delivery-channel').replaceChildren(...['stable','preview'].filter(k=>row.channels.includes(k)).map(k=>new Option(channelName(k),k)));
+  if(!row.channels.includes('stable'))$('delivery-channel').prepend(new Option('请选择渠道','',true,true));
+  chosenChannel=$('delivery-channel').value;
+  const expires=new Date(row.expires*1000).toLocaleDateString();
+  $('delivery-note').textContent=state+' · '+expires+' 到期 · '+(row.device||'本机未激活')+' · '+new Date().toLocaleTimeString()+' 核验'
+    +(row.status!=='active'?'。已安装版本仍可使用，在工作台「关于」页可下载本版源码。':'');
+  if(row.device && row.status==='active' && $('delivery-channel').value)void checkRelease().catch(()=>{});
+}
+function showGrants(result){
+  const chosen=$('delivery-tenant').value;
+  deliveryRows=result.licenses;
+  $('delivery-tenant').replaceChildren(...deliveryRows.map(r=>new Option(r.name,r.tenant)));
+  if(deliveryRows.some(row=>row.tenant===chosen))$('delivery-tenant').value=chosen;
+  $('delivery-login').disabled=false;
+  $('delivery-login').textContent='切换账号';
+  $('delivery-logout').hidden=false;
+  $('delivery-logout').textContent='退出授权';
+  $('delivery-note').textContent='当前账号没有工作台下载权限，请联系企业管理员。';
+  displayGrant();
+}
+function deliveryError(error){
+  resetCandidate();
+  $('delivery-note').textContent=error?.message||String(error);
+  $('delivery-login').disabled=false;
+}
+async function pollDelivery(epoch){
+  try{
+    const result=await invoke('distribution_account',{action:'poll'});
+    if(epoch!==deliveryEpoch)return;
+    if(result.retryAfterMs)deliveryTimer=setTimeout(()=>pollDelivery(epoch),result.retryAfterMs);
+    else showGrants(result);
+  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
+}
+function clearDelivery(){
+  clearTimeout(deliveryTimer);deliveryRows=[];deliveryEpoch++;
+  $('delivery-tenant').replaceChildren();displayGrant();
+  $('delivery-login').disabled=false;
+  $('delivery-login').textContent='验证企业授权';
+  $('delivery-logout').hidden=true;
+  $('delivery-note').textContent='仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。';
+}
+$('delivery-login').onclick=async()=>{
+  clearDelivery();
+  const epoch=deliveryEpoch;
+  $('delivery-login').disabled=true;
+  $('delivery-note').textContent='正在打开统一登录页…';
+  try{
+    const result=await invoke('distribution_account',{action:'start'});
+    if(epoch!==deliveryEpoch)return;
+    $('delivery-note').textContent='请在浏览器核对并输入校验码 '+result.userCode;
+    $('delivery-logout').hidden=false;
+    $('delivery-logout').textContent='取消认证';
+    deliveryTimer=setTimeout(()=>pollDelivery(epoch),result.retryAfterMs);
+  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
+};
+$('delivery-logout').onclick=async()=>{
+  clearDelivery();
+  try{await invoke('distribution_account',{action:'logout'});}catch(error){deliveryError(error);}
+};
+$('delivery-tenant').onchange=displayGrant;
+$('delivery-channel').onchange=async()=>{
+  const select=$('delivery-channel'), next=select.value, revision=deliveryRevision;
+  select.value=chosenChannel;
+  if(!next||next===chosenChannel||!deliveryRow()?.channels.includes(next))return;
+  if(!await confirmChannel('本机灵妙工作台',next)||revision!==deliveryRevision)return;
+  chosenChannel=select.value=next;
+  resetCandidate();
+  void checkRelease().catch(()=>{});
+};
+$('delivery-activate').onclick=async()=>{
+  const tenant=deliveryRow()?.tenant, serial=$('delivery-serial').value.trim(), label=$('delivery-label').value.trim();
+  const epoch=deliveryEpoch;
+  if(!tenant||!serial||!label)return deliveryError('请填写设备名称和序列号。');
+  $('delivery-serial').value='';
+  $('delivery-activate').disabled=true;
+  try{
+    const result=await invoke('distribution_account',{action:'activate',tenant,serial,label});
+    if(epoch===deliveryEpoch)showGrants(result);
+  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
+  finally{$('delivery-activate').disabled=false;}
+};
+
+
 async function checkRelease(refresh=true){
   if(checkingCloudcli||installRequested)return;
-  checkingCloudcli=true;candidate=null;showCloudcli();renderMaintenanceControls();
-  $('releaseInfo').textContent='正在检查灵妙 OSS 正式版……';
+  checkingCloudcli=true;candidate=null;releaseDetails('workbench',null);showCloudcli();renderMaintenanceControls();
+  const row=deliveryRow(), channel=$('delivery-channel').value, revision=deliveryRevision;
+  $('releaseInfo').textContent='正在检查灵妙工作台版本…';
   try{
     if(refresh||!cloudcli)await refreshCloudcli();
-    const {version}=await invoke('cloudcli_latest');
-    candidate=maintenance.localCandidate(cloudcli,version);
-    $('releaseInfo').textContent=candidate?'OSS 正式版 '+version:'当前安装或运行版本已达到 OSS 正式版 '+version;
+    if(revision!==deliveryRevision)return;
+    if(!row?.device || row.status!=='active' || !channel){
+      $('releaseInfo').textContent='安装或更新前，请先验证企业授权并选择发行渠道。';
+      return;
+    }
+    const info=await invoke('cloudcli_latest',{tenant:row.tenant,channel});
+    if(revision!==deliveryRevision)return;
+    const action=maintenance.workbenchAction(cloudcli,info.version,channel);
+    candidate=action?{...action,tenant:row.tenant,channel,releaseId:info.releaseId}:null;
+    releaseDetails('workbench',info);
+    const label=(info.version.includes('-')?'预览版 ':'正式版 ')+info.version;
+    $('releaseInfo').textContent=candidate?.downgradeFrom?label+' 低于当前安装版本，可手动回退。'
+      :candidate?'可安装'+label:label+' · 无需更新';
   }catch(e){
+    if(revision!==deliveryRevision)return;
     $('releaseInfo').textContent='检查失败：'+(e?.message||String(e))+'。可重新检查。';
     throw e;
-  }finally{checkingCloudcli=false;showCloudcli();renderMaintenanceControls();}
+  }finally{
+    checkingCloudcli=false;showCloudcli();renderMaintenanceControls();
+    if(revision!==deliveryRevision&&deliveryRow()?.device&&$('delivery-channel').value)
+      void checkRelease().catch(()=>{});
+  }
 }
 $('checkRelease').onclick=()=>void checkRelease().catch(()=>{});
+$('app-channel').onchange=async()=>{
+  const select=$('app-channel'), next=select.value;
+  select.value=state.appChannel;
+  if(next===state.appChannel||!await confirmChannel('灵妙 APP',next))return;
+  select.value=state.appChannel=next;
+  try{save();}catch{notice('发行渠道仅在本次启动期间生效。',true);}
+  $('app-download-result').textContent='';
+  $('app-download-progress').hidden=true;
+  void checkApp().catch(()=>{});
+};
 async function checkApp(){
   if(checkingApp||appDownloading)return;
-  checkingApp=true;appCandidate=null;renderMaintenanceControls();
-  $('app-release').textContent='正在检查本平台正式版……';
+  const channel=state.appChannel, label=channelName(channel);
+  checkingApp=true;appCandidate=null;appStatus=null;
+  releaseDetails('app',null);renderMaintenanceControls();
+  $('app-release').textContent='正在检查本平台'+label+'…';
   try{
-    const result=await invoke('desktop_update_check');
+    const result=await invoke('desktop_update_check',{channel});
     appStatus=result;
     $('app-current').textContent='当前 '+result.currentVersion+' · '+result.platform;
     appCandidate=result.available?result.latestVersion:null;
+    if(result.latestVersion)releaseDetails('app',result);
+    const version=result.latestVersion;
     $('app-release').textContent=!result.supported?'当前平台没有受支持的客户端自助下载包。'
-      :!result.latestVersion?'本平台暂无正式发布版本。'
-      :result.available?'发现正式版 '+result.latestVersion+' · '+(result.size/1048576).toFixed(1)+' MB'
-      :'当前版本已达到正式版 '+result.latestVersion;
+      :!version?'本平台暂无'+label+'。'
+      :result.downgrade?'正式版 '+version+' 低于当前预览版，可手动回退。'
+      :result.available?'可下载 '+version+' · '+(result.size/1048576).toFixed(1)+' MB'
+      :version===result.currentVersion?'当前已是最新版本 '+version
+      :label+' '+version+' · 当前版本更新，无需安装。';
   }catch(e){$('app-release').textContent='检查失败：'+(e?.message||String(e));throw e;}
   finally{checkingApp=false;renderMaintenanceControls();}
 }
 async function checkAllUpdates(){
   if(checkingAll)return;
   checkingAll=true;renderMaintenanceControls();
-  $('maintenance-summary').textContent='正在检查客户端、本机运行环境与 CloudCLI 正式版……';
+  $('maintenance-summary').textContent='正在检查客户端、本机运行环境与 灵妙工作台版本……';
   try{
     const results=await Promise.allSettled([checkApp(),checkRelease()]);
     const failed=results.filter(r=>r.status==='rejected').length;
@@ -399,15 +572,19 @@ async function pollAppProgress(){
 }
 $('app-download').onclick=async()=>{
   if(busy||checkingApp||appDownloading||!appCandidate)return;
-  const version=appCandidate;appDownloading=true;downloadedVersion=null;
+  const version=appCandidate, status=appStatus;
+  if(status.downgrade&&!await confirmReturn('灵妙 APP',status.currentVersion,version,'下载安装包后需手动安装。'))return;
+  if(status!==appStatus||version!==appCandidate||appDownloading)return;
+  const selection={version,channel:state.appChannel,sha256:status.sha256,downgradeFrom:status.downgrade?status.currentVersion:null};
+  appDownloading=true;downloadedVersion=null;
   $('app-download-result').textContent='正在准备 '+version+'，下载后由你手动安装。';
   renderAppProgress({version,phase:'checking',receivedBytes:0,totalBytes:null});
   renderMaintenanceControls();
   try{
-    const file=await invoke('desktop_update_download',{version});
+    const file=await invoke('desktop_update_download',{selection});
     downloadedVersion=version;
     $('app-download-result').textContent='安装包校验完成：'+file+'。请先保存工作，再手动安装；系统可能要求确认来源。';
-  }catch(e){$('app-download-result').textContent='下载未完成：'+(e?.message||String(e))+'。可重新检查、重试或打开正式发布页。';}
+  }catch(e){$('app-download-result').textContent='下载未完成：'+(e?.message||String(e))+'。可重新检查、重试或打开发布页。';}
   finally{appDownloading=false;await pollAppProgress();renderMaintenanceControls();}
 };
 setInterval(()=>{if(appDownloading)void pollAppProgress();},500);
@@ -455,14 +632,16 @@ setInterval(()=>{void pollInstallProgress();},1000);
 void pollInstallProgress();
 $('installRelease').onclick=async()=>{
   if(busy||checkingCloudcli||installRequested||installSnapshot?.running||!candidate||cloudcli?.runtime.problem)return;
-  const requested=candidate;
-  $('releaseInfo').textContent='正在下载并安装 CloudCLI '+requested+'，可切换设置页或继续使用工作区。';
+  const selection=candidate, requested=selection.version;
+  if(selection.downgradeFrom&&!await confirmReturn('本机灵妙工作台',selection.downgradeFrom,requested,'当前服务继续运行，下次从托管目录启动时切换。'))return;
+  if(selection!==candidate||installRequested||selection.tenant!==deliveryRow()?.tenant||selection.channel!==chosenChannel)return;
+  $('releaseInfo').textContent='正在下载并安装灵妙工作台 '+requested+'，可切换设置页或继续使用工作区。';
   installRequested=true;
   $('install-progress').hidden=false;
   $('install-phase').textContent='检查环境与版本';
   $('install-bar').removeAttribute('value');showCloudcli();renderMaintenanceControls();
   try{
-    const version=await invoke('cloudcli_install',{version:requested});
+    const version=await invoke('cloudcli_install',{selection});
     candidate=null;
     cloudcli={...cloudcli,installedVersion:version};
     $('releaseInfo').textContent='已安装 '+version+'。新版本将在下次从灵妙安装目录启动时使用；不会自动停止旧服务。';
@@ -486,7 +665,7 @@ $('manage-connections').onclick=()=>run(()=>showPanel('connect'));
 $('settings').onclick=()=>run(()=>showPanel('settings'));
 $('back').onclick=()=>run(closePanel);
 document.addEventListener('keydown',event=>{
-  if(event.key!=='Escape' || connectionDialog.open || $('agent-confirm').open || busy)return;
+  if(event.key!=='Escape' || connectionDialog.open || updateDialog.open || $('agent-confirm').open || busy)return;
   if(switcherOpen){
     event.preventDefault();
     run(toggleSwitcher);
@@ -516,30 +695,57 @@ document.addEventListener('keydown',event=>{
   }
 },true);
 const catalogKey='lingmiao.shell.catalog.origin.v1';
-let catalogEpoch=0,catalogTimer=null,catalogRunning=false,catalogCancelling=false;
+let catalogEpoch=0,catalogTimer=null,catalogPhase='idle',employee=null,listing=false;
+let lastListing=0;
 try{
   const config=JSON.parse(localStorage.getItem(catalogKey)??'{"issuer":"https://auth.agent-os.lingmiaoai.com/realms/agent-os","console":"https://console.agent-os.lingmiaoai.com"}');
   $('catalog-issuer').value=typeof config.issuer==='string'?config.issuer:'';
   $('catalog-console').value=typeof config.console==='string'?config.console:'';
 }catch{}
 $('catalog-settings').open=!$('catalog-issuer').value||!$('catalog-console').value;
-function catalogFeedback(message){$('catalog-feedback').textContent=message;}
+function catalogFeedback(message,error=false){
+  $('catalog-feedback').textContent=message;
+  $('catalog-feedback').dataset.error=String(error);
+}
 function catalogControls(){
-  $('catalog-discover').disabled=catalogRunning||catalogCancelling;
-  $('catalog-cancel').hidden=!catalogRunning;
-  $('catalog-issuer').disabled=catalogRunning||catalogCancelling;
-  $('catalog-console').disabled=catalogRunning||catalogCancelling;
+  const signed=!!employee, running=catalogPhase==='login';
+  $('catalog-login').hidden=signed||catalogPhase!=='idle';
+  $('catalog-challenge').hidden=!running;
+  $('catalog-recovery').hidden=catalogPhase!=='recovery';
+  $('catalog-identity').hidden=!signed;
+  $('catalog-directory').hidden=!signed;
+  $('catalog-status').dataset.signed=String(signed);
+  $('catalog-status').textContent=({login:'等待验证',restore:'正在恢复',recovery:'待验证',cancel:'正在取消',logout:'正在退出'})[catalogPhase]||(signed?'已登录':'未登录');
+  for(const id of ['catalog-refresh','catalog-logout','catalog-switch']){
+    $(id).disabled=catalogPhase!=='idle'||busy||(id==='catalog-refresh'&&listing);
+  }
 }
-function stopCatalog(){
-  catalogRunning=false;
+function stopChallenge(){
   clearTimeout(catalogTimer);
-  catalogTimer=null;
-  $('catalog-code').hidden=true;
   $('catalog-user-code').textContent='';
-  catalogControls();
+  $('catalog-verification').textContent='';
 }
-function renderCatalog(rows){
-  const root=$('catalog-instances');root.replaceChildren();
+function showAccount(result){
+  if(!result?.employee?.username||result.status!=='signedIn')throw Error('未能核验企业账号，请重新登录。');
+  employee=result.employee;
+  $('catalog-username').value='';
+  $('catalog-name').textContent=employee.displayName;
+  $('catalog-account').textContent=employee.username===employee.displayName?'':'@'+employee.username;
+  $('catalog-company').textContent=new URL(result.console).hostname;
+  $('catalog-storage').hidden=!!result.remembered;
+  catalogPhase='idle';stopChallenge();catalogFeedback('');catalogControls();
+  void refreshCatalog();
+}
+function clearRows(){
+  $('catalog-instances').replaceChildren();
+  $('catalog-count').textContent='';
+  $('catalog-result').textContent='';
+  $('catalog-result').dataset.error='false';
+}
+function renderCatalog(rows,epoch){
+  const root=$('catalog-instances');
+  $('catalog-count').textContent=String(rows.length);
+  $('catalog-result').textContent=rows.length?'选择实例后，在浏览器确认工作区登录。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
   for(const item of rows){
     const row=document.createElement('div');row.className='instance';
     const details=document.createElement('div');details.className='details';
@@ -548,58 +754,120 @@ function renderCatalog(rows){
     details.append(title,address);row.append(details);
     const button=document.createElement('button');button.type='button';button.textContent='连接';
     button.onclick=()=>run(async()=>{
+      if(!employee||epoch!==catalogEpoch||catalogPhase!=='idle')return;
       const url=normalize(item.origin);
       const result=await invoke('check_connection',{url});
       if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
         throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
-      const existing=state.items.find(x=>x.enterprise&&normalize(x.url)===url);
-      await connect({id:existing?.id||crypto.randomUUID(),name:item.name,url,enterprise:true},true,null,true,true);
+      if(!employee||epoch!==catalogEpoch)return;
+      await connect({id:crypto.randomUUID(),name:item.name,url,enterprise:true,catalog:true},false,null,true,true);
     });
     row.append(button);root.append(row);
   }
-  catalogFeedback(rows.length?'请选择已授权的实例。连接时仍需完成该实例的安全认证。':'当前员工没有已授权的可用实例。请联系管理员。');
 }
-async function pollCatalog(epoch,delay){
-  if(epoch!==catalogEpoch||!catalogRunning)return;
+async function refreshCatalog(){
+  if(!employee||listing||catalogPhase!=='idle')return;
+  const epoch=++catalogEpoch;
+  listing=true;clearRows();catalogControls();
+  $('catalog-result').textContent='正在查询已授权实例…';
+  try{
+    const result=await invoke('catalog_instances');
+    if(epoch!==catalogEpoch)return;
+    if(!result){
+      await leaveCatalog(false,true);
+      return;
+    }
+    $('catalog-storage').hidden=!!result.remembered;
+    lastListing=Date.now();
+    renderCatalog(result.instances,epoch);
+  }catch(error){
+    if(epoch!==catalogEpoch)return;
+    clearRows();
+    $('catalog-result').textContent=error?.message||String(error);
+    $('catalog-result').dataset.error='true';
+  }finally{if(epoch===catalogEpoch){listing=false;catalogControls();}}
+}
+function loginError(error){
+  stopChallenge();catalogPhase='idle';catalogControls();
+  catalogFeedback(error?.message||String(error),true);
+}
+function pollCatalog(epoch,delay){
   catalogTimer=setTimeout(async()=>{
-    if(epoch!==catalogEpoch||!catalogRunning)return;
+    if(epoch!==catalogEpoch)return;
     try{
       const result=await invoke('catalog_poll');
-      if(epoch!==catalogEpoch||!catalogRunning)return;
-      if(result.status==='waiting'){void pollCatalog(epoch,Math.max(1000,result.retryAfterMs));return;}
-      if(result.status!=='ready'||!Array.isArray(result.instances))throw Error('目录返回无效');
-      stopCatalog();renderCatalog(result.instances);
-    }catch(e){
       if(epoch!==catalogEpoch)return;
-      stopCatalog();catalogFeedback(e?.message||String(e));
-    }
-  },delay);
+      if(result.status==='waiting'){pollCatalog(epoch,result.retryAfterMs);return;}
+      showAccount(result);
+    }catch(e){if(epoch===catalogEpoch)loginError(e);}
+  },Math.max(250,delay));
 }
-$('catalog-discover').onclick=async()=>{
-  if(catalogRunning||catalogCancelling)return;
+$('catalog-form').onsubmit=async event=>{
+  event.preventDefault();
+  if(catalogPhase!=='idle'||employee)return;
+  const username=$('catalog-username').value.trim();
+  if(!username){catalogFeedback('请填写管理中心创建的员工用户名。',true);$('catalog-username').focus();return;}
   const issuer=$('catalog-issuer').value.trim(),consoleOrigin=$('catalog-console').value.trim();
-  if(!issuer||!consoleOrigin){$('catalog-settings').open=true;catalogFeedback('请填写可信的 IAM 与 Console 地址。');return;}
+  if(!issuer||!consoleOrigin){$('catalog-settings').open=true;catalogFeedback('请填写可信的 IAM 与管理中心地址。',true);return;}
   const epoch=++catalogEpoch;
-  catalogRunning=true;catalogControls();$('catalog-instances').replaceChildren();
-  catalogFeedback('正在打开系统浏览器进行员工认证……');
+  catalogPhase='login';catalogControls();$('catalog-code').hidden=true;
+  catalogFeedback('正在打开系统浏览器…');
   try{
-    const started=await invoke('catalog_start',{issuer,console:consoleOrigin});
+    const started=await invoke('catalog_start',{issuer,console:consoleOrigin,username});
     if(epoch!==catalogEpoch)return;
-    localStorage.setItem(catalogKey,JSON.stringify({issuer,console:consoleOrigin}));
+    try{localStorage.setItem(catalogKey,JSON.stringify({issuer,console:consoleOrigin}));}catch{}
     $('catalog-user-code').textContent=started.userCode;
+    $('catalog-verification').textContent=issuer+'/device';
     $('catalog-code').hidden=false;
-    catalogFeedback('请在系统浏览器输入上方校验码并确认授权，返回灵妙即可。');
-    void pollCatalog(epoch,Math.max(1000,started.retryAfterMs));
-  }catch(e){if(epoch===catalogEpoch){stopCatalog();catalogFeedback(e?.message||String(e));}}
+    catalogFeedback('请在浏览器中输入校验码，使用 '+username+' 登录并确认授权。');
+    pollCatalog(epoch,started.retryAfterMs);
+  }catch(e){if(epoch===catalogEpoch)loginError(e);}
 };
 $('catalog-cancel').onclick=async()=>{
-  if(!catalogRunning)return;
-  ++catalogEpoch;catalogCancelling=true;stopCatalog();catalogFeedback('正在取消认证……');
-  try{await invoke('catalog_cancel');catalogFeedback('已取消本次目录认证，可关闭浏览器页面。');}
-  catch{catalogFeedback('取消未确认，请重启灵妙后重试。');}
-  finally{catalogCancelling=false;catalogControls();}
+  if(catalogPhase!=='login')return;
+  ++catalogEpoch;stopChallenge();catalogPhase='cancel';catalogControls();
+  try{await invoke('catalog_cancel');catalogPhase='idle';catalogFeedback('已取消本次企业登录。');}
+  catch{catalogPhase='recovery';catalogFeedback('取消未确认，请重试或退出企业账号。',true);}
+  catalogControls();
 };
-catalogControls();
+async function restoreCatalog(){
+  const epoch=++catalogEpoch;
+  catalogPhase='restore';catalogControls();catalogFeedback('');
+  try{
+    const result=await invoke('catalog_restore');
+    if(epoch!==catalogEpoch)return;
+    if(result){showAccount(result);return;}
+    catalogPhase='idle';catalogControls();
+  }catch(error){
+    if(epoch!==catalogEpoch)return;
+    catalogPhase='recovery';catalogFeedback(error?.message||String(error),true);catalogControls();
+  }
+}
+async function leaveCatalog(switching,expired=false){
+  if((busy&&!expired)||!['idle','recovery'].includes(catalogPhase))return;
+  ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();catalogControls();
+  catalogFeedback('正在退出企业账号…');
+  try{
+    await invoke('catalog_logout');
+    if(active?.catalog){
+      active=null;clearInterval(poll);status('未连接');$('currentName').textContent='选择工作环境';
+    }
+    employee=null;lastListing=0;catalogPhase='idle';
+    for(const id of ['catalog-name','catalog-account','catalog-company'])$(id).textContent='';
+    $('catalog-username').value='';$('catalog-settings').open=false;
+    catalogFeedback(expired?'企业登录已失效，请重新登录。':switching?'请输入另一位员工的用户名，验证时请在浏览器切换为相同账号。':'已退出灵妙企业账号。本机连接和系统浏览器登录保持不变。');
+    render();catalogControls();
+    if(switching)$('catalog-username').focus();
+  }catch(error){
+    catalogPhase=employee?'idle':'recovery';
+    catalogFeedback(error?.message||String(error),true);catalogControls();
+  }
+}
+$('catalog-refresh').onclick=refreshCatalog;
+$('catalog-switch').onclick=()=>leaveCatalog(true);
+$('catalog-logout').onclick=$('catalog-forget').onclick=()=>leaveCatalog(false);
+$('catalog-retry').onclick=restoreCatalog;
+void restoreCatalog();
 $('discover').onclick=()=>run(()=>local('discover'));
 $('start').onclick=()=>run(()=>local('start_local'));
 $('new').onclick=()=>edit(null);
@@ -648,7 +916,7 @@ for(const theme of themes) theme.onchange=()=>{
   appearance();
   requestThemeSync();
 };
-$('reconnect').onclick=()=>run(async()=>{if(!active)throw Error('请先选择连接');await connect(active,false,null,true);});
+$('reconnect').onclick=()=>run(async()=>{if(!active)throw Error('请先选择连接');await connect(active,false,null,true,!!active.catalog);});
 $('enterprise-login').onclick=()=>run(async()=>{if(!active?.enterprise)throw Error('请先选择企业实例');await connect(active,false,null,true,true);});
 appearance();render();
 setInterval(syncWorkspaceTheme,500);
@@ -682,7 +950,7 @@ if(last){
 let serviceRequest=null;
 for(const id of ['restart-service','stop-service'])$(id).onclick=()=>{
   const restart=id==='restart-service',version=cloudcli.running.health.version;
-  serviceRequest={restart,version};
+  serviceRequest={restart,version,serviceId:cloudcli.running.serviceId};
   $('agent-confirm-title').textContent=$(id).textContent+' · CloudCLI '+version;
   $('agent-confirm-text').textContent='所有连接将断开，进行中的任务可能中断，请先保存工作。'+(restart?'将启动已安装的 '+cloudcli.installedVersion+'。':'停止后可点击「启动本机」恢复。');
   $('agent-confirm').showModal();
