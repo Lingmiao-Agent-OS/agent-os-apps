@@ -141,6 +141,14 @@ fn remember(root: &Path, item: &Item) -> Result<(), String> {
         .open(root.join("delivery.lock"))
         .map_err(error)?;
     lock.try_lock().map_err(|_| "正在检查工作台版本")?;
+    // On Unix a simultaneous child launch can inherit this file description until exec.
+    // Explicitly release the lock even for an idempotent check or refused rollback.
+    let result = update_record(root, item);
+    lock.unlock().map_err(error)?;
+    result
+}
+
+fn update_record(root: &Path, item: &Item) -> Result<(), String> {
     let path = root.join(format!("delivery-{}-{}.json", item.tenant, item.channel));
     match fs::read(&path) {
         Ok(data) => {
@@ -363,8 +371,9 @@ mod tests {
         let (env, keys) = fixture();
         let mut item = verify(env, &keys, "demo", "preview").unwrap();
         let root = tempfile::tempdir().unwrap();
-        remember(root.path(), &item).unwrap();
-        remember(root.path(), &item).unwrap();
+        for _ in 0..32 {
+            remember(root.path(), &item).unwrap();
+        }
         item.sha256 = "b".repeat(64);
         assert!(remember(root.path(), &item).is_err());
         item.sequence += 1;
