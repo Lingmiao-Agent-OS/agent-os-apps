@@ -308,9 +308,13 @@ function showCloudcli(){
   $('runtime-guide').hidden=!runtime.problem;
   $('runtime-problem').textContent=runtime.problem||'';
   $('activation-info').textContent=launcherOverride?'已指定 CLOUDCLI_BIN，实际启动仍使用该外部路径；灵妙托管更新不会覆盖它。'
-    :maintenance.pendingActivation(cloudcli)?'新版本已安装，后台仍运行旧版。当前任务不会被停止；在确认旧服务安全退出后，使用「启动本机」启动新版本。'
+    :maintenance.pendingActivation(cloudcli)?'新版本已安装，后台仍运行旧版。请先保存工作，再点击「重启服务」切换到已安装版本。'
     :running&&installedVersion&&running.health.version&&running.health.version!==installedVersion?'安装版本与运行版本不同，当前运行服务不会被自动替换。'
     :externalDetected?'外部安装继续由原安装方式维护。若选择安装灵妙托管版本，将保留原外部安装。':'';
+  for(const id of ['restart-service','stop-service']){
+    $(id).hidden=!running||!installedVersion||running.url!=='http://127.0.0.1:3001/';
+    $(id).disabled=busy||installRequested||Boolean(installSnapshot?.running)||!running?.health.version||(id==='restart-service'&&launcherOverride);
+  }
   $('start').textContent=running?'连接本机':'启动本机';
   $('start').disabled=busy||(!installedVersion&&!externalDetected&&!running);
   $('checkRelease').disabled=busy||checkingCloudcli||installRequested;
@@ -471,6 +475,7 @@ $('installRelease').onclick=async()=>{
 };
 async function local(cmd){
   notice(cmd==='start_local'?'正在启动本机服务……':'正在查找本机实例……');
+  $('service-result').textContent='';
   const found=await invoke(cmd);if(!found)throw Error('未发现本机 CloudCLI');
   if(cloudcli){cloudcli.running=found;showCloudcli();}
   const item={id:'local',name:'本地 CloudCLI',url:normalize(found.url)};
@@ -674,6 +679,35 @@ if(last){
   }}).finally(startMaintenanceChecks);
 }else startMaintenanceChecks();
 
+let serviceRequest=null;
+for(const id of ['restart-service','stop-service'])$(id).onclick=()=>{
+  const restart=id==='restart-service',version=cloudcli.running.health.version;
+  serviceRequest={restart,version};
+  $('agent-confirm-title').textContent=$(id).textContent+' · CloudCLI '+version;
+  $('agent-confirm-text').textContent='所有连接将断开，进行中的任务可能中断，请先保存工作。'+(restart?'将启动已安装的 '+cloudcli.installedVersion+'。':'停止后可点击「启动本机」恢复。');
+  $('agent-confirm').showModal();
+};
+async function controlService(request){
+  const result=$('service-result');
+  result.textContent=request.restart?'正在重启本机服务…':'正在停止本机服务…';
+  try{
+    const found=await invoke('control_local',request);
+    cloudcli.running=found;
+    showCloudcli();
+    $('releaseInfo').textContent='';
+    if(!found){
+      if(state.last==='local'){state.last=null;save();}
+      if(isOwnerTarget(active)){clearInterval(poll);status('本机服务已停止');}
+      result.textContent='已停止本机服务。';
+    }else{
+      result.textContent=found.health.version===cloudcli.installedVersion?'已重启，当前版本 '+found.health.version+'。':'服务已启动，运行版本与已安装版本不一致，请核对。';
+      if(isOwnerTarget(active))await connect(active,false,null,true);
+    }
+  }catch(e){
+    result.textContent=e?.message||String(e);
+    await refreshCloudcli().catch(()=>{});
+  }
+}
 let agentRevision='',agentRequest=0,pendingAction='';
 const confirmations={
   install:'使用 npm 在本机用户目录安装最新稳定版，仅供灵妙托管服务使用。',
@@ -686,6 +720,8 @@ const confirmations={
 async function agentAction(action){
   const agent=pane,request=++agentRequest;
   const name=agent==='claude'?'Claude Code':'Codex';
+  const model=agent==='claude'?'Haiku':'gpt-6.2-luna';
+  $('probe-note').textContent='手动检测会使用当前 CLI 配置向 '+model+' 发送一次简短请求，可能产生费用。未保存的编辑不会生效。';
   const buttons=document.querySelectorAll('[data-agent]');
   $('agent-name').textContent=name;
   if(action==='inspect'){
@@ -696,11 +732,16 @@ async function agentAction(action){
   }
   for(const b of buttons)b.disabled=true;
   const result=$('agent-result');
-  result.textContent='正在处理本机 '+name+'…';
+  result.textContent=action==='test'?'正在等待 '+model+' 回复，最多 30 秒…':action==='inspect'?'正在读取安装信息…':'正在处理本机 '+name+'…';
+  let timer;
   const edit=['save','restore'].includes(action)?{revision:agentRevision,model:$('agent-model').value.trim(),endpoint:$('agent-endpoint').value.trim(),key:$('agent-key').value.trim()}:null;
   if(edit)$('agent-key').value='';
   try{
-    const data=await invoke('local_agent',{agent,action,edit});
+    const task=invoke('local_agent',{agent,action,edit});
+    const limit=action==='test'?32000:action==='inspect'?12000:0;
+    const data=await (limit?Promise.race([task,new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(Error('检测超时，请重试。')),limit);
+    })]):task);
     if(request!==agentRequest||pane!==agent)return;
     if(action==='test'){result.textContent=data.result;return;}
     agentRevision=data.revision;
@@ -713,22 +754,25 @@ async function agentAction(action){
     $('agent-endpoint').value=data.endpoint;
     $('agent-key').value='';
     $('agent-note').textContent=(agent==='codex'?'自定义供应商使用 Responses API。切换地址需同时提供新密钥。':'保留现有认证方式。')+' 密钥写入用户配置文件。环境变量和项目配置可能影响实际生效值。';
-    const show={install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
+    const show={test:!!data.executable,install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
     for(const b of buttons)b.hidden=show[b.dataset.agent]===false;
-    result.textContent=action==='inspect'?'检测完成。灵妙只会卸载自己安装的工具。':'操作完成。新配置将在下次启动工具时读取。';
+    result.textContent=action==='inspect'?'已读取本机信息。':'操作完成。新配置将在下次启动工具时读取。';
   }catch(error){
     if(request!==agentRequest||pane!==agent)return;
     if(action==='inspect')$('agent-version').textContent='检测未完成';
     result.textContent=error?.message||String(error);
-  }finally{if(request===agentRequest)for(const b of buttons)b.disabled=false;}
+  }finally{clearTimeout(timer);if(request===agentRequest)for(const b of buttons)b.disabled=false;}
 }
 for(const b of document.querySelectorAll('[data-agent]'))b.onclick=()=>{
   const action=b.dataset.agent;
   if(!confirmations[action])return void agentAction(action);
-  pendingAction=action;
+  serviceRequest=null;pendingAction=action;
   $('agent-confirm-title').textContent=b.textContent+' · '+$('agent-name').textContent;
   $('agent-confirm-text').textContent=confirmations[action]+(action==='save'?' 目标地址为 '+($('agent-endpoint').value.trim()||'默认地址')+'。':'');
   $('agent-confirm').showModal();
 };
-$('agent-accept').onclick=()=>{$('agent-confirm').close();void agentAction(pendingAction);};
+$('agent-accept').onclick=()=>{const request=serviceRequest;
+  $('agent-confirm').close();
+  if(request)void run(()=>controlService(request));
+  else void agentAction(pendingAction);};
 $('agent-cancel').onclick=()=>$('agent-confirm').close();

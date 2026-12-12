@@ -24,7 +24,7 @@ const base='http://127.0.0.1:'+server.address().port;
 let browser;
 const report=[];
 try{
-  browser=await chromium.launch({headless:true,args:['--no-sandbox']});
+  browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH,args:['--no-sandbox']});
   async function open(fixture,viewport={width:1100,height:850}){
     const context=await browser.newContext({viewport});
     const page=await context.newPage();
@@ -50,7 +50,12 @@ try{
             if(!window.__flags.catalogReady)return {status:'waiting',retryAfterMs:1000};
             return {status:'ready',instances:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
           case 'check_connection':return {enterpriseSso:true,ownerReady:true,needsSetup:false,health:running.health};
-          case 'local_agent':return {version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:'',auth:'CLI',path:'/fixture/config',result:'HTTP 401'};
+          case 'control_local':
+            if(!args.restart)return null;
+            running.health.version=window.__flags.installed?'1.37.12.1':'1.37.9.1';return running;
+          case 'local_agent':
+            if(args.action==='test')return window.__flags.stall?gate('probe'):{result:'模型返回 OK'};
+            return {version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:'',auth:'CLI',path:'/fixture/config',result:'HTTP 401'};
           case 'workspace_settings':return window.__flags.acceptNavigation;
           case 'cloudcli_status':return fixture.mode==='local'
             ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
@@ -120,6 +125,9 @@ try{
     const {page,context,errors}=await open({mode:'local'});
     await hidden(page,'#panel');await page.locator('#settings').click();
     await visible(page,'#installRelease');await includes(page,'#installedVersion','1.37.9.1');
+    await visible(page,'#restart-service');
+    await page.locator('#stop-service').click();await page.locator('#agent-cancel').click();
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='control_local')),false);
     await page.locator('#installRelease').click();
     await page.waitForFunction(()=>typeof window.__gates.install==='function');
     await visible(page,'#install-progress');
@@ -138,8 +146,14 @@ try{
     await includes(page,'#app-download-result','安装包校验完成');
     await visible(page,'#app-downloads');
     await page.screenshot({path:path.join(out,'maintenance-ready.png'),fullPage:true});
+    await page.locator('#restart-service').click();await page.locator('#agent-accept').click();
+    await includes(page,'#runningVersion','1.37.12.1');
+    assert.deepEqual(await page.evaluate(()=>window.__calls.find(x=>x.cmd==='control_local').args),{restart:true,version:'1.37.9.1'});
+    await page.locator('#settings').click();
+    await page.locator('#stop-service').click();await page.locator('#agent-accept').click();
+    await includes(page,'#start','启动本机');await hidden(page,'#stop-service');
     assert.deepEqual(errors,[]);
-    report.push('local install progress survives tabs/workspace, pending activation, verified download UI');
+    report.push('local install progress survives tabs/workspace, cancel, restart to installed version, stop and verified download UI');
     await context.close();
   }
   {
@@ -150,6 +164,18 @@ try{
       await hidden(page,'[data-agent="remove"]');
       await page.locator('#agent-model').fill('custom');
       await page.locator('#agent-key').fill('synthetic-only');
+      const test=page.locator('[data-agent="test"]');
+      if(agent==='codex'){
+        await page.evaluate(()=>{
+          window.__flags.stall=true;
+          const delay=window.setTimeout.bind(window);
+          window.setTimeout=(fn,ms,...args)=>delay(fn,ms===32000?100:ms,...args);
+        });
+        await test.click();await includes(page,'#agent-result','超时');
+        await page.evaluate(()=>{window.__flags.stall=false;});
+      }
+      await test.click();await includes(page,'#agent-result','返回 OK');
+      assert.equal(await page.locator('#agent-key').inputValue(),'synthetic-only');
       await page.locator('[data-agent="save"]').click();
       await page.locator('#agent-accept').click();
       await includes(page,'#agent-result','操作完成');
@@ -157,6 +183,7 @@ try{
       assert.equal(await page.locator('#agent-model').inputValue(),'custom');
       assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-only')),false);
     }
+    report.push('Claude and Codex probes, timeout recovery and unsaved form preservation');
     await page.locator('#tab-connections').click();await visible(page,'#employee-catalog');
     await page.locator('#catalog-help').hover();await visible(page,'#catalog-tip');
     await page.keyboard.press('Escape');await hidden(page,'#catalog-tip');
