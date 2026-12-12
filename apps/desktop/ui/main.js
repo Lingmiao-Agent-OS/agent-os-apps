@@ -356,7 +356,7 @@ function showCloudcli(){
     :externalDetected?'外部安装继续由原安装方式维护。若选择安装灵妙托管版本，将保留原外部安装。':'';
   for(const id of ['restart-service','stop-service']){
     $(id).hidden=!running||!installedVersion||running.url!=='http://127.0.0.1:3001/';
-    $(id).disabled=busy||installRequested||Boolean(installSnapshot?.running)||!running?.health.version||(id==='restart-service'&&launcherOverride);
+    $(id).disabled=busy||installRequested||Boolean(installSnapshot?.running)||!running?.health.version||!running?.serviceId||(id==='restart-service'&&launcherOverride);
   }
   $('start').textContent=running?'连接本机':'启动本机';
   $('start').disabled=busy||(!installedVersion&&!externalDetected&&!running);
@@ -950,7 +950,7 @@ if(last){
 let serviceRequest=null;
 for(const id of ['restart-service','stop-service'])$(id).onclick=()=>{
   const restart=id==='restart-service',version=cloudcli.running.health.version;
-  serviceRequest={restart,version};
+  serviceRequest={restart,version,serviceId:cloudcli.running.serviceId};
   $('agent-confirm-title').textContent=$(id).textContent+' · CloudCLI '+version;
   $('agent-confirm-text').textContent='所有连接将断开，进行中的任务可能中断，请先保存工作。'+(restart?'将启动已安装的 '+cloudcli.installedVersion+'。':'停止后可点击「启动本机」恢复。');
   $('agent-confirm').showModal();

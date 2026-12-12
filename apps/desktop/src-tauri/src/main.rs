@@ -374,11 +374,19 @@ fn local_candidates(app: &AppHandle) -> Vec<Url> {
     result
 }
 #[derive(Serialize)]
-struct Local { url: String, health: Health }
+#[serde(rename_all="camelCase")]
+struct Local { url: String, health: Health, service_id: Option<String> }
+fn local_info(app: &AppHandle, url: &Url, health: Health) -> Local {
+    let service_id = (|| {
+        if url.as_str() != "http://127.0.0.1:3001/" { return None; }
+        service::identity(&install_root(app).ok()?, &app.path().home_dir().ok()?, health.version.as_deref()?)
+    })();
+    Local { url:url.to_string(), health, service_id }
+}
 async fn discover_impl(app: &AppHandle) -> Option<Local> {
     for url in local_candidates(app) {
         if let Ok(health) = probe(&url).await {
-            return Some(Local { url: url.to_string(), health });
+            return Some(local_info(app, &url, health));
         }
     }
     None
@@ -735,7 +743,7 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
 }
 
 #[tauri::command]
-async fn control_local(webview: Webview, app: AppHandle, restart: bool, version: String) -> Result<Option<Local>, String> {
+async fn control_local(webview: Webview, app: AppHandle, restart: bool, version: String, service_id: String) -> Result<Option<Local>, String> {
     trusted(&webview)?;
     let root = install_root(&app)?;
     let lock = |name: &str| -> Result<std::fs::File,String> {
@@ -756,7 +764,7 @@ async fn control_local(webview: Webview, app: AppHandle, restart: bool, version:
     if current.url != "http://127.0.0.1:3001/" || current.health.version.as_deref()!=Some(version.as_str()) {
         return Err("服务已变化或不属于本机托管地址，请刷新".into());
     }
-    service::stop(&root,&home,&version).await?;
+    service::stop(&root,&home,&version,&service_id).await?;
     if !restart { return Ok(None); }
     launch(&app,&root).await.map(Some).map_err(|e| format!("旧服务已停止，启动失败：{e}"))
 }
@@ -790,7 +798,7 @@ async fn launch(app: &AppHandle, root: &Path) -> Result<Local,String> {
             return Err("CloudCLI 启动进程退出，请在终端检查安装和运行环境".into());
         }
         if let Ok(health) = probe(&target).await {
-            return Ok(Local { url: target.to_string(), health });
+            return Ok(local_info(app, &target, health));
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }

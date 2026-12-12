@@ -37,7 +37,7 @@ try{
       if(!localStorage.getItem('lingmiao.shell.connections.v1'))localStorage.setItem('lingmiao.shell.connections.v1',JSON.stringify({items:saved?[saved]:[],last:saved?.id??null,theme:'light',autoCheck:true}));
       window.__calls=[];window.__gates={};window.__flags={installed:false,installing:false,downloading:false,acceptNavigation:false};
       const gate=name=>new Promise(resolve=>{window.__gates[name]=resolve;});
-      const running={url:local.url,health:{status:'ok',version:'1.37.9.1',installMode:'npm'}};
+      const running={url:local.url,serviceId:'managed-fixture',health:{status:'ok',version:'1.37.9.1',installMode:'npm'}};
       window.__TAURI__={core:{invoke:async(cmd,args={})=>{
         window.__calls.push({cmd,args});
         switch(cmd){
@@ -62,6 +62,7 @@ try{
             return {remembered:true,instances:window.__flags.empty?[]:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
           case 'check_connection':return {enterpriseSso:true,ownerReady:true,needsSetup:false,health:running.health};
           case 'control_local':
+            if(args.serviceId!==running.serviceId)throw Error('stale identity');
             if(!args.restart)return null;
             running.health.version=window.__flags.installed?'1.37.12.1':'1.37.9.1';return running;
           case 'local_agent':

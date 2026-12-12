@@ -511,20 +511,74 @@ async fn official_auth(mut cmd: Command, home: &Path) -> &'static str {
     }
 }
 
-async fn probe_model(agent: Agent, mut cmd: Command) -> Result<&'static str, String> {
-    let dir = tempfile::tempdir().map_err(|_| "无法创建检测目录")?;
+fn check_reply(success: bool, reply: &str, diagnostic: &str) -> Result<(), String> {
+    if success && reply.trim() == "OK" {
+        return Ok(());
+    }
+    // Never forward provider responses, paths or CLI logs to the webview.
+    let err = diagnostic.to_ascii_lowercase();
+    let has = |items: &[&str]| items.iter().any(|s| err.contains(*s));
+    Err(if has(&[
+        "operation not permitted",
+        "permission denied",
+        "readonly database",
+    ]) {
+        "CLI 无法访问本机目录，请检查配置与缓存目录的读写权限"
+    } else if has(&[
+        "401",
+        "403",
+        "unauthorized",
+        "authentication",
+        "not logged in",
+        "api key",
+    ]) {
+        "认证失败，请检查本机登录状态和密钥"
+    } else if has(&["429", "quota", "rate limit", "insufficient"]) {
+        "请求被限流或额度不足"
+    } else if has(&[
+        "model not",
+        "unsupported model",
+        "model_not_found",
+        "does not exist",
+        "not supported",
+    ]) {
+        "当前供应商不支持该测试模型，请检查模型权限"
+    } else if has(&[
+        "connection refused",
+        "network",
+        "timeout",
+        "certificate",
+        "dns",
+        "timed out",
+        "error sending request",
+    ]) {
+        "连接失败，请检查网络、代理和服务地址"
+    } else if has(&["unexpected argument", "unknown option"]) {
+        "本机 CLI 不支持检测参数，请先更新"
+    } else {
+        "未收到预期回复，请检查 CLI 登录、模型权限和本机配置"
+    }
+    .into())
+}
+
+async fn probe_model(agent: Agent, mut cmd: Command) -> Result<Value, String> {
+    let tmp = tempfile::tempdir().map_err(|_| "无法创建临时检测目录")?;
+    let file = tmp.path().join("reply.txt");
     let model = match agent {
         Agent::Claude => {
             cmd.args([
                 "-p",
                 "--model",
                 "haiku",
-                "--output-format",
-                "text",
-                "--no-session-persistence",
                 "--tools",
                 "",
                 "--strict-mcp-config",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+                "--settings",
+                r#"{"disableAllHooks":true}"#,
+                "--output-format",
+                "text",
             ]);
             "Haiku"
         }
@@ -535,22 +589,83 @@ async fn probe_model(agent: Agent, mut cmd: Command) -> Result<&'static str, Str
                 "--skip-git-repo-check",
                 "--sandbox",
                 "read-only",
-                "--color",
-                "never",
+                "--ignore-rules",
                 "-m",
                 "gpt-6-luna",
-            ]);
+                "-c",
+                r#"model_reasoning_effort="low""#,
+                "-o",
+            ])
+            .arg(&file);
             "gpt-6-luna"
         }
     };
-    cmd.arg("Reply with exactly OK. Do not use tools or read files.");
-    let answer = execute(cmd, dir.path(), 25)
-        .await
-        .map_err(|e| format!("{model} 调用失败，{e}。请确认登录、密钥及模型权限。"))?;
-    if answer.trim() != "OK" {
-        return Err(format!("{model} 未返回预期的 OK，请检查模型配置。"));
+    cmd.current_dir(tmp.path())
+        .stdin(Stdio::null())
+        .arg("Reply with exactly OK and nothing else. Do not use tools.");
+    let output = tokio::time::timeout(
+        Duration::from_secs(25),
+        tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "模型请求超过 25 秒，请检查网络或稍后重试")?
+    .map_err(|_| "无法运行本机 CLI")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reply = if agent == Agent::Codex {
+        fs::read_to_string(file).unwrap_or_default()
+    } else {
+        stdout.to_string()
+    };
+    check_reply(
+        output.status.success(),
+        &reply,
+        &format!("{} {}", stdout, String::from_utf8_lossy(&output.stderr)),
+    )?;
+    Ok(json!({"result":format!("{model} 检测通过，已收到模型回复 OK。")}))
+}
+
+#[test]
+fn require_real_reply() {
+    assert!(check_reply(true, "OK\n", "").is_ok());
+    assert!(check_reply(false, "OK", "401 secret").is_err());
+    assert!(check_reply(true, "HTTP 200", "").is_err());
+    assert!(!check_reply(false, "", "401 secret")
+        .unwrap_err()
+        .contains("secret"));
+    assert!(check_reply(false, "", "Operation not permitted")
+        .unwrap_err()
+        .contains("权限"));
+}
+
+#[cfg(unix)]
+#[test]
+fn headless_probes_use_selected_model_and_only_final_reply() {
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script, "fixture"]);
+        cmd
     }
-    Ok(model)
+    tauri::async_runtime::block_on(async {
+        let claude = shell(r#"test "$1 $2 $3" = "-p --model haiku" && echo OK"#);
+        assert!(probe_model(Agent::Claude, claude).await.is_ok());
+        let codex = shell(
+            r##"
+            test "$1" = exec || exit 1
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -m) test "$2" = gpt-6-luna || exit 1; selected=yes ;;
+                    -o) test "$selected" = yes && echo OK > "$2"; exit $? ;;
+                esac
+                shift
+            done
+            exit 1
+        "##,
+        );
+        assert!(probe_model(Agent::Codex, codex).await.is_ok());
+        assert!(probe_model(Agent::Codex, shell("echo OK")).await.is_err());
+    });
 }
 
 pub async fn run(
@@ -566,8 +681,7 @@ pub async fn run(
     if action == "test" {
         let path = find(agent, home).ok_or("请先安装本机工具")?;
         let cmd = agent_command(&path, home).await;
-        let model = probe_model(agent, cmd).await?;
-        return Ok(json!({"result":format!("{model} 已返回 OK，模型调用成功。")}));
+        return probe_model(agent, cmd).await;
     }
     let mut status = config(agent, &file, action, edit.as_ref())?;
     let path = find(agent, home);
@@ -769,12 +883,6 @@ fn probes_require_a_successful_noninteractive_model_reply() {
         assert!(probe_model(
             Agent::Claude,
             mock(r#"[ "$1 $2 $3" = "-p --model haiku" ] && echo OK"#)
-        )
-        .await
-        .is_ok());
-        assert!(probe_model(
-            Agent::Codex,
-            mock(r#"[ "$1 $8 $9" = "exec -m gpt-6-luna" ] && echo OK"#)
         )
         .await
         .is_ok());
