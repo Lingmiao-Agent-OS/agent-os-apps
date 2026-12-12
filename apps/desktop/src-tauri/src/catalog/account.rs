@@ -1,0 +1,443 @@
+//! The shell can request an account or the current directory, never a token.
+//! Refresh credentials are bound to one IAM + Console pair inside the OS vault.
+use super::*;
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+
+const STORAGE: &str = "无法访问系统凭据库，请解锁后重试。";
+const EXPIRED: &str = "企业登录已失效，请重新登录。";
+const OFFLINE: &str = "无法访问企业服务，请检查网络和企业目录地址后重试。";
+const UPGRADE: &str = "管理中心尚未提供员工身份信息，请联系管理员升级企业目录服务。";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Profile {
+    username: String,
+    display_name: String,
+}
+
+impl Profile {
+    fn verified(self, expected: &str) -> Result<Self, String> {
+        if self.username.is_empty()
+            || self.username.chars().count() > 255
+            || self.display_name.trim().is_empty()
+            || self.display_name.chars().count() > 255
+            || self
+                .username
+                .chars()
+                .chain(self.display_name.chars())
+                .any(char::is_control)
+        {
+            return Err("管理中心返回的员工信息无效。".into());
+        }
+        if !self.username.eq_ignore_ascii_case(expected) {
+            return Err("浏览器登录的账号与所填员工用户名不一致。请重新登录，在浏览器无痕窗口打开验证地址并输入校验码。".into());
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    issuer: String,
+    console: String,
+    username: String,
+    refresh: String,
+}
+
+fn vault() -> Result<keyring::Entry, String> {
+    keyring::Entry::new("com.lingmiaoai.cloudcli.shell.employee", "catalog-v1")
+        .map_err(|_| STORAGE.into())
+}
+
+fn read(entry: &keyring::Entry) -> Result<Option<Saved>, String> {
+    match entry.get_secret() {
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(STORAGE.into()),
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map(Some)
+            .map_err(|_| STORAGE.into()),
+    }
+}
+fn forget(entry: &keyring::Entry) -> Result<(), String> {
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("企业凭据未能从系统凭据库移除，请解锁凭据库后重试退出。".into()),
+    }
+}
+
+struct Account {
+    client: reqwest::Client,
+    issuer: Url,
+    console: Url,
+    profile: Profile,
+    access: String,
+    refresh: Option<String>,
+    renewed_by: Instant,
+    remembered: bool,
+}
+
+fn credentials(t: DeviceToken) -> Result<(String, Option<String>, Instant), String> {
+    let value = t.access_token.ok_or(EXPIRED)?;
+    if t.error.is_some()
+        || !t
+            .token_type
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Bearer"))
+        || !opaque(&value, 32768)
+        || value.split('.').count() != 3
+        || t.refresh_token
+            .as_deref()
+            .is_some_and(|s| !opaque(s, 32768))
+    {
+        return Err("企业登录凭证格式无效。".into());
+    }
+    Ok((
+        value,
+        t.refresh_token,
+        Instant::now() + Duration::from_secs(t.expires_in.unwrap_or(240).clamp(15, 300) - 10),
+    ))
+}
+
+fn rejection(status: StatusCode, profile: bool) -> &'static str {
+    match status {
+        StatusCode::UNAUTHORIZED => EXPIRED,
+        StatusCode::FORBIDDEN if profile => {
+            "无法核验员工身份，请确认企业账号已启用，且管理中心已升级。"
+        }
+        StatusCode::FORBIDDEN => {
+            "缺少应用权限，请管理员在「身份中心 → 账户 → 角色」检查灵妙 APP 和 CloudCLI 两项授权。"
+        }
+        StatusCode::NOT_FOUND => "企业目录接口不存在，请检查管理中心地址或服务版本。",
+        StatusCode::TOO_MANY_REQUESTS => "查询过于频繁，请稍后刷新。",
+        s if s.is_server_error() => "企业目录服务暂时不可用，请稍后重试或联系管理员。",
+        _ => "企业目录响应异常，请检查管理中心地址或代理配置。",
+    }
+}
+
+impl Account {
+    fn from_saved(saved: Saved) -> Result<Self, String> {
+        let issuer = exact_https(&saved.issuer, REALM)?;
+        let console = exact_https(&saved.console, "/")?;
+        if issuer.origin() == console.origin() || !opaque(&saved.refresh, 32768) {
+            return Err(EXPIRED.into());
+        }
+        Ok(Self {
+            client: http_client()?,
+            issuer,
+            console,
+            profile: Profile {
+                username: saved.username,
+                display_name: String::new(),
+            },
+            access: String::new(),
+            refresh: Some(saved.refresh),
+            renewed_by: Instant::now(),
+            remembered: true,
+        })
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        self.remembered = false;
+        let Some(refresh) = &self.refresh else {
+            return Ok(());
+        };
+        let saved = Saved {
+            issuer: self.issuer.to_string(),
+            console: self.console.to_string(),
+            username: self.profile.username.clone(),
+            refresh: refresh.clone(),
+        };
+        let bytes = serde_json::to_vec(&saved).map_err(|_| STORAGE)?;
+        let entry = vault()?;
+        if entry.set_secret(&bytes).is_err() {
+            forget(&entry)?;
+            return Ok(());
+        }
+        self.remembered = true;
+        Ok(())
+    }
+    async fn fetch<T: DeserializeOwned>(&self, profile: bool) -> Result<T, String> {
+        let endpoint = self.console.join(PATH).map_err(|_| OFFLINE)?;
+        let value = &self.access;
+        let mut request = self.client.get(endpoint).bearer_auth(value);
+        if profile {
+            request = request.header("X-Lingmiao-View", "profile");
+        }
+        let response = request.send().await.map_err(|_| OFFLINE)?;
+        if !response.status().is_success() {
+            return Err(rejection(response.status(), profile).into());
+        }
+        if profile {
+            let body: serde_json::Value = json(response).await?;
+            if body.get("instances").is_some() {
+                return Err(UPGRADE.into());
+            }
+            return serde_json::from_value(body).map_err(|_| "管理中心员工资料格式无效。".into());
+        }
+        json(response).await
+    }
+    async fn verify(&mut self) -> Result<(), String> {
+        let p: Profile = self.fetch(true).await?;
+        self.profile = p.verified(&self.profile.username)?;
+        Ok(())
+    }
+    async fn renew(&mut self) -> Result<(), String> {
+        let refresh = self.refresh.as_deref().ok_or(EXPIRED)?;
+        let endpoint = format!("{}/protocol/openid-connect/token", self.issuer);
+        let response = self
+            .client
+            .post(endpoint)
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", CLIENT),
+                ("refresh_token", refresh),
+            ])
+            .send()
+            .await
+            .map_err(|_| OFFLINE)?;
+        let status = response.status();
+        if status.is_server_error() {
+            return Err(OFFLINE.into());
+        }
+        let token: DeviceToken = json(response).await?;
+        if !status.is_success() {
+            return Err(if token.error.as_deref() == Some("invalid_grant") {
+                EXPIRED
+            } else {
+                OFFLINE
+            }
+            .into());
+        }
+        let (value, rotated, expiry) = credentials(token)?;
+        self.access = value;
+        if rotated.is_some() {
+            self.refresh = rotated;
+        }
+        // Save a rotated credential before a transient profile/network error can lose it.
+        // Do not use an unverified rotation on a later retry.
+        self.renewed_by = Instant::now();
+        self.persist()?;
+        self.verify().await?;
+        self.renewed_by = expiry;
+        Ok(())
+    }
+    async fn revoke(&self) {
+        if let Some(refresh) = &self.refresh {
+            let _ = self
+                .client
+                .post(format!("{}/protocol/openid-connect/revoke", self.issuer))
+                .timeout(Duration::from_secs(3))
+                .form(&[
+                    ("client_id", CLIENT),
+                    ("token", refresh.as_str()),
+                    ("token_type_hint", "refresh_token"),
+                ])
+                .send()
+                .await;
+        }
+    }
+    fn signed_in(&self) -> Poll {
+        Poll {
+            status: "signedIn",
+            retry_after_ms: 0,
+            employee: Some(self.profile.clone()),
+            remembered: self.remembered,
+            console: self.console.origin().ascii_serialization(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Session {
+    pub pending: Option<(Pending, String)>,
+    account: Option<Account>,
+}
+#[derive(Serialize)]
+pub struct Listing {
+    pub instances: Vec<Instance>,
+    pub remembered: bool,
+}
+
+impl Session {
+    pub fn signed_in(&self) -> bool {
+        self.account.is_some()
+    }
+
+    pub async fn poll(&mut self) -> Result<Poll, String> {
+        let (mut flow, expected) = self.pending.take().ok_or("没有进行中的企业认证")?;
+        let token = match flow.exchange().await? {
+            Err(delay) => {
+                self.pending = Some((flow, expected));
+                return Ok(waiting(delay));
+            }
+            Ok(token) => token,
+        };
+        let (value, refresh, expiry) = credentials(token)?;
+        let mut account = Account {
+            client: flow.client,
+            issuer: flow.issuer,
+            console: flow.console,
+            profile: Profile {
+                username: expected,
+                display_name: String::new(),
+            },
+            access: value,
+            refresh,
+            renewed_by: expiry,
+            remembered: false,
+        };
+        if let Err(e) = account.verify().await.and_then(|_| account.persist()) {
+            account.revoke().await;
+            return Err(e);
+        }
+        let result = account.signed_in();
+        self.account = Some(account);
+        Ok(result)
+    }
+    pub async fn restore(&mut self) -> Result<Option<Poll>, String> {
+        if let Some(a) = self.account.as_ref() {
+            return Ok(Some(a.signed_in()));
+        }
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        let entry = vault()?;
+        let Some(saved) = read(&entry)? else {
+            return Ok(None);
+        };
+        let mut a = Account::from_saved(saved)?;
+        if let Err(err) = a.renew().await {
+            if err == EXPIRED {
+                forget(&entry)?;
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let result = a.signed_in();
+        self.account = Some(a);
+        Ok(Some(result))
+    }
+    pub async fn instances(&mut self) -> Result<Listing, String> {
+        let a = self.account.as_mut().ok_or(EXPIRED)?;
+        if Instant::now() >= a.renewed_by {
+            a.renew().await?;
+        }
+        let rows: Directory = a.fetch(false).await?;
+        Ok(Listing {
+            instances: validate(rows, &a.issuer, &a.console)?,
+            remembered: a.remembered,
+        })
+    }
+    pub async fn listing(&mut self) -> Result<Option<Listing>, String> {
+        match self.instances().await {
+            Err(e) if e == EXPIRED => Ok(None),
+            other => other.map(Some),
+        }
+    }
+    pub async fn logout(&mut self) -> Result<(), String> {
+        self.pending = None;
+        let entry = vault()?;
+        let saved = if self.account.is_none() {
+            read(&entry).ok().flatten()
+        } else {
+            None
+        };
+        forget(&entry)?;
+        if let Some(a) = self
+            .account
+            .take()
+            .or_else(|| saved.and_then(|s| Account::from_saved(s).ok()))
+        {
+            a.revoke().await;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Saved {
+        Saved {
+            issuer: "https://iam.test/realms/agent-os".into(),
+            console: "https://console.test/".into(),
+            username: "staff01".into(),
+            refresh: "private-fixture".into(),
+        }
+    }
+
+    #[test]
+    fn existing_browser_identity_must_match_requested_employee() {
+        let p = Profile {
+            username: "staff01".into(),
+            display_name: "李明".into(),
+        };
+        assert!(p.clone().verified("STAFF01").is_ok());
+        assert!(p.clone().verified("admin").is_err());
+        assert!(p.verified("").is_err());
+        assert!(serde_json::from_str::<Profile>(r#"{"instances":[]}"#).is_err());
+        assert!(serde_json::from_str::<Profile>(
+            r#"{"username":"ok","displayName":"ok","roles":[]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn vault_roundtrip_deletion_and_binding() {
+        let entry =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        assert!(read(&entry).unwrap().is_none());
+        entry
+            .set_secret(&serde_json::to_vec(&sample()).unwrap())
+            .unwrap();
+        let mut saved = read(&entry).unwrap().unwrap();
+        assert_eq!(saved.refresh, "private-fixture");
+        saved.console = "https://iam.test".into();
+        assert!(Account::from_saved(saved).is_err());
+        let mut saved = sample();
+        saved.issuer = "http://iam.test/realms/agent-os".into();
+        assert!(Account::from_saved(saved).is_err());
+        forget(&entry).unwrap();
+        forget(&entry).unwrap();
+        assert!(read(&entry).unwrap().is_none());
+    }
+
+    #[test]
+    fn webview_projection_never_contains_credentials_or_directory() {
+        tauri::async_runtime::block_on(async {
+            let mut a = Account::from_saved(sample()).unwrap();
+            a.access = "sensitive.session.token".into();
+            a.profile.display_name = "李明".into();
+            let result = serde_json::to_value(a.signed_in()).unwrap();
+            assert_eq!(
+                result,
+                serde_json::json!({"status":"signedIn","retryAfterMs":0,
+                "employee":{"username":"staff01","displayName":"李明"},
+                "remembered":true,"console":"https://console.test"})
+            );
+        })
+    }
+
+    #[test]
+    fn error_kinds_are_distinct_and_opaque_credentials_are_checked() {
+        assert_eq!(rejection(StatusCode::UNAUTHORIZED, false), EXPIRED);
+        assert_ne!(
+            rejection(StatusCode::FORBIDDEN, true),
+            rejection(StatusCode::FORBIDDEN, false)
+        );
+        assert_ne!(
+            rejection(StatusCode::BAD_GATEWAY, false),
+            rejection(StatusCode::FORBIDDEN, false)
+        );
+        let t = |v: &str| DeviceToken {
+            access_token: Some("a.b.c".into()),
+            refresh_token: Some(v.into()),
+            token_type: Some("Bearer".into()),
+            expires_in: Some(300),
+            error: None,
+        };
+        assert!(credentials(t("bad credential")).is_err());
+        assert!(credentials(t("valid")).is_ok());
+    }
+}

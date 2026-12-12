@@ -93,7 +93,7 @@ function render(){
   if(cloudcli?.runtime.problem || installSnapshot?.running || installRequested) $('installRelease').disabled=true;
   for(const field of $('editor').elements) field.disabled=busy;
   connectionDialog.setAttribute('aria-busy',String(busy && connectionDialog.open));
-  showCloudcli();renderMaintenanceControls();
+  showCloudcli();renderMaintenanceControls();catalogControls();
 }
 async function run(fn){
   if(busy)return;busy=true;render();
@@ -174,14 +174,14 @@ async function connect(item, saveConnection=false, credentials=null, reload=fals
     // A per-attempt verifier never enters saved connection metadata or a URL.
     const enterpriseVerifier=enterpriseLogin?Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join(''):null;
     const localAuth=isOwnerTarget(item)?(auth||(!credentials?'auto':null)):null;
-    await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth});
+    await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth,catalogInstance:!!item.catalog});
     active={...item,url};
     if(saveConnection){
       const index=state.items.findIndex(saved=>saved.id===item.id);
       if(index===-1)state.items.push(active);
       else state.items[index]=active;
     }
-    state.last=active.id;save();
+    if(!active.catalog){state.last=active.id;save();}
     $('currentName').textContent=label(active);status('工作区已打开');
     expanded=false;$('panel').hidden=true;
     hideQuickSwitcher();
@@ -255,6 +255,7 @@ function selectPane(next){
     else item.removeAttribute('aria-current');
   }
   if(pane==='maintenance')renderMaintenanceControls();
+  if(pane==='connections'&&employee&&Date.now()-lastListing>30000)void refreshCatalog();
   if(!$('local-agent').hidden)void agentAction('inspect');
 }
 function renderMaintenanceControls(){
@@ -516,30 +517,57 @@ document.addEventListener('keydown',event=>{
   }
 },true);
 const catalogKey='lingmiao.shell.catalog.origin.v1';
-let catalogEpoch=0,catalogTimer=null,catalogRunning=false,catalogCancelling=false;
+let catalogEpoch=0,catalogTimer=null,catalogPhase='idle',employee=null,listing=false;
+let lastListing=0;
 try{
   const config=JSON.parse(localStorage.getItem(catalogKey)??'{"issuer":"https://auth.agent-os.lingmiaoai.com/realms/agent-os","console":"https://console.agent-os.lingmiaoai.com"}');
   $('catalog-issuer').value=typeof config.issuer==='string'?config.issuer:'';
   $('catalog-console').value=typeof config.console==='string'?config.console:'';
 }catch{}
 $('catalog-settings').open=!$('catalog-issuer').value||!$('catalog-console').value;
-function catalogFeedback(message){$('catalog-feedback').textContent=message;}
+function catalogFeedback(message,error=false){
+  $('catalog-feedback').textContent=message;
+  $('catalog-feedback').dataset.error=String(error);
+}
 function catalogControls(){
-  $('catalog-discover').disabled=catalogRunning||catalogCancelling;
-  $('catalog-cancel').hidden=!catalogRunning;
-  $('catalog-issuer').disabled=catalogRunning||catalogCancelling;
-  $('catalog-console').disabled=catalogRunning||catalogCancelling;
+  const signed=!!employee, running=catalogPhase==='login';
+  $('catalog-login').hidden=signed||catalogPhase!=='idle';
+  $('catalog-challenge').hidden=!running;
+  $('catalog-recovery').hidden=catalogPhase!=='recovery';
+  $('catalog-identity').hidden=!signed;
+  $('catalog-directory').hidden=!signed;
+  $('catalog-status').dataset.signed=String(signed);
+  $('catalog-status').textContent=({login:'等待验证',restore:'正在恢复',recovery:'待验证',cancel:'正在取消',logout:'正在退出'})[catalogPhase]||(signed?'已登录':'未登录');
+  for(const id of ['catalog-refresh','catalog-logout','catalog-switch']){
+    $(id).disabled=catalogPhase!=='idle'||busy||(id==='catalog-refresh'&&listing);
+  }
 }
-function stopCatalog(){
-  catalogRunning=false;
+function stopChallenge(){
   clearTimeout(catalogTimer);
-  catalogTimer=null;
-  $('catalog-code').hidden=true;
   $('catalog-user-code').textContent='';
-  catalogControls();
+  $('catalog-verification').textContent='';
 }
-function renderCatalog(rows){
-  const root=$('catalog-instances');root.replaceChildren();
+function showAccount(result){
+  if(!result?.employee?.username||result.status!=='signedIn')throw Error('未能核验企业账号，请重新登录。');
+  employee=result.employee;
+  $('catalog-username').value='';
+  $('catalog-name').textContent=employee.displayName;
+  $('catalog-account').textContent=employee.username===employee.displayName?'':'@'+employee.username;
+  $('catalog-company').textContent=new URL(result.console).hostname;
+  $('catalog-storage').hidden=!!result.remembered;
+  catalogPhase='idle';stopChallenge();catalogFeedback('');catalogControls();
+  void refreshCatalog();
+}
+function clearRows(){
+  $('catalog-instances').replaceChildren();
+  $('catalog-count').textContent='';
+  $('catalog-result').textContent='';
+  $('catalog-result').dataset.error='false';
+}
+function renderCatalog(rows,epoch){
+  const root=$('catalog-instances');
+  $('catalog-count').textContent=String(rows.length);
+  $('catalog-result').textContent=rows.length?'选择实例后，在浏览器确认工作区登录。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
   for(const item of rows){
     const row=document.createElement('div');row.className='instance';
     const details=document.createElement('div');details.className='details';
@@ -548,58 +576,120 @@ function renderCatalog(rows){
     details.append(title,address);row.append(details);
     const button=document.createElement('button');button.type='button';button.textContent='连接';
     button.onclick=()=>run(async()=>{
+      if(!employee||epoch!==catalogEpoch||catalogPhase!=='idle')return;
       const url=normalize(item.origin);
       const result=await invoke('check_connection',{url});
       if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
         throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
-      const existing=state.items.find(x=>x.enterprise&&normalize(x.url)===url);
-      await connect({id:existing?.id||crypto.randomUUID(),name:item.name,url,enterprise:true},true,null,true,true);
+      if(!employee||epoch!==catalogEpoch)return;
+      await connect({id:crypto.randomUUID(),name:item.name,url,enterprise:true,catalog:true},false,null,true,true);
     });
     row.append(button);root.append(row);
   }
-  catalogFeedback(rows.length?'请选择已授权的实例。连接时仍需完成该实例的安全认证。':'当前员工没有已授权的可用实例。请联系管理员。');
 }
-async function pollCatalog(epoch,delay){
-  if(epoch!==catalogEpoch||!catalogRunning)return;
+async function refreshCatalog(){
+  if(!employee||listing||catalogPhase!=='idle')return;
+  const epoch=++catalogEpoch;
+  listing=true;clearRows();catalogControls();
+  $('catalog-result').textContent='正在查询已授权实例…';
+  try{
+    const result=await invoke('catalog_instances');
+    if(epoch!==catalogEpoch)return;
+    if(!result){
+      await leaveCatalog(false,true);
+      return;
+    }
+    $('catalog-storage').hidden=!!result.remembered;
+    lastListing=Date.now();
+    renderCatalog(result.instances,epoch);
+  }catch(error){
+    if(epoch!==catalogEpoch)return;
+    clearRows();
+    $('catalog-result').textContent=error?.message||String(error);
+    $('catalog-result').dataset.error='true';
+  }finally{if(epoch===catalogEpoch){listing=false;catalogControls();}}
+}
+function loginError(error){
+  stopChallenge();catalogPhase='idle';catalogControls();
+  catalogFeedback(error?.message||String(error),true);
+}
+function pollCatalog(epoch,delay){
   catalogTimer=setTimeout(async()=>{
-    if(epoch!==catalogEpoch||!catalogRunning)return;
+    if(epoch!==catalogEpoch)return;
     try{
       const result=await invoke('catalog_poll');
-      if(epoch!==catalogEpoch||!catalogRunning)return;
-      if(result.status==='waiting'){void pollCatalog(epoch,Math.max(1000,result.retryAfterMs));return;}
-      if(result.status!=='ready'||!Array.isArray(result.instances))throw Error('目录返回无效');
-      stopCatalog();renderCatalog(result.instances);
-    }catch(e){
       if(epoch!==catalogEpoch)return;
-      stopCatalog();catalogFeedback(e?.message||String(e));
-    }
-  },delay);
+      if(result.status==='waiting'){pollCatalog(epoch,result.retryAfterMs);return;}
+      showAccount(result);
+    }catch(e){if(epoch===catalogEpoch)loginError(e);}
+  },Math.max(250,delay));
 }
-$('catalog-discover').onclick=async()=>{
-  if(catalogRunning||catalogCancelling)return;
+$('catalog-form').onsubmit=async event=>{
+  event.preventDefault();
+  if(catalogPhase!=='idle'||employee)return;
+  const username=$('catalog-username').value.trim();
+  if(!username){catalogFeedback('请填写管理中心创建的员工用户名。',true);$('catalog-username').focus();return;}
   const issuer=$('catalog-issuer').value.trim(),consoleOrigin=$('catalog-console').value.trim();
-  if(!issuer||!consoleOrigin){$('catalog-settings').open=true;catalogFeedback('请填写可信的 IAM 与 Console 地址。');return;}
+  if(!issuer||!consoleOrigin){$('catalog-settings').open=true;catalogFeedback('请填写可信的 IAM 与管理中心地址。',true);return;}
   const epoch=++catalogEpoch;
-  catalogRunning=true;catalogControls();$('catalog-instances').replaceChildren();
-  catalogFeedback('正在打开系统浏览器进行员工认证……');
+  catalogPhase='login';catalogControls();$('catalog-code').hidden=true;
+  catalogFeedback('正在打开系统浏览器…');
   try{
-    const started=await invoke('catalog_start',{issuer,console:consoleOrigin});
+    const started=await invoke('catalog_start',{issuer,console:consoleOrigin,username});
     if(epoch!==catalogEpoch)return;
-    localStorage.setItem(catalogKey,JSON.stringify({issuer,console:consoleOrigin}));
+    try{localStorage.setItem(catalogKey,JSON.stringify({issuer,console:consoleOrigin}));}catch{}
     $('catalog-user-code').textContent=started.userCode;
+    $('catalog-verification').textContent=issuer+'/device';
     $('catalog-code').hidden=false;
-    catalogFeedback('请在系统浏览器输入上方校验码并确认授权，返回灵妙即可。');
-    void pollCatalog(epoch,Math.max(1000,started.retryAfterMs));
-  }catch(e){if(epoch===catalogEpoch){stopCatalog();catalogFeedback(e?.message||String(e));}}
+    catalogFeedback('请在浏览器中输入校验码，使用 '+username+' 登录并确认授权。');
+    pollCatalog(epoch,started.retryAfterMs);
+  }catch(e){if(epoch===catalogEpoch)loginError(e);}
 };
 $('catalog-cancel').onclick=async()=>{
-  if(!catalogRunning)return;
-  ++catalogEpoch;catalogCancelling=true;stopCatalog();catalogFeedback('正在取消认证……');
-  try{await invoke('catalog_cancel');catalogFeedback('已取消本次目录认证，可关闭浏览器页面。');}
-  catch{catalogFeedback('取消未确认，请重启灵妙后重试。');}
-  finally{catalogCancelling=false;catalogControls();}
+  if(catalogPhase!=='login')return;
+  ++catalogEpoch;stopChallenge();catalogPhase='cancel';catalogControls();
+  try{await invoke('catalog_cancel');catalogPhase='idle';catalogFeedback('已取消本次企业登录。');}
+  catch{catalogPhase='recovery';catalogFeedback('取消未确认，请重试或退出企业账号。',true);}
+  catalogControls();
 };
-catalogControls();
+async function restoreCatalog(){
+  const epoch=++catalogEpoch;
+  catalogPhase='restore';catalogControls();catalogFeedback('');
+  try{
+    const result=await invoke('catalog_restore');
+    if(epoch!==catalogEpoch)return;
+    if(result){showAccount(result);return;}
+    catalogPhase='idle';catalogControls();
+  }catch(error){
+    if(epoch!==catalogEpoch)return;
+    catalogPhase='recovery';catalogFeedback(error?.message||String(error),true);catalogControls();
+  }
+}
+async function leaveCatalog(switching,expired=false){
+  if((busy&&!expired)||!['idle','recovery'].includes(catalogPhase))return;
+  ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();catalogControls();
+  catalogFeedback('正在退出企业账号…');
+  try{
+    await invoke('catalog_logout');
+    if(active?.catalog){
+      active=null;clearInterval(poll);status('未连接');$('currentName').textContent='选择工作环境';
+    }
+    employee=null;lastListing=0;catalogPhase='idle';
+    for(const id of ['catalog-name','catalog-account','catalog-company'])$(id).textContent='';
+    $('catalog-username').value='';$('catalog-settings').open=false;
+    catalogFeedback(expired?'企业登录已失效，请重新登录。':switching?'请输入另一位员工的用户名，验证时请在浏览器切换为相同账号。':'已退出灵妙企业账号。本机连接和系统浏览器登录保持不变。');
+    render();catalogControls();
+    if(switching)$('catalog-username').focus();
+  }catch(error){
+    catalogPhase=employee?'idle':'recovery';
+    catalogFeedback(error?.message||String(error),true);catalogControls();
+  }
+}
+$('catalog-refresh').onclick=refreshCatalog;
+$('catalog-switch').onclick=()=>leaveCatalog(true);
+$('catalog-logout').onclick=$('catalog-forget').onclick=()=>leaveCatalog(false);
+$('catalog-retry').onclick=restoreCatalog;
+void restoreCatalog();
 $('discover').onclick=()=>run(()=>local('discover'));
 $('start').onclick=()=>run(()=>local('start_local'));
 $('new').onclick=()=>edit(null);
@@ -648,7 +738,7 @@ for(const theme of themes) theme.onchange=()=>{
   appearance();
   requestThemeSync();
 };
-$('reconnect').onclick=()=>run(async()=>{if(!active)throw Error('请先选择连接');await connect(active,false,null,true);});
+$('reconnect').onclick=()=>run(async()=>{if(!active)throw Error('请先选择连接');await connect(active,false,null,true,!!active.catalog);});
 $('enterprise-login').onclick=()=>run(async()=>{if(!active?.enterprise)throw Error('请先选择企业实例');await connect(active,false,null,true,true);});
 appearance();render();
 setInterval(syncWorkspaceTheme,500);

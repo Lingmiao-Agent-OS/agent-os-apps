@@ -1,4 +1,6 @@
 //! Native-only employee directory authorization. Device and access tokens never reach a webview.
+mod account;
+pub use account::{Session, Listing};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::{Duration, Instant}};
 use url::Url;
@@ -68,6 +70,8 @@ pub struct Pending {
 #[derive(Deserialize)]
 struct DeviceToken {
     access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
     token_type: Option<String>,
     error: Option<String>,
 }
@@ -77,7 +81,7 @@ struct DeviceToken {
 pub struct Instance {
     instance_id: String,
     name: String,
-    origin: String,
+    pub origin: String,
 }
 
 #[derive(Deserialize)]
@@ -89,10 +93,12 @@ struct Directory { instances: Vec<Instance> }
 pub struct Poll {
     pub status: &'static str,
     retry_after_ms: u64,
-    instances: Vec<Instance>,
+    employee: Option<account::Profile>,
+    remembered: bool,
+    console: String,
 }
 fn waiting(delay: Duration) -> Poll {
-    Poll { status:"waiting", retry_after_ms:delay.as_millis().min(u64::MAX as u128) as u64, instances:vec![] }
+    Poll { status:"waiting", retry_after_ms:delay.as_millis().min(u64::MAX as u128) as u64, employee:None, remembered:false, console:String::new() }
 }
 fn validate(directory: Directory, issuer: &Url, console: &Url) -> Result<Vec<Instance>,String> {
     if directory.instances.len()>100 { return Err("企业目录实例数量超限".into()); }
@@ -113,12 +119,16 @@ fn validate(directory: Directory, issuer: &Url, console: &Url) -> Result<Vec<Ins
     Ok(directory.instances)
 }
 
+fn http_client() -> Result<reqwest::Client,String> {
+    reqwest::Client::builder().timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "企业认证初始化失败".into())
+}
+
 pub async fn start(issuer: &str, console: &str) -> Result<(Pending, Started, Url),String> {
     let issuer=exact_https(issuer, REALM)?;
     let console=exact_https(console, "/")?;
     if issuer.origin()==console.origin() { return Err("IAM 与 Console 须使用独立 HTTPS origin".into()); }
-    let client=reqwest::Client::builder().timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "企业认证初始化失败")?;
+    let client=http_client()?;
     let endpoint=format!("{}/protocol/openid-connect/auth/device", issuer.as_str());
     let response=client.post(endpoint).form(&[("client_id",CLIENT),("scope","openid")])
         .send().await.map_err(|_| "无法访问企业 IAM")?;
@@ -142,44 +152,34 @@ pub async fn start(issuer: &str, console: &str) -> Result<(Pending, Started, Url
 }
 
 impl Pending {
-    pub async fn poll(&mut self) -> Result<Poll,String> {
+    async fn exchange(&mut self) -> Result<Result<DeviceToken,Duration>,String> {
         let now=Instant::now();
-        if now>=self.expires { return Err("员工认证已过期，请重新发现实例".into()); }
-        if now<self.next { return Ok(waiting(self.next-now)); }
+        if now>=self.expires { return Err("员工认证已过期，请重新登录企业账号".into()); }
+        if now<self.next { return Ok(Err(self.next-now)); }
         self.next=now+self.interval;
         let endpoint=format!("{}/protocol/openid-connect/token", self.issuer.as_str());
         let response=self.client.post(endpoint).form(&[
             ("grant_type","urn:ietf:params:oauth:grant-type:device_code"),
             ("client_id",CLIENT),("device_code",self.device_code.as_str())])
-            .send().await.map_err(|_| "企业 IAM 连接中断，请重新发现实例")?;
+            .send().await.map_err(|_| "企业 IAM 连接中断，请重新登录企业账号")?;
         let status=response.status();
         let token:DeviceToken=json(response).await?;
-        if Instant::now()>=self.expires { return Err("员工认证已过期，请重新发现实例".into()); }
+        if Instant::now()>=self.expires { return Err("员工认证已过期，请重新登录企业账号".into()); }
         if !status.is_success() {
             if status==reqwest::StatusCode::BAD_REQUEST {
                 match token.error.as_deref() {
-                    Some("authorization_pending")=>return Ok(waiting(self.interval)),
+                    Some("authorization_pending")=>return Ok(Err(self.interval)),
                     Some("slow_down")=>{
                         self.interval=(self.interval+Duration::from_secs(5)).min(Duration::from_secs(120));
                         self.next=Instant::now()+self.interval;
-                        return Ok(waiting(self.interval));
+                        return Ok(Err(self.interval));
                     },
                     _=>{}
                 }
             }
             return Err("员工认证被拒绝、取消或已失效".into());
         }
-        let value=token.access_token.ok_or("企业目录没有返回访问凭证")?;
-        if token.error.is_some() || !token.token_type.as_deref().is_some_and(|v|v.eq_ignore_ascii_case("bearer"))
-            || !opaque(&value,32768) || value.split('.').count()!=3 {
-            return Err("企业目录凭证格式无效".into());
-        }
-        let endpoint=self.console.join(PATH).map_err(|_| "企业目录地址无效")?;
-        let response=self.client.get(endpoint).bearer_auth(value)
-            .send().await.map_err(|_| "企业目录不可达，请联系管理员")?;
-        if !response.status().is_success() { return Err("企业目录拒绝访问，请检查员工授权及服务配置".into()); }
-        let directory:Directory=json(response).await?;
-        Ok(Poll { status:"ready", retry_after_ms:0, instances:validate(directory,&self.issuer,&self.console)? })
+        Ok(Ok(token))
     }
 }
 

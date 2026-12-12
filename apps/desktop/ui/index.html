@@ -143,21 +143,50 @@
     </section>
     <section class="card" id="employee-catalog" data-pane="connections">
       <div class="catalog-title">
-        <h2>企业授权实例</h2>
-        <button type="button" id="catalog-help" aria-label="了解企业授权实例" aria-describedby="catalog-tip" aria-expanded="false">?</button>
-        <div id="catalog-tip" role="tooltip" hidden>仅使用本机时可跳过。默认连接灵妙企业目录，私有部署可在「企业目录地址」中修改。登录企业账号后，灵妙会列出你有权访问的 CloudCLI 实例。选择「连接」才会切换工作区，届时可能需要再次验证身份。无需提供实例管理员密码，也不会在本机安装服务。</div>
+        <h2>企业账号</h2>
+        <button type="button" id="catalog-help" aria-label="了解企业登录" aria-describedby="catalog-tip" aria-expanded="false">?</button>
+        <div id="catalog-tip" role="tooltip" hidden>只使用本机可跳过。管理员在「身份中心 → 账户」创建员工并发送设置密码邀请，授予灵妙 APP 和 CloudCLI 权限，再到「应用接入 → 实例管理」分配机器。</div>
+        <span class="scope-tag" id="catalog-status">未登录</span>
       </div>
-      <p class="detail">用管理中心账号登录，查看分配给你的 CloudCLI 实例。</p>
-      <details id="catalog-settings"><summary>企业目录地址</summary>
+      <div id="catalog-login">
+        <p class="detail">请先让管理员在管理中心创建员工账号。本机 CloudCLI 账号仅用于本地连接。</p>
+        <form id="catalog-form" novalidate>
+          <label for="catalog-username">员工用户名</label>
+          <div class="row">
+            <input id="catalog-username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="255" placeholder="输入管理中心的用户名" required>
+            <button class="primary" type="submit" id="catalog-discover">登录企业账号</button>
+          </div>
+        </form>
+        <p class="detail">在系统浏览器输入校验码，用企业账号和密码完成验证。</p>
+        <details id="catalog-settings"><summary>企业目录地址</summary>
         <div class="catalog-fields">
           <label>身份认证地址（IAM Issuer）<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
           <label>管理中心地址（Console）<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
         </div>
-      </details>
-      <div class="row actions"><button class="primary" type="button" id="catalog-discover">登录并发现实例</button><button type="button" id="catalog-cancel" hidden>取消认证</button></div>
+        </details>
+      </div>
+      <div id="catalog-challenge" hidden>
+        <p id="catalog-code"><span>浏览器校验码</span> <code id="catalog-user-code"></code></p>
+        <p class="detail">请核对浏览器中的员工账号。如需换账号，可在无痕窗口打开以下地址。</p>
+        <div class="row"><code id="catalog-verification"></code><button type="button" id="catalog-cancel">取消登录</button></div>
+      </div>
+      <div id="catalog-identity" hidden>
+        <div class="row catalog-person">
+          <div><strong id="catalog-name"></strong><span id="catalog-account"></span><small id="catalog-company"></small></div>
+          <div class="row"><button type="button" id="catalog-switch">切换账号</button><button type="button" id="catalog-logout">退出企业账号</button></div>
+        </div>
+        <p class="detail" id="catalog-storage" hidden>本次仅在运行期间保持登录。重启后需重新验证。</p>
+      </div>
       <p class="detail" id="catalog-feedback" role="status"></p>
-      <p id="catalog-code" hidden><strong>浏览器校验码：</strong><code id="catalog-user-code"></code></p>
-      <div id="catalog-instances" aria-label="当前员工授权的实例"></div>
+      <div class="row actions" id="catalog-recovery" hidden>
+        <button type="button" id="catalog-retry">重试登录</button>
+        <button type="button" id="catalog-forget">退出企业账号</button>
+      </div>
+      <div id="catalog-directory" hidden>
+        <div class="row"><h3>已授权实例 <span id="catalog-count"></span></h3><button type="button" id="catalog-refresh">刷新列表</button></div>
+        <p class="detail" id="catalog-result" role="status"></p>
+        <div id="catalog-instances" aria-label="当前员工授权的实例"></div>
+      </div>
     </section>
     <section class="card" data-pane="connections">
       <div class="row card-heading"><h2>连接</h2><button id="new">＋ 添加连接</button></div>
