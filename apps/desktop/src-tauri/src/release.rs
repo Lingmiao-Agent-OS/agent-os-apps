@@ -716,7 +716,25 @@ async fn validate_candidate(
     result.map_err(|_| "候选 CloudCLI 未在隔离环境中就绪，请检查 Node.js 和安装环境")?
 }
 
-pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter) -> Result<Installed, String> {
+// Invoked under the cross-process install lock. Never lower the signed sequence
+// of either channel. Only the user's installed preview may be replaced by stable.
+fn should_install(active: Option<&str>, target: &str, confirmed_from: Option<&str>) -> Result<bool, String> {
+    let next = version_parts(target).ok_or("工作台版本无效")?;
+    let Some(current) = active else {
+        return if confirmed_from.is_none() {Ok(true)} else {Err("安装记录已变化，请重新检查".into())};
+    };
+    let previous = version_parts(current).ok_or("已安装版本无效")?;
+    if let Some(confirmed) = confirmed_from {
+        if current == confirmed && previous[4] < 2 && next[4] == 2 && next < previous {
+            return Ok(true);
+        }
+        return Err("回退目标或本机版本已变化，请重新确认".into());
+    }
+    if next < previous {return Err("禁止自动降级，请检查发行渠道并确认回退".into());}
+    Ok(next != previous)
+}
+
+pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
     let lock = fs::OpenOptions::new()
@@ -731,10 +749,9 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
     if release.version != expected {
         return Err("定向发行版本已变化，请重新检查后安装".into());
     }
-    if let Some(active) = installed(root)? {
-        if version_parts(&active.version) >= version_parts(&release.version) {
-            return Ok(active);
-        }
+    let active = installed(root)?;
+    if !should_install(active.as_ref().map(|a|a.version.as_str()), &release.version, confirmed_from)? {
+        return active.ok_or_else(|| "本机版本已变化，请重新检查".into());
     }
     let (node, _, _) = installation_runtime(home)
         .await
@@ -784,6 +801,20 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
     Ok(active)
 }
 
+#[test]
+fn explicit_preview_return_never_weakens_same_channel_checks() {
+    let rc = Some("1.37.12.6-rc.2");
+    let stable = "1.37.12.5";
+    assert!(should_install(rc, stable, None).is_err());
+    assert!(should_install(rc, stable, rc).unwrap());
+    assert!(should_install(None, stable, rc).is_err());
+    assert!(should_install(rc, stable, Some("1.37.12.6-rc.1")).is_err());
+    assert!(should_install(rc, "1.37.12.6-beta.2", rc).is_err());
+    assert!(should_install(Some(stable), "1.37.12.4", Some(stable)).is_err());
+    assert!(should_install(rc, "1.37.12.6", None).unwrap());
+    assert!(!should_install(Some(stable),stable,None).unwrap());
+}
+
 #[cfg(test)]
 async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, String> {
     let reporter = InstallReporter::default();
@@ -791,7 +822,7 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
     let release=latest().await?;
     if release.version!=expected { return Err("版本变更".into()) }
     let response=request(release.url(),Duration::from_secs(120)).await?;
-    install_with_progress(root, home, expected, release,response,&reporter).await
+    install_with_progress(root, home, expected, release,response,&reporter,None).await
 }
 
 #[cfg(test)]
@@ -953,7 +984,7 @@ if (process.argv[2] === '--version') {
             let reporter = InstallReporter::default();
             reporter.begin("fixture".into(), version.into());
             let item = Release { version: version.into(), sha256 };
-            install_with_progress(root, root, version, item, response, &reporter).await
+            install_with_progress(root, root, version, item, response, &reporter, None).await
         }
 
         tauri::async_runtime::block_on(async {

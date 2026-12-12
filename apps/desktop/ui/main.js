@@ -10,8 +10,8 @@ const KEY = 'lingmiao.shell.connections.v1';
 function load() {
   try {
     const data = JSON.parse(localStorage.getItem(KEY) || '{}');
-    return {items:Array.isArray(data.items)?data.items.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&typeof x.url==='string'):[],last:typeof data.last==='string'?data.last:null,theme:['light','dark','system'].includes(data.theme)?data.theme:'dark',autoCheck:data.autoCheck!==false};
-  } catch { return {items:[],last:null,theme:'dark',autoCheck:true}; }
+    return {items:Array.isArray(data.items)?data.items.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string'&&typeof x.url==='string'):[],last:typeof data.last==='string'?data.last:null,appChannel:data.appChannel==='preview'?'preview':'stable',theme:['light','dark','system'].includes(data.theme)?data.theme:'dark',autoCheck:data.autoCheck!==false};
+  } catch { return {items:[],last:null,theme:'dark',appChannel:'stable',autoCheck:true}; }
 }
 const state=load();
 let active=null, editing=null, busy=false, poll=null, expanded=true, panelMode='connect';
@@ -20,6 +20,39 @@ let installSnapshot=null, installPollBusy=false, installRequested=false;
 let pane='maintenance',localCheckPromise=null,checkingCloudcli=false,checkingApp=false,checkingAll=false;
 let appStatus=null,appCandidate=null,appDownloading=false,appProgress=null,downloadedVersion=null,appPollBusy=false;
 const maintenance=window.LingmiaoMaintenance;
+const updateDialog=$('update-confirm');
+$('app-channel').value=state.appChannel;
+const channelName=channel=>channel==='preview'?'预览版（Beta / RC）':'正式版';
+function confirmUpdate(title,warning,button){
+  if(updateDialog.open)return Promise.resolve(false);
+  $('update-title').textContent=title;
+  $('update-warning').textContent=warning;
+  $('update-accept').textContent=button;
+  updateDialog.returnValue='cancel';
+  return new Promise(resolve=>{
+    updateDialog.addEventListener('close',()=>resolve(updateDialog.returnValue==='accept'),{once:true});
+    updateDialog.showModal();
+  });
+}
+function confirmChannel(product,channel){
+  return confirmUpdate(product+' · 切换至'+channelName(channel),
+    channel==='preview'?'预览版可能存在兼容问题，适合提前验证新功能。切换后只检查版本，不会自动安装。'
+      :'切换后只检查正式版。若要安装较早的正式版，还需单独确认回退。','切换渠道');
+}
+function confirmReturn(product,current,target,action){
+  return confirmUpdate(product+' · 回退到正式版',
+    '将从 '+current+' 回退到 '+target+'。较早的版本可能无法读取新设置，请先保存工作并备份数据。'+action,
+    '确认回退至 '+target);
+}
+function releaseDetails(prefix,info){
+  const box=$(prefix+'-metadata');
+  box.hidden=!info;
+  box.querySelector('details').open=false;
+  const date=Date.parse(info?.publishedAt);
+  $(prefix+'-published').textContent=!info?'':Number.isFinite(date)
+    ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
+  $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
+}
 const installLabels={checking:'检查环境与版本',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
@@ -270,11 +303,16 @@ function renderMaintenanceControls(){
   $('auto-check').checked=state.autoCheck;
   $('check-all').disabled=busy||checkingAll||checkingApp||checkingCloudcli||installRequested||appDownloading;
   $('app-check').disabled=busy||checkingApp||appDownloading;
+  $('app-channel').disabled=busy||checkingApp||appDownloading;
+  $('app-download').textContent=appStatus?.downgrade?'下载正式版并手动回退':'下载安装包';
+  $('delivery-channel').disabled=busy||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
+  $('delivery-tenant').disabled=installRequested;
+  $('delivery-logout').disabled=installRequested;
   $('app-download').hidden=!appCandidate||appCandidate===downloadedVersion;
   $('app-download').disabled=busy||checkingApp||appDownloading;
   $('app-downloads').hidden=!downloadedVersion;
-  $('update-dot').hidden=!(appCandidate
-    || candidate&&(cloudcli?.installedVersion||cloudcli?.externalDetected||cloudcli?.running)
+  $('update-dot').hidden=!(appCandidate&&!appStatus?.downgrade
+    || candidate&&!candidate.downgradeFrom&&(cloudcli?.installedVersion||cloudcli?.externalDetected||cloudcli?.running)
     || maintenance.pendingActivation(cloudcli));
 }
 for(const button of document.querySelectorAll('[data-tab]'))button.onclick=()=>{
@@ -320,7 +358,7 @@ function showCloudcli(){
   $('checkRelease').disabled=busy||checkingCloudcli||installRequested;
   $('installRelease').hidden=!candidate;
   $('installRelease').disabled=Boolean(runtime.problem)||busy||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
-  $('installRelease').textContent=candidate?(installedVersion?'更新至 '+candidate:externalDetected||running?'安装托管版 '+candidate:'安装 '+candidate):'安装 CloudCLI';
+  $('installRelease').textContent=candidate?(candidate.downgradeFrom?'回退至正式版 ':installedVersion?'更新至 ':externalDetected||running?'安装托管版 ':'安装 ')+candidate.version:'安装 CloudCLI';
 }
 async function refreshCloudcli(){
   if(localCheckPromise)return localCheckPromise;
@@ -330,9 +368,11 @@ async function refreshCloudcli(){
   })();
   try{return await localCheckPromise;}finally{localCheckPromise=null;}
 }
+let chosenChannel='stable';
 let deliveryRows=[], deliveryEpoch=0, deliveryTimer, deliveryRevision=0;
 const deliveryRow=()=>deliveryRows.find(r=>r.tenant===$('delivery-tenant').value);
 function resetCandidate(){
+  releaseDetails('workbench',null);
   deliveryRevision++; candidate=null; $('installRelease').hidden=true; $('releaseInfo').textContent='';
 }
 function displayGrant(){
@@ -343,8 +383,9 @@ function displayGrant(){
   $('delivery-fields').hidden=!row;
   if(!row)return;
   const state=({active:'有效',expired:'授权已到期',revoked:'授权已撤销',paused:'授权已暂停'})[row.status];
-  $('delivery-channel').replaceChildren(...['stable','preview'].filter(k=>row.channels.includes(k)).map(k=>new Option(k==='stable'?'正式版':'预览版',k)));
+  $('delivery-channel').replaceChildren(...['stable','preview'].filter(k=>row.channels.includes(k)).map(k=>new Option(channelName(k),k)));
   if(!row.channels.includes('stable'))$('delivery-channel').prepend(new Option('请选择渠道','',true,true));
+  chosenChannel=$('delivery-channel').value;
   const expires=new Date(row.expires*1000).toLocaleDateString();
   $('delivery-note').textContent=state+' · '+expires+' 到期 · '+(row.device||'本机未激活')+' · '+new Date().toLocaleTimeString()+' 核验'
     +(row.status!=='active'?'。已安装版本仍可使用，在工作台「关于」页可下载本版源码。':'');
@@ -402,7 +443,15 @@ $('delivery-logout').onclick=async()=>{
   try{await invoke('distribution_account',{action:'logout'});}catch(error){deliveryError(error);}
 };
 $('delivery-tenant').onchange=displayGrant;
-$('delivery-channel').onchange=()=>{resetCandidate();if($('delivery-channel').value)void checkRelease().catch(()=>{});};
+$('delivery-channel').onchange=async()=>{
+  const select=$('delivery-channel'), next=select.value, revision=deliveryRevision;
+  select.value=chosenChannel;
+  if(!next||next===chosenChannel||!deliveryRow()?.channels.includes(next))return;
+  if(!await confirmChannel('本机灵妙工作台',next)||revision!==deliveryRevision)return;
+  chosenChannel=select.value=next;
+  resetCandidate();
+  void checkRelease().catch(()=>{});
+};
 $('delivery-activate').onclick=async()=>{
   const tenant=deliveryRow()?.tenant, serial=$('delivery-serial').value.trim(), label=$('delivery-label').value.trim();
   const epoch=deliveryEpoch;
@@ -419,38 +468,64 @@ $('delivery-activate').onclick=async()=>{
 
 async function checkRelease(refresh=true){
   if(checkingCloudcli||installRequested)return;
-  checkingCloudcli=true;candidate=null;showCloudcli();renderMaintenanceControls();
+  checkingCloudcli=true;candidate=null;releaseDetails('workbench',null);showCloudcli();renderMaintenanceControls();
   const row=deliveryRow(), channel=$('delivery-channel').value, revision=deliveryRevision;
   $('releaseInfo').textContent='正在检查灵妙工作台版本…';
   try{
     if(refresh||!cloudcli)await refreshCloudcli();
+    if(revision!==deliveryRevision)return;
     if(!row?.device || row.status!=='active' || !channel){
       $('releaseInfo').textContent='安装或更新前，请先验证企业授权并选择发行渠道。';
       return;
     }
-    const {version}=await invoke('cloudcli_latest',{tenant:row.tenant,channel});
+    const info=await invoke('cloudcli_latest',{tenant:row.tenant,channel});
     if(revision!==deliveryRevision)return;
-    candidate=maintenance.localCandidate(cloudcli,version);
-    $('releaseInfo').textContent=candidate?(channel==='preview'?'预览版 ':'正式版 ')+version:'当前安装或运行版本已达到 '+version;
+    const action=maintenance.workbenchAction(cloudcli,info.version,channel);
+    candidate=action?{...action,tenant:row.tenant,channel,releaseId:info.releaseId}:null;
+    releaseDetails('workbench',info);
+    const label=(info.version.includes('-')?'预览版 ':'正式版 ')+info.version;
+    $('releaseInfo').textContent=candidate?.downgradeFrom?label+' 低于当前安装版本，可手动回退。'
+      :candidate?'可安装'+label:label+' · 无需更新';
   }catch(e){
+    if(revision!==deliveryRevision)return;
     $('releaseInfo').textContent='检查失败：'+(e?.message||String(e))+'。可重新检查。';
     throw e;
-  }finally{checkingCloudcli=false;showCloudcli();renderMaintenanceControls();}
+  }finally{
+    checkingCloudcli=false;showCloudcli();renderMaintenanceControls();
+    if(revision!==deliveryRevision&&deliveryRow()?.device&&$('delivery-channel').value)
+      void checkRelease().catch(()=>{});
+  }
 }
 $('checkRelease').onclick=()=>void checkRelease().catch(()=>{});
+$('app-channel').onchange=async()=>{
+  const select=$('app-channel'), next=select.value;
+  select.value=state.appChannel;
+  if(next===state.appChannel||!await confirmChannel('灵妙 APP',next))return;
+  select.value=state.appChannel=next;
+  try{save();}catch{notice('发行渠道仅在本次启动期间生效。',true);}
+  $('app-download-result').textContent='';
+  $('app-download-progress').hidden=true;
+  void checkApp().catch(()=>{});
+};
 async function checkApp(){
   if(checkingApp||appDownloading)return;
-  checkingApp=true;appCandidate=null;renderMaintenanceControls();
-  $('app-release').textContent='正在检查本平台正式版……';
+  const channel=state.appChannel, label=channelName(channel);
+  checkingApp=true;appCandidate=null;appStatus=null;
+  releaseDetails('app',null);renderMaintenanceControls();
+  $('app-release').textContent='正在检查本平台'+label+'…';
   try{
-    const result=await invoke('desktop_update_check');
+    const result=await invoke('desktop_update_check',{channel});
     appStatus=result;
     $('app-current').textContent='当前 '+result.currentVersion+' · '+result.platform;
     appCandidate=result.available?result.latestVersion:null;
+    if(result.latestVersion)releaseDetails('app',result);
+    const version=result.latestVersion;
     $('app-release').textContent=!result.supported?'当前平台没有受支持的客户端自助下载包。'
-      :!result.latestVersion?'本平台暂无正式发布版本。'
-      :result.available?'发现正式版 '+result.latestVersion+' · '+(result.size/1048576).toFixed(1)+' MB'
-      :'当前版本已达到正式版 '+result.latestVersion;
+      :!version?'本平台暂无'+label+'。'
+      :result.downgrade?'正式版 '+version+' 低于当前预览版，可手动回退。'
+      :result.available?'可下载 '+version+' · '+(result.size/1048576).toFixed(1)+' MB'
+      :version===result.currentVersion?'当前已是最新版本 '+version
+      :label+' '+version+' · 当前版本更新，无需安装。';
   }catch(e){$('app-release').textContent='检查失败：'+(e?.message||String(e));throw e;}
   finally{checkingApp=false;renderMaintenanceControls();}
 }
@@ -492,15 +567,19 @@ async function pollAppProgress(){
 }
 $('app-download').onclick=async()=>{
   if(busy||checkingApp||appDownloading||!appCandidate)return;
-  const version=appCandidate;appDownloading=true;downloadedVersion=null;
+  const version=appCandidate, status=appStatus;
+  if(status.downgrade&&!await confirmReturn('灵妙 APP',status.currentVersion,version,'下载安装包后需手动安装。'))return;
+  if(status!==appStatus||version!==appCandidate||appDownloading)return;
+  const selection={version,channel:state.appChannel,sha256:status.sha256,downgradeFrom:status.downgrade?status.currentVersion:null};
+  appDownloading=true;downloadedVersion=null;
   $('app-download-result').textContent='正在准备 '+version+'，下载后由你手动安装。';
   renderAppProgress({version,phase:'checking',receivedBytes:0,totalBytes:null});
   renderMaintenanceControls();
   try{
-    const file=await invoke('desktop_update_download',{version});
+    const file=await invoke('desktop_update_download',{selection});
     downloadedVersion=version;
     $('app-download-result').textContent='安装包校验完成：'+file+'。请先保存工作，再手动安装；系统可能要求确认来源。';
-  }catch(e){$('app-download-result').textContent='下载未完成：'+(e?.message||String(e))+'。可重新检查、重试或打开正式发布页。';}
+  }catch(e){$('app-download-result').textContent='下载未完成：'+(e?.message||String(e))+'。可重新检查、重试或打开发布页。';}
   finally{appDownloading=false;await pollAppProgress();renderMaintenanceControls();}
 };
 setInterval(()=>{if(appDownloading)void pollAppProgress();},500);
@@ -548,14 +627,16 @@ setInterval(()=>{void pollInstallProgress();},1000);
 void pollInstallProgress();
 $('installRelease').onclick=async()=>{
   if(busy||checkingCloudcli||installRequested||installSnapshot?.running||!candidate||cloudcli?.runtime.problem)return;
-  const requested=candidate;
+  const selection=candidate, requested=selection.version;
+  if(selection.downgradeFrom&&!await confirmReturn('本机灵妙工作台',selection.downgradeFrom,requested,'当前服务继续运行，下次从托管目录启动时切换。'))return;
+  if(selection!==candidate||installRequested||selection.tenant!==deliveryRow()?.tenant||selection.channel!==chosenChannel)return;
   $('releaseInfo').textContent='正在下载并安装灵妙工作台 '+requested+'，可切换设置页或继续使用工作区。';
   installRequested=true;
   $('install-progress').hidden=false;
   $('install-phase').textContent='检查环境与版本';
   $('install-bar').removeAttribute('value');showCloudcli();renderMaintenanceControls();
   try{
-    const version=await invoke('cloudcli_install',{version:requested});
+    const version=await invoke('cloudcli_install',{selection});
     candidate=null;
     cloudcli={...cloudcli,installedVersion:version};
     $('releaseInfo').textContent='已安装 '+version+'。新版本将在下次从灵妙安装目录启动时使用；不会自动停止旧服务。';
@@ -579,7 +660,7 @@ $('manage-connections').onclick=()=>run(()=>showPanel('connect'));
 $('settings').onclick=()=>run(()=>showPanel('settings'));
 $('back').onclick=()=>run(closePanel);
 document.addEventListener('keydown',event=>{
-  if(event.key!=='Escape' || connectionDialog.open || $('agent-confirm').open || busy)return;
+  if(event.key!=='Escape' || connectionDialog.open || updateDialog.open || $('agent-confirm').open || busy)return;
   if(switcherOpen){
     event.preventDefault();
     run(toggleSwitcher);

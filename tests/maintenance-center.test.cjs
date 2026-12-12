@@ -50,3 +50,13 @@ test('four-part preview sorting is stable across channel changes',()=>{
   }
   for(const v of ['1.2.3-rc.1','1.2.3.4-alpha.1','1.2.3.4-rc.0'])assert.equal(policy.localCandidate({},v),null);
 });
+
+test('workbench return requires a managed preview and a lower stable target',()=>{
+  const installedVersion='1.37.12.6-rc.2', stable='1.37.12.5';
+  assert.deepEqual(policy.workbenchAction({installedVersion},stable,'stable'),{version:stable,downgradeFrom:installedVersion});
+  assert.equal(policy.workbenchAction({installedVersion},stable,'preview'),null);
+  assert.equal(policy.workbenchAction({installedVersion:'1.37.12.6'},stable,'stable'),null);
+  assert.equal(policy.workbenchAction({externalDetected:true,externalVersion:installedVersion},stable,'stable'),null);
+  assert.equal(policy.workbenchAction({installedVersion},'1.37.12.7-rc.1','stable'),null);
+  assert.deepEqual(policy.workbenchAction({installedVersion},'1.37.12.6','stable'),{version:'1.37.12.6',downgradeFrom:null});
+});

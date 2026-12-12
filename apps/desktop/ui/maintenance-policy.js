@@ -23,6 +23,15 @@
       return newer(latest,status.running.health.version)?latest:null;
     return latest;
   }
+  // A lower stable release is actionable only for an installed, managed preview.
+  function workbenchAction(status,latest,channel){
+    if(!parts(latest)||!['stable','preview'].includes(channel))return null;
+    const current=status?.installedVersion;
+    if(channel==='stable'&&latest.includes('-'))return null;
+    if(channel==='stable'&&current?.includes('-')&&newer(current,latest))
+      return {version:latest,downgradeFrom:current};
+    return localCandidate(status,latest)?{version:latest,downgradeFrom:null}:null;
+  }
   function workspaceScope(active){
     if(!active?.url)return 'none';
     try{const u=new URL(active.url);return ['localhost','127.0.0.1','[::1]'].includes(u.hostname)?'local':'remote';}
@@ -32,7 +41,7 @@
     const installed=status?.installedVersion,running=status?.running?.health?.version;
     return Boolean(installed&&running&&newer(installed,running));
   }
-  const api={newer,localCandidate,workspaceScope,pendingActivation};
+  const api={newer,localCandidate,workbenchAction,workspaceScope,pendingActivation};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else root.LingmiaoMaintenance=api;
 })(globalThis);

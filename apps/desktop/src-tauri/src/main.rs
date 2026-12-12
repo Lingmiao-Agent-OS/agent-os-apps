@@ -451,15 +451,16 @@ fn open_https_browser(url: &Url) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn desktop_update_check(webview: Webview, app: AppHandle) -> Result<app_update::UpdateStatus,String> {
+async fn desktop_update_check(webview: Webview, app: AppHandle, channel: app_update::Channel) -> Result<app_update::UpdateStatus,String> {
     trusted(&webview)?;
-    app_update::check(&app.package_info().version.to_string()).await
+    app_update::check(&app.package_info().version.to_string(),channel).await
 }
 
 #[tauri::command]
-async fn desktop_update_download(webview: Webview, app: AppHandle, version: String) -> Result<String,String> {
+async fn desktop_update_download(webview: Webview, app: AppHandle, selection: app_update::Selection) -> Result<String,String> {
     trusted(&webview)?;
     let state=app.state::<Host>();
+    let version=&selection.version;
     let _guard=state.desktop_download.try_lock().map_err(|_|"已有灵妙安装包正在下载")?;
     let root=app.path().download_dir().map_err(error)?;
     let current=app.package_info().version.to_string();
@@ -470,7 +471,7 @@ async fn desktop_update_download(webview: Webview, app: AppHandle, version: Stri
         }
     };
     report("checking",0,None);
-    let result=app_update::download(&root,&current,&version,report).await;
+    let result=app_update::download(&root,&current,&selection,report).await;
     if result.is_err(){
         if let Ok(mut progress)=state.desktop_progress.lock(){
             if let Some(p)=progress.as_mut(){p.phase="failed";p.running=false;}
@@ -544,7 +545,7 @@ fn open_node_download(webview: Webview) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>, channel:Option<String>) -> Result<release::Release, String> {
+async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>, channel:Option<String>) -> Result<distribution::Details, String> {
     trusted(&webview)?;
     let state=app.state::<Host>();
     let mut session=state.delivery.lock().await;
@@ -553,8 +554,9 @@ async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>,
 }
 
 #[tauri::command]
-async fn cloudcli_install(webview: Webview, app: AppHandle, version: String) -> Result<String, String> {
+async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribution::Selection) -> Result<String, String> {
     trusted(&webview)?;
+    let version=selection.version.clone();
     let state = app.state::<Host>();
     let _guard = state.install.try_lock().map_err(|_| "CloudCLI 正在安装，请稍候")?;
     let root = install_root(&app)?;
@@ -564,8 +566,8 @@ async fn cloudcli_install(webview: Webview, app: AppHandle, version: String) -> 
         version.clone(),
     );
     let result = async {
-        let (release,response)=state.delivery.lock().await.package(&root,&version).await?;
-        release::install_with_progress(&root, &home, &version, release, response, &state.install_progress).await
+        let (release,response)=state.delivery.lock().await.package(&root,&selection).await?;
+        release::install_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref()).await
     }.await;
     state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
     result.map(|active| active.version)

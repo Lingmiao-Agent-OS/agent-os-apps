@@ -86,6 +86,36 @@ struct Item {
     sha256: String,
     source_sha256: String,
     release_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_notes: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Details {
+    version: String,
+    release_id: String,
+    published_at: Option<String>,
+    release_notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Selection {
+    pub version: String,
+    tenant: String,
+    channel: String,
+    release_id: String,
+    pub downgrade_from: Option<String>,
+}
+impl Selection {
+    fn matches(&self, item: &Item) -> bool {
+        self.tenant == item.tenant && self.channel == item.channel
+            && self.version == item.version && self.release_id == item.release_id
+            && (self.downgrade_from.is_none() || self.channel == "stable")
+    }
 }
 fn scope(tenant: &str, channel: &str) -> Result<(), String> {
     if tenant.is_empty()
@@ -121,6 +151,8 @@ fn verify(
         || !valid(&item.source_sha256, 64)
         || !valid(&item.commit, 40)
         || !valid(&item.release_id, 64)
+        || item.published_at.as_ref().is_some_and(|v| v.len() > 64)
+        || item.release_notes.as_ref().is_some_and(|v| v.len() > 16384)
         || item.sequence == 0
         || item.sequence >= (1 << 53)
         || base.split('.').count() != 4
@@ -243,13 +275,15 @@ impl Session {
         root: &Path,
         tenant: &str,
         channel: &str,
-    ) -> Result<release::Release, String> {
+    ) -> Result<Details, String> {
         self.selected = None;
         let item = self.item(tenant, channel).await?;
         remember(root, &item)?;
-        let release = release::Release {
+        let release = Details {
             version: item.version.clone(),
-            sha256: item.sha256.clone(),
+            release_id: item.release_id.clone(),
+            published_at: item.published_at.clone(),
+            release_notes: item.release_notes.clone(),
         };
         self.selected = Some(item);
         Ok(release)
@@ -258,11 +292,14 @@ impl Session {
     pub(crate) async fn package(
         &self,
         root: &Path,
-        version: &str,
+        selection: &Selection,
     ) -> Result<(release::Release, Response), String> {
         let picked = self.selected.as_ref().ok_or(AUTH)?;
+        if !selection.matches(picked) {
+            return Err("企业、渠道或安装包已变化，请重新检查。".into());
+        }
         let current = self.item(&picked.tenant, &picked.channel).await?;
-        if current != *picked || version != current.version {
+        if current != *picked {
             return Err("可安装版本发生变化，请重新检查。".into());
         }
         remember(root, &current)?;
@@ -406,6 +443,25 @@ mod tests {
         let (mut bad, _) = fixture();
         bad.payload = bad.payload.replace("rc.1", "rc.2");
         assert!(verify(bad, &keys, "demo", "preview").is_err());
+    }
+
+    #[test]
+    fn bind_selection_to_verified_tenant_channel_and_release() {
+        let (env, keys) = fixture();
+        let item = verify(env, &keys, "demo", "preview").unwrap();
+        let mut selection = Selection {
+            version:item.version.clone(), tenant:item.tenant.clone(),
+            channel:item.channel.clone(), release_id:item.release_id.clone(), downgrade_from:None,
+        };
+        assert!(selection.matches(&item));
+        selection.downgrade_from = Some("1.37.12.7-rc.1".into());
+        assert!(!selection.matches(&item));
+        selection.downgrade_from = None;
+        selection.tenant = "other".into();
+        assert!(!selection.matches(&item));
+        selection.tenant = item.tenant.clone();
+        selection.release_id = "0".repeat(64);
+        assert!(!selection.matches(&item));
     }
 
     #[test]
