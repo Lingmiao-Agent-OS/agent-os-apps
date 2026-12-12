@@ -110,11 +110,18 @@ jobs:
           (
             cd windows
             name="lingmiao_${VERSION}_x64-setup.exe"
-            test -s "$name" && test -s INSTALL-zh-CN.txt
-            grep -Fx "Version: $VERSION" build-info.txt
-            grep -Fx "Source: $SOURCE" build-info.txt
-            grep -Fx 'NSIS current-user installation and uninstall verified on Windows CI.' build-info.txt
-            sha256sum -c SHA256SUMS.txt
+            for file in "$name" INSTALL-zh-CN.txt build-info.txt SHA256SUMS.txt; do
+              if [[ ! -s "$file" ]]; then echo "Windows artifact missing or empty: $file" >&2; exit 1; fi
+            done
+            # PowerShell emits CRLF text; normalize metadata for comparison only.
+            # Preserve the downloaded installer and original release text assets.
+            metadata="$(mktemp)"
+            trap 'rm -f "$metadata"' EXIT
+            LC_ALL=C sed '1s/^\xef\xbb\xbf//;s/\r$//' build-info.txt > "$metadata"
+            grep -Fx "Version: $VERSION" "$metadata"
+            grep -Fx "Source: $SOURCE" "$metadata"
+            grep -Fx 'NSIS current-user installation and uninstall verified on Windows CI.' "$metadata"
+            LC_ALL=C sed '1s/^\xef\xbb\xbf//;s/\r$//' SHA256SUMS.txt | sha256sum -c -
           )
       - name: Publish both platform releases after all gates pass
         run: |
