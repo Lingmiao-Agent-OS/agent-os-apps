@@ -44,6 +44,7 @@
         <strong id="agent-version"></strong>
         <div id="agent-executable"></div>
         <div id="agent-auth"></div>
+        <div id="codex-current" hidden></div>
       </div>
       <div class="row actions">
         <button data-agent="inspect">刷新安装信息</button>
@@ -58,6 +59,14 @@
       <div id="agent-form" hidden>
         <h3>用户配置</h3>
         <p class="detail" id="agent-path"></p>
+        <div id="codex-modes" hidden>
+          <h4>连接方式</h4>
+          <div class="row actions" role="group" aria-label="Codex 连接方式">
+            <button data-codex-mode="official">官方登录</button>
+            <button data-codex-mode="custom">自定义 API Key</button>
+            <button data-codex-mode="existing" hidden>原有供应商</button>
+          </div>
+        </div>
         <div class="catalog-fields">
           <label>默认模型<input id="agent-model" autocomplete="off" placeholder="使用工具默认值"></label>
           <label>API 地址<input id="agent-endpoint" autocomplete="off" placeholder="使用默认地址"></label>

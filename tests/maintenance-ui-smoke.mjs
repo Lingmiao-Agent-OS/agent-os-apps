@@ -55,7 +55,9 @@ try{
             running.health.version=window.__flags.installed?'1.37.12.1':'1.37.9.1';return running;
           case 'local_agent':
             if(args.action==='test')return window.__flags.stall?gate('probe'):{result:'模型返回 OK'};
-            return {version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:'',auth:'CLI',path:'/fixture/config',result:'HTTP 401'};
+            if(args.action==='save'&&args.agent==='codex')window.__flags.mode=args.edit.mode;
+            const mode=window.__flags.mode||'official';
+            return {mode,customEndpoint:'https://example.test/v1',customKey:true,version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:mode==='custom'?'https://example.test/v1':'',auth:mode==='official'?'官方 OpenAI · ChatGPT 已登录':'自定义供应商 lingmiao · API Key 已配置',path:'/fixture/config',result:'HTTP 401'};
           case 'workspace_settings':return window.__flags.acceptNavigation;
           case 'cloudcli_status':return fixture.mode==='local'
             ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
@@ -162,6 +164,15 @@ try{
       await page.locator('[data-tab="'+agent+'"]').click();
       await includes(page,'#agent-executable','/fixture/bin/'+agent);
       await hidden(page,'[data-agent="remove"]');
+      if(agent==='codex'){
+        await includes(page,'#agent-auth','ChatGPT 已登录');
+        await includes(page,'#probe-note','gpt-6-luna');
+        await hidden(page,'#agent-key');
+        await page.locator('[data-codex-mode="custom"]').click();
+        await visible(page,'#agent-key');
+        await includes(page,'#agent-note','尚未切换');
+        await includes(page,'#agent-auth','ChatGPT 已登录');
+      }
       await page.locator('#agent-model').fill('custom');
       await page.locator('#agent-key').fill('synthetic-only');
       const test=page.locator('[data-agent="test"]');
@@ -182,6 +193,17 @@ try{
       assert.equal(await page.locator('#agent-key').inputValue(),'');
       assert.equal(await page.locator('#agent-model').inputValue(),'custom');
       assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-only')),false);
+      if(agent==='codex'){
+        await includes(page,'#agent-auth','API Key 已配置');
+        await page.locator('[data-codex-mode="official"]').click();
+        await hidden(page,'#agent-key');
+        await page.locator('[data-agent="save"]').click();
+        await page.locator('#agent-accept').click();
+        await includes(page,'#agent-auth','ChatGPT 已登录');
+        await page.locator('[data-codex-mode="custom"]').click();
+        assert.equal(await page.locator('#agent-endpoint').inputValue(),'https://example.test/v1');
+        assert.equal(await page.locator('#agent-key').inputValue(),'');
+      }
     }
     report.push('Claude and Codex probes, timeout recovery and unsaved form preservation');
     await page.locator('#tab-connections').click();await visible(page,'#employee-catalog');
