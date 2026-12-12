@@ -655,7 +655,7 @@ async fn lifecycle(app: &AppHandle, control: Option<(String, bool)>) -> Result<O
     let socket = std::net::TcpListener::bind(("127.0.0.1", 3001))
         .map_err(|_| "3001 端口已被占用，请重新发现服务".to_string())?;
     command.arg("start").env("HOST", "127.0.0.1").env("SERVER_PORT", "3001").env("PORT", "3001")
-        .current_dir(home);
+        .current_dir(&home);
     let target = normalize("http://127.0.0.1:3001/")?;
     drop(socket);
     // Keep the handle only for the readiness check. Dropping it leaves CloudCLI running.
