@@ -46,6 +46,8 @@ impl Agent {
 }
 #[derive(Deserialize)]
 pub struct Edit {
+    #[serde(default)]
+    mode: String,
     revision: String,
     model: String,
     endpoint: String,
@@ -163,74 +165,139 @@ fn fields(agent: Agent, raw: &str, edit: Option<&Edit>) -> Result<(Value, String
         }
         Agent::Codex => {
             let mut doc = raw.parse::<DocumentMut>().map_err(|_| bad)?;
-            let name = doc
-                .get("model_provider")
+            let selected = doc
+                .get("profile")
                 .and_then(Item::as_str)
-                .unwrap_or("openai")
-                .to_owned();
-            let provider = doc.get("model_providers").and_then(|m| m.get(&name));
-            let old = if name == "openai" {
-                doc.get("openai_base_url")
-            } else {
-                provider.and_then(|p| p.get("base_url"))
-            }
-            .and_then(Item::as_str)
-            .unwrap_or("");
-            let has_env = provider.is_some_and(|p| {
-                p.get("env_key").is_some()
-                    || p.get("auth").is_some()
+                .and_then(|name| doc.get("profiles")?.get(name));
+            let setting = |key: &str| {
+                selected
+                    .and_then(|p| p.get(key))
+                    .or_else(|| doc.get(key))
+                    .and_then(Item::as_str)
+            };
+            let name = setting("model_provider").unwrap_or("openai").to_owned();
+            let providers = doc.get("model_providers");
+            let provider = providers.and_then(|p| p.get(&name));
+            let endpoint = |p: &Item| {
+                p.get("base_url")
+                    .and_then(Item::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let token = |p: &Item| {
+                p.get("experimental_bearer_token")
+                    .and_then(Item::as_str)
+                    .is_some_and(|v| !v.is_empty())
+            };
+            let external = |p: &Item| {
+                ["env_key", "auth", "http_headers", "env_http_headers"]
+                    .iter()
+                    .any(|k| p.get(k).is_some())
                     || p.get("requires_openai_auth").and_then(Item::as_bool) == Some(true)
-            });
-            let has_key = provider.is_some_and(|p| p.get("experimental_bearer_token").is_some());
-            status["model"] = json!(doc.get("model").and_then(Item::as_str).unwrap_or(""));
-            status["endpoint"] = json!(old);
-            status["auth"] = json!(if has_env {
-                "供应商使用外部认证"
-            } else if has_key {
-                "供应商密钥已配置"
+            };
+            let override_url = setting("openai_base_url").unwrap_or("");
+            let official = name == "openai" && override_url.is_empty();
+            let old = if name == "openai" {
+                override_url.to_owned()
             } else {
-                "使用 CLI 登录或环境变量"
+                provider.map(endpoint).unwrap_or_default()
+            };
+            status["model"] = json!(setting("model").unwrap_or(""));
+            status["endpoint"] = json!(old);
+            status["mode"] = json!(if official {
+                "official"
+            } else if name == "lingmiao" {
+                "custom"
+            } else {
+                "existing"
             });
+            status["provider"] = json!(name);
+            status["auth"] = json!(if official {
+                "官方 OpenAI · 登录状态未确认".to_owned()
+            } else if name == "openai" {
+                "自定义 OpenAI 地址 · 使用 CLI 认证".to_owned()
+            } else if let Some(p) = provider {
+                let kind = if let Some(k) = p.get("env_key").and_then(Item::as_str) {
+                    if !k.contains(['=', '\0'])
+                        && std::env::var_os(k).is_some_and(|s| !s.is_empty())
+                    {
+                        "API Key 来自环境变量"
+                    } else {
+                        "未检测到所需的环境变量"
+                    }
+                } else if external(p) {
+                    "由外部认证或请求头管理"
+                } else if token(p) {
+                    "API Key 已配置"
+                } else {
+                    "未识别到 API Key"
+                };
+                format!("自定义供应商 {name} · {kind}")
+            } else {
+                format!("供应商 {name} · 未找到供应商配置")
+            });
+            let saved = providers.and_then(|p| p.get("lingmiao"));
+            let url = saved.map(endpoint).unwrap_or_default();
+            if !url.is_empty() {
+                endpoint_url(&url)?;
+            }
+            status["customEndpoint"] = json!(url);
+            status["customKey"] = json!(saved.is_some_and(token));
+            status["locked"] =
+                json!(
+                    selected.is_some_and(|p| ["model_provider", "openai_base_url", "model"]
+                        .iter()
+                        .any(|k| p.get(k).is_some()))
+                );
             if let Some(e) = edit {
-                let changed = old != e.endpoint;
-                if changed || !e.key.is_empty() {
-                    if has_env
-                        || provider.is_some_and(|p| {
-                            p.get("http_headers").is_some() || p.get("env_http_headers").is_some()
-                        })
-                    {
-                        return Err(
-                            "此供应商由外部认证或自定义请求头管理，请在原配置中修改地址和密钥"
-                                .into(),
-                        );
+                if status["locked"] == true {
+                    return Err("当前 profile 覆盖了连接或模型，请先在原配置修改。".into());
+                }
+                match e.mode.as_str() {
+                    "official" => {
+                        if !e.key.is_empty() || !e.endpoint.is_empty() {
+                            return Err("官方连接不接收自定义地址或密钥".into());
+                        }
+                        if std::env::var_os("OPENAI_BASE_URL").is_some_and(|s| !s.is_empty()) {
+                            return Err("请先移除 OPENAI_BASE_URL 地址覆盖".into());
+                        }
+                        doc.remove("openai_base_url");
+                        doc.remove("model_provider");
                     }
-                    if e.endpoint.is_empty() || changed && e.key.is_empty() {
-                        return Err("切换 Codex 服务需填写完整 API 地址及新密钥".into());
+                    "existing"
+                        if status["mode"] == "existing"
+                            && e.key.is_empty()
+                            && e.endpoint.is_empty() => {}
+                    "custom" => {
+                        if saved.is_some_and(|p| {
+                            external(p)
+                                || p.get("wire_api").and_then(Item::as_str) != Some("responses")
+                                || p.get("name").and_then(Item::as_str) != Some("lingmiao")
+                        }) {
+                            return Err("已有同名供应商由外部配置管理，未覆盖原配置".into());
+                        }
+                        if e.endpoint.is_empty()
+                            || e.key.is_empty() && (url != e.endpoint || !saved.is_some_and(token))
+                        {
+                            return Err("首次配置或更换地址需填写完整 API 地址及新密钥".into());
+                        }
+                        if providers.is_none() {
+                            doc["model_providers"] = Item::Table(Table::new())
+                        }
+                        let table = doc["model_providers"].as_table_mut().ok_or(bad)?;
+                        if !table.contains_key("lingmiao") {
+                            table["lingmiao"] = Item::Table(Table::new());
+                            table["lingmiao"]["name"] = value("lingmiao");
+                            table["lingmiao"]["wire_api"] = value("responses");
+                        }
+                        let p = table["lingmiao"].as_table_mut().ok_or(bad)?;
+                        p["base_url"] = value(e.endpoint.clone());
+                        if !e.key.is_empty() {
+                            p["experimental_bearer_token"] = value(e.key.clone());
+                        }
+                        doc["model_provider"] = value("lingmiao");
                     }
-                    if name == "openai"
-                        && doc
-                            .get("model_providers")
-                            .and_then(|p| p.get("lingmiao"))
-                            .is_some()
-                    {
-                        return Err("已有同名 lingmiao 供应商，请先在原配置确认".into());
-                    }
-                    let id = if name == "openai" { "lingmiao" } else { &name };
-                    if !doc.contains_key("model_providers") {
-                        doc["model_providers"] = Item::Table(Table::new())
-                    }
-                    let providers = doc["model_providers"].as_table_mut().ok_or(bad)?;
-                    if !providers.contains_key(id) {
-                        providers[id] = Item::Table(Table::new());
-                        providers[id]["name"] = value(id);
-                        providers[id]["wire_api"] = value("responses");
-                    }
-                    let p = providers[id].as_table_mut().ok_or(bad)?;
-                    p["base_url"] = value(e.endpoint.clone());
-                    if !e.key.is_empty() {
-                        p["experimental_bearer_token"] = value(e.key.clone());
-                    }
-                    doc["model_provider"] = value(id);
+                    _ => return Err("请选择连接方式".into()),
                 }
                 if e.model.is_empty() {
                     doc.remove("model");
@@ -410,6 +477,40 @@ async fn package(agent: Agent, home: &Path, action: &str) -> Result<(), String> 
     execute(npm, home, 300).await?;
     Ok(())
 }
+fn login_label(output: &str) -> &'static str {
+    let s = output.to_ascii_lowercase();
+    if s.contains("logged in using chatgpt") {
+        "官方 OpenAI · ChatGPT 已登录"
+    } else if s.contains("logged in using an api key") || s.contains("logged in using api key") {
+        "官方 OpenAI · 使用 API Key"
+    } else if s.contains("not logged in") {
+        "官方 OpenAI · 未登录，请在终端执行 codex login"
+    } else {
+        "官方 OpenAI · 登录状态未确认"
+    }
+}
+
+async fn official_auth(mut cmd: Command, home: &Path) -> &'static str {
+    if std::env::var_os("OPENAI_BASE_URL").is_some_and(|s| !s.is_empty()) {
+        return "OPENAI_BASE_URL 已覆盖官方地址，请检查环境变量";
+    }
+    cmd.args(["login", "status"])
+        .current_dir(home)
+        .stdin(Stdio::null());
+    // CLI versions may report the login method on stderr, including a masked key.
+    let task = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(3), task).await {
+        Ok(Ok(out)) => login_label(&format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+        _ => "官方 OpenAI · 无法读取登录状态",
+    }
+}
+
 async fn probe_model(agent: Agent, mut cmd: Command) -> Result<&'static str, String> {
     let dir = tempfile::tempdir().map_err(|_| "无法创建检测目录")?;
     let model = match agent {
@@ -437,9 +538,9 @@ async fn probe_model(agent: Agent, mut cmd: Command) -> Result<&'static str, Str
                 "--color",
                 "never",
                 "-m",
-                "gpt-6.2-luna",
+                "gpt-6-luna",
             ]);
-            "gpt-6.2-luna"
+            "gpt-6-luna"
         }
     };
     cmd.arg("Reply with exactly OK. Do not use tools or read files.");
@@ -484,9 +585,22 @@ pub async fn run(
     );
     if let Some(path) = path {
         let mut cmd = agent_command(&path, home).await;
+        let mut login = Command::new(&path);
+        login.envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
         cmd.arg("--version");
-        status["version"] = json!(execute(cmd, home, 5)
-            .await
+        let version = if agent == Agent::Codex && status["mode"] == "official" {
+            let login_home = home.to_owned();
+            let check =
+                tauri::async_runtime::spawn(async move { official_auth(login, &login_home).await });
+            let version = execute(cmd, home, 5).await;
+            if let Ok(label) = check.await {
+                status["auth"] = json!(label);
+            }
+            version
+        } else {
+            execute(cmd, home, 5).await
+        };
+        status["version"] = json!(version
             .ok()
             .and_then(|s| s
                 .split_whitespace()
@@ -501,6 +615,63 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codex_switch_retains_credentials_and_prevents_cross_endpoint_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let original = "[mcp_servers.sample]\ncommand='example'\n";
+        fs::write(&path, original).unwrap();
+        let mut e = Edit {
+            revision: revision(original),
+            mode: "custom".into(),
+            model: String::new(),
+            endpoint: "https://api.example.org/v1".into(),
+            key: String::new(),
+        };
+        assert!(config(Agent::Codex, &path, "save", Some(&e)).is_err());
+        e.key = "secret-fixture".into();
+        let custom = config(Agent::Codex, &path, "save", Some(&e)).unwrap();
+        assert_eq!(custom["mode"], "custom");
+        assert!(!custom.to_string().contains("secret-fixture"));
+        e.revision = revision(&read(&path).unwrap());
+        e.mode = "official".into();
+        e.key.clear();
+        e.endpoint.clear();
+        let official = config(Agent::Codex, &path, "save", Some(&e)).unwrap();
+        assert_eq!(official["mode"], "official");
+        assert_eq!(official["customKey"], true);
+        assert_eq!(official["endpoint"], "");
+        assert!(!official.to_string().contains("secret-fixture"));
+        let raw = read(&path).unwrap();
+        assert!(raw.contains("mcp_servers.sample") && raw.contains("secret-fixture"));
+        assert!(!raw.contains("model_provider ="));
+        e.revision = revision(&raw);
+        e.mode = "custom".into();
+        e.endpoint = "https://other.example.org/v1".into();
+        assert!(config(Agent::Codex, &path, "save", Some(&e)).is_err());
+        e.endpoint = official["customEndpoint"].as_str().unwrap().into();
+        assert_eq!(
+            config(Agent::Codex, &path, "save", Some(&e)).unwrap()["mode"],
+            "custom"
+        );
+        assert!(!tmp.path().join("auth.json").exists());
+    }
+
+    #[test]
+    fn distinguish_official_login_and_custom_providers() {
+        assert!(login_label("warning\nLogged in using ChatGPT").contains("ChatGPT 已登录"));
+        assert_eq!(
+            login_label("Logged in using an API key - sk-test"),
+            "官方 OpenAI · 使用 API Key"
+        );
+        assert!(login_label("Not logged in").contains("未登录"));
+        assert!(login_label("unavailable").contains("未确认"));
+        let s=fields(Agent::Codex,"model_provider='demo'\n[model_providers.demo]\nbase_url='https://example.org/v1'\nexperimental_bearer_token='hidden-secret'",None).unwrap().0;
+        assert_eq!(s["mode"], "existing");
+        assert!(s["auth"].as_str().unwrap().contains("API Key"));
+        assert!(!s.to_string().contains("hidden-secret"));
+    }
+
     #[test]
     fn config_roundtrips_without_exposing_keys() {
         for (agent, raw) in [
@@ -517,6 +688,7 @@ mod tests {
             let p = temp.path().join("settings");
             fs::write(&p, raw).unwrap();
             let mut edit = Edit {
+                mode: "custom".into(),
                 revision: revision(raw),
                 model: "demo".into(),
                 endpoint: "https://example.org/v1".into(),
@@ -557,6 +729,7 @@ mod tests {
     #[test]
     fn model_only_edit_in_empty_claude_file_does_not_create_null_env() {
         let edit = Edit {
+            mode: "official".into(),
             revision: revision(""),
             model: "demo".into(),
             endpoint: String::new(),
@@ -601,7 +774,7 @@ fn probes_require_a_successful_noninteractive_model_reply() {
         .is_ok());
         assert!(probe_model(
             Agent::Codex,
-            mock(r#"[ "$1 $8 $9" = "exec -m gpt-6.2-luna" ] && echo OK"#)
+            mock(r#"[ "$1 $8 $9" = "exec -m gpt-6-luna" ] && echo OK"#)
         )
         .await
         .is_ok());

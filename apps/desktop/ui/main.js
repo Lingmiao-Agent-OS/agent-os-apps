@@ -810,15 +810,37 @@ const confirmations={
   save:'更新用户配置并保留上一个版本。填写的新密钥将以明文写入工具配置，备份可能含旧密钥。请核对地址是否可信。',
   restore:'用上次备份替换当前用户配置，同时将当前内容保存为新的备份。'
 };
+let codexInfo=null,codexMode='';
+function selectCodexMode(mode){
+  codexMode=mode;
+  const custom=mode==='custom';
+  for(const b of document.querySelectorAll('[data-codex-mode]')){
+    b.setAttribute('aria-pressed',String(b.dataset.codexMode===mode));
+    b.hidden=b.dataset.codexMode==='existing'&&codexInfo.mode!=='existing';
+    b.disabled=!!codexInfo.locked;
+  }
+  for(const id of ['agent-endpoint','agent-key'])$(id).closest('label').hidden=!custom;
+  $('agent-key').value='';
+  $('agent-endpoint').value=custom?codexInfo.customEndpoint||'':'';
+  $('agent-key').placeholder=codexInfo.customKey?'留空使用已保存的密钥':'请输入 API Key';
+  $('agent-note').textContent=codexInfo.locked?'当前 profile 覆盖连接或模型，请在原配置中修改。':
+    (mode!==codexInfo.mode?'尚未切换，请点击「备份并保存」。':'')+
+    (custom?'使用 Responses API。首次配置或更换地址需填写新密钥，配置与备份以明文保存。':
+    mode==='official'?'使用 Codex 官方登录。未登录时请在终端执行 codex login。保留已保存的自定义供应商。':'沿用当前供应商配置。切换到自定义 API Key 会单独保存灵妙供应商。');
+}
+for(const b of document.querySelectorAll('[data-codex-mode]'))b.onclick=()=>{
+  if(codexMode!==b.dataset.codexMode)selectCodexMode(b.dataset.codexMode);
+};
 async function agentAction(action){
   const agent=pane,request=++agentRequest;
   const name=agent==='claude'?'Claude Code':'Codex';
-  const model=agent==='claude'?'Haiku':'gpt-6.2-luna';
+  const model=agent==='claude'?'Haiku':'gpt-6-luna';
   $('probe-note').textContent='手动检测会使用当前 CLI 配置向 '+model+' 发送一次简短请求，可能产生费用。未保存的编辑不会生效。';
   const buttons=document.querySelectorAll('[data-agent]');
   $('agent-name').textContent=name;
   if(action==='inspect'){
     $('agent-form').hidden=true;
+    $('codex-current').hidden=true;
     $('agent-version').textContent='正在检测…';
     $('agent-executable').textContent=$('agent-auth').textContent='';
     for(const b of buttons)b.hidden=b.dataset.agent!=='inspect';
@@ -828,6 +850,7 @@ async function agentAction(action){
   result.textContent=action==='test'?'正在等待 '+model+' 回复，最多 30 秒…':action==='inspect'?'正在读取安装信息…':'正在处理本机 '+name+'…';
   let timer;
   const edit=['save','restore'].includes(action)?{revision:agentRevision,model:$('agent-model').value.trim(),endpoint:$('agent-endpoint').value.trim(),key:$('agent-key').value.trim()}:null;
+  if(edit&&agent==='codex')edit.mode=codexMode;
   if(edit)$('agent-key').value='';
   try{
     const task=invoke('local_agent',{agent,action,edit});
@@ -840,14 +863,24 @@ async function agentAction(action){
     agentRevision=data.revision;
     $('agent-version').textContent=data.executable?(data.version+' · '+(data.managed?'灵妙托管':data.npm?'npm 安装':data.native?'原生安装':'外部安装')):'未找到可执行程序';
     $('agent-executable').textContent=data.executable||'可以先填写配置，或使用 npm 安装。';
-    $('agent-auth').textContent=data.auth;
+    $('agent-auth').textContent=(agent==='codex'?'当前连接 · ':'')+data.auth;
+    $('codex-current').hidden=agent!=='codex'||!data.endpoint;
+    $('codex-current').textContent=data.endpoint||'';
     $('agent-path').textContent=data.path;
     $('agent-form').hidden=false;
     $('agent-model').value=data.model;
     $('agent-endpoint').value=data.endpoint;
     $('agent-key').value='';
-    $('agent-note').textContent=(agent==='codex'?'自定义供应商使用 Responses API。切换地址需同时提供新密钥。':'保留现有认证方式。')+' 密钥写入用户配置文件。环境变量和项目配置可能影响实际生效值。';
-    const show={test:!!data.executable,install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
+    $('codex-modes').hidden=agent!=='codex';
+    if(agent==='codex'){
+      codexInfo=data;
+      selectCodexMode(data.mode);
+    }else{
+      for(const id of ['agent-endpoint','agent-key'])$(id).closest('label').hidden=false;
+      $('agent-key').placeholder='留空保留已有凭据';
+      $('agent-note').textContent='保留现有认证方式。密钥写入用户配置文件。环境变量和项目配置可能影响实际生效值。';
+    }
+    const show={save:!data.locked,test:!!data.executable,install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
     for(const b of buttons)b.hidden=show[b.dataset.agent]===false;
     result.textContent=action==='inspect'?'已读取本机信息。':'操作完成。新配置将在下次启动工具时读取。';
   }catch(error){
@@ -861,7 +894,8 @@ for(const b of document.querySelectorAll('[data-agent]'))b.onclick=()=>{
   if(!confirmations[action])return void agentAction(action);
   serviceRequest=null;pendingAction=action;
   $('agent-confirm-title').textContent=b.textContent+' · '+$('agent-name').textContent;
-  $('agent-confirm-text').textContent=confirmations[action]+(action==='save'?' 目标地址为 '+($('agent-endpoint').value.trim()||'默认地址')+'。':'');
+  const target=pane==='codex'&&codexMode!=='custom'?(codexMode==='official'?'官方 OpenAI':'原有供应商'):($('agent-endpoint').value.trim()||'默认地址');
+  $('agent-confirm-text').textContent=confirmations[action]+(action==='save'?' 保存后使用 '+target+'。':'');
   $('agent-confirm').showModal();
 };
 $('agent-accept').onclick=()=>{const request=serviceRequest;
