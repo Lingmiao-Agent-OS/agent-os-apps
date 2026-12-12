@@ -165,7 +165,12 @@ async fn connect(
     let initial_url = enterprise.as_ref().map(|(_, wait, _)| wait.clone()).unwrap_or_else(|| target.clone());
     let mut builder = WebviewBuilder::new(&id, WebviewUrl::External(initial_url))
         .on_navigation(move |url| url.origin() == origin)
-        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_new_window(|url, _| {
+            if cnb_project_link(url.as_str()) {
+                let _ = open_https_browser(&url);
+            }
+            NewWindowResponse::Deny
+        })
         .disable_drag_drop_handler()
         .enable_clipboard_access();
     if let Some(script) = script {
@@ -432,7 +437,56 @@ async fn cloudcli_status(webview: Webview, app: AppHandle) -> Result<CloudcliSta
     })
 }
 
-// Only trusted shell commands call this with a URL constructed by Rust.
+// CNB_LINK_POLICY_BEGIN
+// Only canonical CNB job and personal preview links may leave a workspace.
+// No query string, alternate authority, encoded separator, or handoff token.
+fn cnb_project_link(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://cnb.cool/") else { return false };
+    let Some((repo, route)) = rest.split_once("/-/") else { return false };
+    if repo.len() > 256 || !repo.contains('/') || repo.contains("..") ||
+        !repo.split('/').all(|p| p.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && !p.ends_with('.') && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
+        return false;
+    }
+    let route = route.strip_suffix('/').unwrap_or(route);
+    let (id, preview) = if let Some(id) = route.strip_prefix("workspace/vscode-web/cnb-") {
+        (id, true)
+    } else if let Some(id) = route.strip_prefix("build/logs/cnb-") {
+        (id, false)
+    } else { return false };
+    let mut segments = id.split('-');
+    let part = |p: &str| !p.is_empty() && p.len() <= 64 &&
+        p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !segments.next().is_some_and(part) || !segments.next().is_some_and(part) { return false; }
+    if preview && !segments.next().is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    segments.next().is_none()
+}
+
+#[cfg(test)]
+mod cnb_project_tests {
+    use super::cnb_project_link;
+    #[test]
+    fn exact_job_links_only() {
+        let root = "https://cnb.cool/example.com/Team/repo/-/";
+        let preview = format!("{root}workspace/vscode-web/cnb-123-abcd-001");
+        assert!(cnb_project_link(&preview));
+        assert!(cnb_project_link(&format!("{preview}/")));
+        assert!(cnb_project_link(&format!("{root}build/logs/cnb-123-abcd")));
+        for bad in ["?secret=anything", "#extra", "/file", "%2f", "-extra", "//"] {
+            assert!(!cnb_project_link(&format!("{preview}{bad}")));
+        }
+        for bad in ["http://cnb.cool", "https://cnb.cool.fake.invalid", "https://user@cnb.cool", "https://cnb.cool:444"] {
+            assert!(!cnb_project_link(&preview.replace("https://cnb.cool", bad)));
+        }
+        assert!(!cnb_project_link(&format!("{root}build/logs/cnb-123-abcd-001")));
+        assert!(!cnb_project_link(&format!("{root}workspace/vscode-web/cnb-123-abcd")));
+    }
+}
+// CNB_LINK_POLICY_END
+
+// Authentication flow URLs and the allowlisted CNB navigation above use this system browser helper.
 fn open_https_browser(url: &Url) -> Result<(), String> {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return Err("拒绝打开不安全的认证地址".into());
