@@ -202,6 +202,9 @@ try{
     await page.setViewportSize({width:520,height:720});
     assert.ok(await page.locator('#catalog-settings').evaluate(el=>el.scrollWidth<=el.clientWidth));
     await page.setViewportSize({width:1000,height:800});
+    assert.equal(await page.locator('#catalog-issuer').inputValue(),'https://auth.agent-os.lingmiaoai.com/realms/agent-os');
+    assert.equal(await page.locator('#catalog-console').inputValue(),'https://console.agent-os.lingmiaoai.com');
+    await page.locator('#catalog-settings summary').click();
     await page.locator('#catalog-issuer').fill('https://iam.example.test/realms/agent-os');
     await page.locator('#catalog-console').fill('https://console.example.test');
     await page.locator('#catalog-discover').click();await includes(page,'#catalog-user-code','TEST-1234');
