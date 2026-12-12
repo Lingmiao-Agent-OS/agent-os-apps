@@ -19,7 +19,7 @@
 
 发布流水线由 main 中的 `.github/desktop-release.json` 显式触发，固定已在主干中的源码提交及对应 macOS 构建 run；Windows 在原生 Windows CI 编译并验证安装/卸载后才发布。未通过时不生成空 Release，也不覆盖已有版本资产。日常预览构建不会自动发布正式 Release。
 
-## 桌面版 1.2.1 功能
+## 桌面版 1.2.3 功能
 
 ### 本机工具
 
