@@ -51,7 +51,7 @@ struct Host {
     agent_gate: tokio::sync::Mutex<()>,
     install: tokio::sync::Mutex<()>,
     delivery: tokio::sync::Mutex<distribution::Session>,
-    catalog: tokio::sync::Mutex<Option<catalog::Pending>>,
+    catalog: tokio::sync::Mutex<catalog::Session>,
     install_progress: release::InstallReporter,
     desktop_download: tokio::sync::Mutex<()>,
     desktop_progress: Mutex<Option<app_update::DownloadProgress>>,
@@ -110,18 +110,29 @@ async fn connect(
     reload: Option<bool>,
     enterprise_verifier: Option<String>,
     local_auth: Option<String>,
+    catalog_instance: Option<bool>,
 ) -> Result<(), String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
     let _gate = state.gate.lock().await;
     let target = normalize(&url)?;
     let window = app.get_window("main").ok_or("窗口不存在")?;
+    let from_catalog = catalog_instance.unwrap_or(false);
+    if from_catalog {
+        if enterprise_verifier.is_none() || credentials.is_some() || local_auth.is_some() {
+            return Err("请通过企业账号连接已授权实例。".into());
+        }
+        let current = state.catalog.lock().await.instances().await?;
+        if !current.instances.iter().any(|row| Url::parse(&row.origin).ok().as_ref()==Some(&target)) {
+            return Err("该实例的授权已变更，请刷新列表。".into());
+        }
+    }
     if credentials.is_some() && enterprise_verifier.is_some() {
         return Err("个人密码与企业登录不能同时提交".into());
     }
     if credentials.is_none() && enterprise_verifier.is_none() && !reload.unwrap_or(false) {
         let cached = state.layout.lock().map_err(error)?.workspaces.iter()
-            .find(|workspace| workspace.url == target)
+            .find(|workspace| workspace.url == target && !workspace.label.starts_with("workspace-catalog-"))
             .map(|workspace| workspace.label.clone());
         if let Some(view) = cached.and_then(|label| app.get_webview(&label)) {
             return activate_workspace(&window, &app, target, &view);
@@ -152,7 +163,8 @@ async fn connect(
     };
     let origin = target.origin();
     let size = dimensions(&window).map_err(error)?;
-    let id = format!("workspace-{}", state.next.fetch_add(1, Ordering::Relaxed));
+    let prefix = if from_catalog { "workspace-catalog" } else { "workspace" };
+    let id = format!("{prefix}-{}", state.next.fetch_add(1, Ordering::Relaxed));
     // Workspace receives no capabilities and is never given native command access.
     // A login handoff is bound to the requested origin and installed before CloudCLI starts.
     let script = if let Some((_, _, script)) = enterprise.as_ref() {
@@ -170,6 +182,8 @@ async fn connect(
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .disable_drag_drop_handler()
         .enable_clipboard_access();
+    // Directory workspaces have an ephemeral cookie store independent of personal connections.
+    if from_catalog { builder=builder.incognito(true); }
     if let Some(script) = script {
         builder = builder.initialization_script(script);
     }
@@ -510,32 +524,73 @@ fn open_downloads(webview: Webview, app: AppHandle) -> Result<(),String> {
 }
 
 #[tauri::command]
-async fn catalog_start(webview: Webview, app: AppHandle, issuer: String, console: String) -> Result<catalog::Started,String> {
+async fn catalog_start(webview: Webview, app: AppHandle, issuer: String, console: String, username: String) -> Result<catalog::Started,String> {
     trusted(&webview)?;
+    let username=username.trim();
+    if username.is_empty() || username.chars().count()>255 || username.chars().any(char::is_control) {
+        return Err("请填写管理中心创建的员工用户名。".into());
+    }
     let state=app.state::<Host>();
-    let mut pending=state.catalog.lock().await;
-    if pending.is_some() { return Err("已有企业认证进行中，请先取消".into()); }
+    let mut session=state.catalog.lock().await;
+    if session.pending.is_some() || session.signed_in() { return Err("请先取消认证或退出当前企业账号。".into()); }
     let (flow,started,browser)=catalog::start(&issuer,&console).await?;
     open_https_browser(&browser)?;
-    *pending=Some(flow);
+    session.pending=Some((flow,username.to_owned()));
     Ok(started)
 }
 
 #[tauri::command]
 async fn catalog_poll(webview: Webview, app: AppHandle) -> Result<catalog::Poll,String> {
     trusted(&webview)?;
-    let state=app.state::<Host>();
-    let mut pending=state.catalog.lock().await;
-    let result=pending.as_mut().ok_or("没有进行中的企业认证")?.poll().await;
-    if !matches!(&result,Ok(p) if p.status=="waiting") { *pending=None; }
-    result
+    app.state::<Host>().catalog.lock().await.poll().await
 }
 
 #[tauri::command]
 async fn catalog_cancel(webview: Webview, app: AppHandle) -> Result<(),String> {
     trusted(&webview)?;
-    *app.state::<Host>().catalog.lock().await=None;
+    let state=app.state::<Host>();
+    let mut session=state.catalog.lock().await;
+    session.pending=None;
+    // A final poll can complete while cancellation is queued.
+    if session.signed_in() { session.logout().await?; }
     Ok(())
+}
+
+#[tauri::command]
+async fn catalog_restore(webview: Webview, app: AppHandle) -> Result<Option<catalog::Poll>,String> {
+    trusted(&webview)?;
+    app.state::<Host>().catalog.lock().await.restore().await
+}
+
+#[tauri::command]
+async fn catalog_instances(webview: Webview, app: AppHandle) -> Result<Option<catalog::Listing>,String> {
+    trusted(&webview)?;
+    app.state::<Host>().catalog.lock().await.listing().await
+}
+
+#[tauri::command]
+async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let _gate=state.gate.lock().await;
+    let labels: Vec<_>=state.layout.lock().map_err(error)?.workspaces.iter()
+        .filter(|w| w.label.starts_with("workspace-catalog-"))
+        .map(|w| w.label.clone()).collect();
+    for label in &labels {
+        if let Some(view)=app.get_webview(label) { view.close().map_err(error)?; }
+    }
+    {
+        let mut display=state.layout.lock().map_err(error)?;
+        display.workspaces.retain(|w|!labels.contains(&w.label));
+        if display.active.as_ref().is_some_and(|label|labels.contains(label)) {
+            display.active=None;
+            display.panel=true;
+        }
+    }
+    let window=app.get_window("main").ok_or("窗口不存在")?;
+    layout(&window,&app).map_err(error)?;
+    let mut session=state.catalog.lock().await;
+    session.logout().await
 }
 
 #[tauri::command]
@@ -707,7 +762,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

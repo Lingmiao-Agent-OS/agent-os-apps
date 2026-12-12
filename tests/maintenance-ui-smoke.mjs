@@ -45,11 +45,21 @@ try{
           case 'connect':case 'panel':case 'switcher':return;
           case 'health':return running.health;
           case 'workspace_theme':return null;
-          case 'catalog_start':return {userCode:'TEST-1234',retryAfterMs:1000};
-          case 'catalog_cancel':return;
+          case 'catalog_restore':
+            if(fixture.offline&&!window.__flags.online)throw Error('网络不可用');
+            return fixture.restored?{status:'signedIn',employee:{username:'lisa',displayName:'李莎'},remembered:true,console:'https://console.example.test'}:null;
+          case 'catalog_start':
+            window.__flags.username=args.username;
+            return {userCode:'TEST-1234',retryAfterMs:260};
+          case 'catalog_cancel':case 'catalog_logout':return;
           case 'catalog_poll':
-            if(!window.__flags.catalogReady)return {status:'waiting',retryAfterMs:1000};
-            return {status:'ready',instances:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
+            if(window.__flags.wrong)throw Error('浏览器登录的账号与所填员工用户名不一致。');
+            if(!window.__flags.catalogReady)return {status:'waiting',retryAfterMs:260};
+            return {status:'signedIn',employee:{username:window.__flags.username,displayName:'王小明'},remembered:true,console:'https://console.example.test'};
+          case 'catalog_instances':
+            if(window.__flags.hold)await gate('listing');
+            if(window.__flags.forbidden)throw Error('缺少应用权限，请管理员检查灵妙 APP 和 CloudCLI 两项授权。');
+            return {remembered:true,instances:window.__flags.empty?[]:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
           case 'check_connection':return {enterpriseSso:true,ownerReady:true,needsSetup:false,health:running.health};
           case 'control_local':
             if(!args.restart)return null;
@@ -296,11 +306,24 @@ try{
     await page.locator('#catalog-settings summary').click();
     await page.locator('#catalog-issuer').fill('https://iam.example.test/realms/agent-os');
     await page.locator('#catalog-console').fill('https://console.example.test');
+    await hidden(page,'#catalog-directory');
+    await page.locator('#catalog-discover').click();await includes(page,'#catalog-feedback','员工用户名');
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='catalog_start')),false);
+    await page.locator('#catalog-username').fill('xiaoming');
+    await page.locator('#catalog-discover').click();await includes(page,'#catalog-user-code','TEST-1234');
+    await page.locator('#catalog-cancel').click();await visible(page,'#catalog-login');
+    await page.evaluate(()=>{window.__flags.wrong=true;});
+    await page.locator('#catalog-discover').click();await includes(page,'#catalog-feedback','不一致');
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='catalog_instances')),false);
+    await page.evaluate(()=>{window.__flags.wrong=false;});
     await page.locator('#catalog-discover').click();await includes(page,'#catalog-user-code','TEST-1234');
     await page.locator('#tab-maintenance').click();await hidden(page,'#employee-catalog');
     await page.evaluate(()=>{window.__flags.catalogReady=true;});
     await page.locator('#tab-connections').click();await includes(page,'#catalog-instances','授权团队 A');
     await visible(page,'#new');
+    await includes(page,'#catalog-name','王小明');await includes(page,'#catalog-account','xiaoming');
+    await hidden(page,'#catalog-login');await hidden(page,'#catalog-challenge');
+    assert.equal(await page.evaluate(()=>window.__calls.find(c=>c.cmd==='catalog_start').args.username),'xiaoming');
     await page.screenshot({path:path.join(out,'enterprise-catalog.png'),fullPage:true});
     await page.locator('#catalog-instances button').click();await hidden(page,'#panel');
     const call=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect').at(-1));
@@ -309,8 +332,50 @@ try{
     assert.equal(call.args.credentials,null);
     const saved=await page.evaluate(()=>localStorage.getItem('lingmiao.shell.connections.v1'));
     assert.ok(!saved.includes(call.args.enterpriseVerifier));
+    assert.equal(call.args.catalogInstance,true);
+    assert.equal(await page.evaluate(()=>/team-a|xiaoming|王小明|TEST-1234/.test(JSON.stringify(localStorage))),false);
+    await page.locator('#settings').click();await page.locator('#tab-connections').click();
+    await page.locator('#catalog-logout').click();await visible(page,'#catalog-login');
+    await hidden(page,'#catalog-directory');await hidden(page,'#back');
+    await includes(page,'#connections','还没有保存的连接');
+    assert.equal(await page.locator('#catalog-instances').textContent(),'');
+    assert.equal(await page.locator('#catalog-name').textContent(),'');
     assert.deepEqual(errors,[]);
     report.push('employee catalog keeps connection tab, manual connection and enterprise handoff intact');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'local',restored:true,offline:true});
+    await hidden(page,'#panel');await page.locator('#settings').click();await page.locator('#tab-connections').click();
+    await visible(page,'#catalog-recovery');await hidden(page,'#catalog-directory');
+    await page.evaluate(()=>{window.__flags.online=true;window.__flags.forbidden=true;});
+    await page.locator('#catalog-retry').click();await includes(page,'#catalog-name','李莎');
+    await includes(page,'#catalog-result','缺少应用权限');
+    await page.evaluate(()=>{window.__flags.forbidden=false;window.__flags.empty=true;});
+    await page.locator('#catalog-refresh').click();await includes(page,'#catalog-result','尚未分配');
+    await page.evaluate(()=>{window.__flags.empty=false;});
+    await page.locator('#catalog-refresh').click();await includes(page,'#catalog-instances','授权团队 A');
+    await page.evaluate(()=>{window.__flags.hold=true;});
+    await page.locator('#catalog-refresh').click();await page.waitForFunction(()=>!!window.__gates.listing);
+    await page.locator('#catalog-switch').click();await visible(page,'#catalog-login');
+    await page.evaluate(()=>window.__gates.listing());await hidden(page,'#catalog-directory');
+    assert.equal(await page.locator('#catalog-instances').textContent(),'');
+    assert.equal(await page.locator('#catalog-username').inputValue(),'');
+    assert.equal(await page.locator('#catalog-account').textContent(),'');
+    await includes(page,'#currentName','本地 CloudCLI');await visible(page,'#back');
+    await page.setViewportSize({width:520,height:720});
+    await page.screenshot({path:path.join(out,'employee-login-narrow.png'),fullPage:true});
+    assert.ok(await page.locator('#employee-catalog').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await page.setViewportSize({width:1000,height:760});
+    await page.screenshot({path:path.join(out,'employee-login.png'),fullPage:true});
+    await page.evaluate(()=>{window.__flags.hold=false;window.__flags.catalogReady=true;});
+    await page.locator('#catalog-username').fill('xiaoming');await page.locator('#catalog-discover').click();
+    await includes(page,'#catalog-account','xiaoming');await includes(page,'#catalog-instances','授权团队 A');
+    await page.locator('#catalog-logout').click();await visible(page,'#catalog-login');
+    await includes(page,'#currentName','本地 CloudCLI');await visible(page,'#back');
+    assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect').length),1);
+    assert.deepEqual(errors,[]);
+    report.push('employee restore, permission vs empty, stale responses, switch, logout and local isolation');
     await context.close();
   }
   await writeFile(path.join(out,'report.json'),JSON.stringify({status:'pass',scope:'Actual Chromium, mocked native IPC; not macOS/Windows native validation',scenarios:report},null,2));

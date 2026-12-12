@@ -233,3 +233,26 @@ h2 { font-size: 15px; line-height: 1.45; }
 .release-metadata p { white-space:pre-wrap; overflow-wrap:anywhere; max-height:155px; overflow:auto; padding:10px; margin:5px 0; background:var(--subtle); border-radius:8px; }
 #update-warning { overflow-wrap:anywhere; }
 #update-confirm form { margin:0; }
+/* Enterprise identity and directory are independent of local owner credentials. */
+#catalog-status { margin-left:auto; }
+#catalog-status[data-signed="true"] { background:var(--wash); color:var(--accent); }
+#catalog-form { margin-top:16px; }
+#catalog-form label { display:block; margin-bottom:7px; font-weight:550; }
+#catalog-form .row { justify-content:flex-start; gap:8px; flex-wrap:wrap; }
+#catalog-username { min-width:0; width:min(100%,320px); border:1px solid var(--line); border-radius:7px; padding:9px 11px; background:var(--bg); }
+#catalog-discover { padding:9px 16px; }
+#catalog-settings { margin-bottom:0; padding:10px 12px; }
+#catalog-code { margin:14px 0 0; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+#catalog-user-code { font-size:19px; }
+#catalog-verification { color:var(--muted); font-size:12px; user-select:text; overflow-wrap:anywhere; }
+#catalog-challenge .row { margin-top:10px; flex-wrap:wrap; }
+.catalog-person { margin-top:16px; flex-wrap:wrap; overflow-wrap:anywhere; }
+.catalog-person .row { gap:8px; flex-wrap:wrap; }
+.catalog-person strong { font-size:15px; }
+#catalog-account { color:var(--muted); margin-left:8px; }
+#catalog-company { display:block; margin-top:4px; color:var(--muted); font-size:12px; }
+#catalog-directory { border-top:1px solid var(--line); margin-top:16px; padding-top:14px; }
+#catalog-directory h3 { margin:0; font-size:14px; }
+#catalog-count { color:var(--muted); font-size:12px; font-weight:400; }
+#catalog-instances strong { overflow-wrap:anywhere; }
+#catalog-result[data-error="true"], #catalog-feedback[data-error="true"] { color:var(--danger); }
