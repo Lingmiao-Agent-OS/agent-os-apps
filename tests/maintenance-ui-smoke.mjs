@@ -99,12 +99,17 @@ try{
     await includes(page,'#app-release','检查失败');
     await includes(page,'#instance-scope','远程实例');
     await page.locator('[data-settings-tab="agents"]').click();
-    await includes(page,'#notice','不支持快捷导航');
+    await includes(page,'#navigation-feedback','不支持快捷导航');
+    await visible(page,'#navigation-feedback');
     const call=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='workspace_settings').at(-1));
     assert.deepEqual(call.args,{url:'https://team.example.test/',tab:'agents'});
     await page.screenshot({path:path.join(out,'remote-scope.png'),fullPage:true});
     await page.evaluate(()=>{window.__flags.acceptNavigation=true;});
-    await page.locator('[data-settings-tab="harness"]').click();await hidden(page,'#panel');
+    for(const tab of ['harness','agents','browser']){
+      if(tab!=='harness')await page.locator('#settings').click();
+      await page.locator('[data-settings-tab="'+tab+'"]').click();await hidden(page,'#panel');
+      assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='workspace_settings').at(-1).args.tab),tab);
+    }
     assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='cloudcli_install')),false);
     assert.deepEqual(errors,[]);
     report.push('remembered remote opens before release check, offline feedback, scoped navigation and fallback');
@@ -139,6 +144,13 @@ try{
   {
     const {page,context,errors}=await open({mode:'fresh'});
     await page.locator('#tab-connections').click();await visible(page,'#employee-catalog');
+    await page.locator('#catalog-help').hover();await visible(page,'#catalog-tip');
+    await page.keyboard.press('Escape');await hidden(page,'#catalog-tip');
+    await page.locator('#catalog-help').focus();await visible(page,'#catalog-tip');
+    await page.keyboard.press('Tab');await hidden(page,'#catalog-tip');
+    await page.setViewportSize({width:520,height:720});
+    assert.ok(await page.locator('#catalog-settings').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await page.setViewportSize({width:1000,height:800});
     await page.locator('#catalog-issuer').fill('https://iam.example.test/realms/agent-os');
     await page.locator('#catalog-console').fill('https://console.example.test');
     await page.locator('#catalog-discover').click();await includes(page,'#catalog-user-code','TEST-1234');

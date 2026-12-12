@@ -89,14 +89,21 @@
       <div class="dependency-row"><div><strong>Claude Code / Codex</strong><p class="detail">检测版本、安装更新和模型认证</p></div><button data-settings-tab="agents" disabled>Agents 设置</button></div>
       <div class="dependency-row"><div><strong>Agent-OS Harness</strong><p class="detail">Skills、Hooks、MCP 与诊断</p></div><button data-settings-tab="harness" disabled>Harness 设置</button></div>
       <div class="dependency-row"><div><strong>Playwright / 浏览器</strong><p class="detail">浏览器组件、缓存与运行检查</p></div><button data-settings-tab="browser" disabled>浏览器设置</button></div>
+      <p id="navigation-feedback" role="status"></p>
       <p class="detail">操作由当前实例的 CloudCLI 执行，远程依赖不会被装到本机。</p>
     </section>
     <section class="card" id="employee-catalog" data-pane="connections">
-      <div class="row card-heading"><h2>企业授权实例</h2></div>
-      <p class="detail">通过 Agent-OS 员工身份查找已授权的 CloudCLI 实例，不需要 Owner 密码。</p>
+      <div class="catalog-title">
+        <h2>企业授权实例</h2>
+        <button type="button" id="catalog-help" aria-label="了解企业授权实例" aria-describedby="catalog-tip" aria-expanded="false">?</button>
+        <div id="catalog-tip" role="tooltip" hidden>仅使用本机时可跳过。向管理员获取下方两个地址，登录企业账号后，灵妙会列出你有权访问的 CloudCLI 实例。选择「连接」才会切换工作区，届时可能需要再次验证身份。无需提供实例管理员密码，也不会在本机安装服务。</div>
+      </div>
+      <p class="detail">使用企业账号查找团队分配给你的 CloudCLI 实例。</p>
       <details id="catalog-settings"><summary>企业目录地址</summary>
-        <label>IAM Issuer<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
-        <label>Console 地址<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
+        <div class="catalog-fields">
+          <label>身份认证地址（IAM Issuer）<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
+          <label>管理中心地址（Console）<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
+        </div>
       </details>
       <div class="row actions"><button class="primary" type="button" id="catalog-discover">登录并发现实例</button><button type="button" id="catalog-cancel" hidden>取消认证</button></div>
       <p class="detail" id="catalog-feedback" role="status"></p>

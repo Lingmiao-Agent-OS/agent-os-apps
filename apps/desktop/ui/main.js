@@ -244,6 +244,9 @@ function selectPane(next){
 }
 function renderMaintenanceControls(){
   const scope=maintenance.workspaceScope(active);
+  if($('navigation-feedback').dataset.target!==active?.url){
+    $('navigation-feedback').textContent='';$('navigation-feedback').dataset.target=active?.url||'';
+  }
   $('instance-scope').textContent=scope==='local'?'本地实例':scope==='remote'?'远程实例':'尚未连接';
   $('dependency-target').textContent=active
     ? label(active)+' · '+active.url+'。安装、更新和认证由此实例管理。'
@@ -266,9 +269,19 @@ for(const button of document.querySelectorAll('[data-tab]'))button.onclick=()=>{
 $('auto-check').onchange=()=>{state.autoCheck=$('auto-check').checked;save();};
 for(const button of document.querySelectorAll('[data-settings-tab]'))button.onclick=()=>run(async()=>{
   if(!active)return;
-  const opened=await invoke('workspace_settings',{url:active.url,tab:button.dataset.settingsTab});
-  if(opened){await closePanel();return;}
-  notice('当前实例尚不支持快捷导航，点击「返回工作区」，在 CloudCLI 自身设置中打开 '+button.textContent+'。');
+  const feedback=$('navigation-feedback');
+  feedback.textContent='正在打开'+button.textContent+'…';
+  try{
+    const opened=await invoke('workspace_settings',{url:active.url,tab:button.dataset.settingsTab});
+    if(opened){await closePanel();feedback.textContent='';return;}
+    const next=maintenance.workspaceScope(active)==='local'
+      ?'请更新并重启本机 CloudCLI，登录后重试。'
+      :'请确认已登录，或联系管理员更新远程 CloudCLI。';
+    feedback.textContent='当前实例不支持快捷导航或尚未就绪。'+next+'也可返回工作区，在设置中查看已有功能。';
+  }catch(error){
+    feedback.textContent='无法打开'+button.textContent+'：'+(error?.message||String(error));
+  }
+  feedback.scrollIntoView({block:'nearest'});
 });
 
 function showCloudcli(){
@@ -463,6 +476,25 @@ document.addEventListener('keydown',event=>{
   }
 });
 // Catalog authorization is kept separate from manual connection metadata.
+const help=$('catalog-help'),tip=$('catalog-tip');
+function showHelp(open){
+  tip.hidden=!open;
+  help.setAttribute('aria-expanded',String(open));
+}
+help.onmouseenter=()=>showHelp(true);
+help.onfocus=()=>showHelp(true);
+help.onclick=()=>showHelp(true);
+help.onblur=()=>showHelp(false);
+help.parentElement.onmouseleave=()=>showHelp(false);
+document.addEventListener('pointerdown',event=>{
+  if(!help.parentElement.contains(event.target))showHelp(false);
+});
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&!tip.hidden){
+    event.stopPropagation();
+    showHelp(false);
+  }
+},true);
 const catalogKey='lingmiao.shell.catalog.origin.v1';
 let catalogEpoch=0,catalogTimer=null,catalogRunning=false,catalogCancelling=false;
 try{
