@@ -202,3 +202,14 @@ h2 { font-size: 15px; line-height: 1.45; }
 .catalog-fields input { width:100%; min-width:0; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:10px; border-radius:8px; font-size:13px; }
 #catalog-code { padding:12px; background:var(--wash); color:var(--accent); border-radius:8px; }
 #catalog-user-code { letter-spacing:1px; font-weight:600; }
+.settings-tabs { flex-wrap:wrap; }
+#local-agent .actions { flex-wrap:wrap; gap:8px; }
+.agent-info { padding:14px; margin:14px 0; line-height:1.8; background:var(--canvas); border:1px solid var(--line); border-radius:10px; color:var(--muted); }
+.agent-info strong { color:var(--text); }
+#local-agent, #agent-confirm { overflow-wrap:anywhere; }
+#agent-form, #local-resume { border-top:1px solid var(--line); margin-top:16px; padding-top:10px; }
+#agent-form .catalog-fields { margin-bottom:12px; }
+#agent-result { color:var(--accent); margin-top:14px; }
+#agent-confirm { width:min(420px,90vw); padding:20px; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:14px; box-shadow:0 12px 40px #02061735; }
+#agent-confirm::backdrop { background:#02061780; }
+#agent-confirm .actions { justify-content:flex-end; }

@@ -1,0 +1,498 @@
+// Only the trusted settings webview can access these two user-level files.
+use crate::release;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use toml_edit::{value, DocumentMut, Item, Table};
+use url::Url;
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    Claude,
+    Codex,
+}
+impl Agent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+    fn package(self) -> &'static str {
+        match self {
+            Self::Claude => "@anthropic-ai/claude-code",
+            Self::Codex => "@openai/codex",
+        }
+    }
+    fn config(self, home: &Path) -> PathBuf {
+        let (var, dir, file) = match self {
+            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
+            Self::Codex => ("CODEX_HOME", ".codex", "config.toml"),
+        };
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(dir))
+            .join(file)
+    }
+}
+#[derive(Deserialize)]
+pub struct Edit {
+    revision: String,
+    model: String,
+    endpoint: String,
+    key: String,
+}
+fn read(path: &Path) -> Result<String, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(m) if m.is_file() && m.len() <= 4 * 1024 * 1024 => {
+            fs::read_to_string(path).map_err(|_| "无法读取配置".into())
+        }
+        _ => Err("配置不可读、过大或是符号链接，请在原文件中检查".into()),
+    }
+}
+fn write(path: &Path, content: &str) -> Result<(), String> {
+    let dir = path.parent().ok_or("配置路径无效")?;
+    fs::create_dir_all(dir).map_err(|_| "无法创建配置目录")?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "无法创建临时文件")?;
+    temp.write_all(content.as_bytes())
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| "写入配置失败")?;
+    temp.persist(path).map_err(|_| "无法替换配置，请检查权限")?;
+    Ok(())
+}
+fn revision(raw: &str) -> String {
+    Sha256::digest(raw.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn endpoint_url(raw: &str) -> Result<Url, String> {
+    let url = Url::parse(raw).map_err(|_| "请填写完整 HTTPS 地址")?;
+    if !(url.scheme() == "https" || url.scheme() == "http" && crate::is_loopback(&url))
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("仅支持 HTTPS 或本机 HTTP，地址不得包含凭据或参数".into());
+    }
+    Ok(url)
+}
+fn fields(agent: Agent, raw: &str, edit: Option<&Edit>) -> Result<(Value, String), String> {
+    let bad = "配置格式不正确，已停止写入，请检查原文件";
+    let mut status = json!({});
+    if let Some(e) = edit {
+        if e.model.len() > 200
+            || e.endpoint.len() > 2048
+            || e.key.len() > 4096
+            || [&e.model, &e.endpoint, &e.key]
+                .iter()
+                .any(|s| s.chars().any(char::is_control))
+        {
+            return Err("字段内容无效或过长".into());
+        }
+        if !e.endpoint.is_empty() {
+            endpoint_url(&e.endpoint)?;
+        }
+    }
+    let content = match agent {
+        Agent::Claude => {
+            let mut doc: Value = if raw.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(raw).map_err(|_| bad)?
+            };
+            if !doc.is_object() || doc.get("env").is_some_and(|x| !x.is_object()) {
+                return Err(bad.into());
+            }
+            let env = &doc["env"];
+            let token = env.get("ANTHROPIC_AUTH_TOKEN").is_some();
+            let old = env["ANTHROPIC_BASE_URL"].as_str().unwrap_or("");
+            let model = doc["model"].as_str().unwrap_or("");
+            status["model"] = json!(model);
+            status["endpoint"] = json!(old);
+            status["auth"] = json!(if token {
+                "Auth Token 已配置"
+            } else if env.get("ANTHROPIC_API_KEY").is_some() {
+                "API Key 已配置"
+            } else {
+                "未在此文件配置密钥，可使用 CLI 登录或环境变量"
+            });
+            if let Some(e) = edit {
+                if old != e.endpoint
+                    && e.key.is_empty()
+                    && (token || env.get("ANTHROPIC_API_KEY").is_some())
+                {
+                    return Err("更换服务地址需同时填写新密钥，以免复用旧凭据".into());
+                }
+                if model != e.model {
+                    if e.model.is_empty() {
+                        doc.as_object_mut().unwrap().remove("model");
+                    } else {
+                        doc["model"] = json!(e.model);
+                    }
+                }
+                if !e.endpoint.is_empty() {
+                    doc["env"]["ANTHROPIC_BASE_URL"] = json!(e.endpoint)
+                } else if let Some(env) = doc.get_mut("env").and_then(Value::as_object_mut) {
+                    env.remove("ANTHROPIC_BASE_URL");
+                }
+                if !e.key.is_empty() {
+                    if token && doc["env"].get("ANTHROPIC_API_KEY").is_some() {
+                        return Err("检测到多种认证字段，请先在原配置中确认".into());
+                    }
+                    doc["env"][if token {
+                        "ANTHROPIC_AUTH_TOKEN"
+                    } else {
+                        "ANTHROPIC_API_KEY"
+                    }] = json!(e.key);
+                }
+            }
+            serde_json::to_string_pretty(&doc).map_err(|_| bad)? + "\n"
+        }
+        Agent::Codex => {
+            let mut doc = raw.parse::<DocumentMut>().map_err(|_| bad)?;
+            let name = doc
+                .get("model_provider")
+                .and_then(Item::as_str)
+                .unwrap_or("openai")
+                .to_owned();
+            let provider = doc.get("model_providers").and_then(|m| m.get(&name));
+            let old = if name == "openai" {
+                doc.get("openai_base_url")
+            } else {
+                provider.and_then(|p| p.get("base_url"))
+            }
+            .and_then(Item::as_str)
+            .unwrap_or("");
+            let has_env = provider.is_some_and(|p| {
+                p.get("env_key").is_some()
+                    || p.get("auth").is_some()
+                    || p.get("requires_openai_auth").and_then(Item::as_bool) == Some(true)
+            });
+            let has_key = provider.is_some_and(|p| p.get("experimental_bearer_token").is_some());
+            status["model"] = json!(doc.get("model").and_then(Item::as_str).unwrap_or(""));
+            status["endpoint"] = json!(old);
+            status["auth"] = json!(if has_env {
+                "供应商使用外部认证"
+            } else if has_key {
+                "供应商密钥已配置"
+            } else {
+                "使用 CLI 登录或环境变量"
+            });
+            if let Some(e) = edit {
+                let changed = old != e.endpoint;
+                if changed || !e.key.is_empty() {
+                    if has_env
+                        || provider.is_some_and(|p| {
+                            p.get("http_headers").is_some() || p.get("env_http_headers").is_some()
+                        })
+                    {
+                        return Err(
+                            "此供应商由外部认证或自定义请求头管理，请在原配置中修改地址和密钥"
+                                .into(),
+                        );
+                    }
+                    if e.endpoint.is_empty() || changed && e.key.is_empty() {
+                        return Err("切换 Codex 服务需填写完整 API 地址及新密钥".into());
+                    }
+                    if name == "openai"
+                        && doc
+                            .get("model_providers")
+                            .and_then(|p| p.get("lingmiao"))
+                            .is_some()
+                    {
+                        return Err("已有同名 lingmiao 供应商，请先在原配置确认".into());
+                    }
+                    let id = if name == "openai" { "lingmiao" } else { &name };
+                    if !doc.contains_key("model_providers") {
+                        doc["model_providers"] = Item::Table(Table::new())
+                    }
+                    let providers = doc["model_providers"].as_table_mut().ok_or(bad)?;
+                    if !providers.contains_key(id) {
+                        providers[id] = Item::Table(Table::new());
+                        providers[id]["name"] = value(id);
+                        providers[id]["wire_api"] = value("responses");
+                    }
+                    let p = providers[id].as_table_mut().ok_or(bad)?;
+                    p["base_url"] = value(e.endpoint.clone());
+                    if !e.key.is_empty() {
+                        p["experimental_bearer_token"] = value(e.key.clone());
+                    }
+                    doc["model_provider"] = value(id);
+                }
+                if e.model.is_empty() {
+                    doc.remove("model");
+                } else {
+                    doc["model"] = value(e.model.clone());
+                }
+            }
+            doc.to_string()
+        }
+    };
+    if let Some(url) = status["endpoint"].as_str().filter(|u| !u.is_empty()) {
+        endpoint_url(url)?;
+    }
+    Ok((status, content))
+}
+fn config(agent: Agent, path: &Path, action: &str, edit: Option<&Edit>) -> Result<Value, String> {
+    let mut raw = read(path)?;
+    let backup = path.with_file_name(format!(
+        "{}.lingmiao.bak",
+        path.file_name().unwrap().to_string_lossy()
+    ));
+    if action == "save" || action == "restore" {
+        let e = edit.ok_or("缺少配置")?;
+        if revision(&raw) != e.revision {
+            return Err("文件已变化，请重新检测后编辑".into());
+        }
+        let next = if action == "restore" {
+            if !backup.is_file() {
+                return Err("暂无备份".into());
+            }
+            read(&backup)?
+        } else {
+            fields(agent, &raw, Some(e))?.1
+        };
+        fields(agent, &next, None)?;
+        if read(path)? != raw {
+            return Err("配置已变化，请重试".into());
+        }
+        if next != raw {
+            let empty = if agent == Agent::Claude { "{}" } else { "" };
+            write(&backup, if raw.is_empty() { empty } else { &raw })?;
+            write(path, &next)?;
+            raw = next;
+        }
+    }
+    let mut status = fields(agent, &raw, None)?.0;
+    status["revision"] = json!(revision(&raw));
+    status["backup"] = json!(backup.is_file());
+    status["path"] = json!(path);
+    Ok(status)
+}
+pub fn bin(home: &Path) -> PathBuf {
+    let prefix = home.join(".lingmiao/agents");
+    if cfg!(windows) {
+        prefix
+    } else {
+        prefix.join("bin")
+    }
+}
+fn find(agent: Agent, home: &Path) -> Option<PathBuf> {
+    let names = if cfg!(windows) {
+        vec![
+            format!("{}.exe", agent.name()),
+            format!("{}.cmd", agent.name()),
+        ]
+    } else {
+        vec![agent.name().to_owned()]
+    };
+    for name in &names {
+        let path = bin(home).join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    names
+        .iter()
+        .find_map(|name| release::executable(name, home))
+}
+async fn execute(mut command: Command, home: &Path, seconds: u64) -> Result<String, String> {
+    command
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let output = tokio::time::timeout(
+        Duration::from_secs(seconds),
+        tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "执行超时，请重新检测")?
+    .map_err(|_| "无法执行，请检查程序权限")?;
+    if !output.status.success() {
+        return Err("命令未成功，请检查网络、权限及安装来源".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+async fn agent_command(path: &Path, home: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    if let Ok(node) = release::node_command(home).await {
+        cmd.envs(node.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+    }
+    cmd
+}
+async fn package(agent: Agent, home: &Path, action: &str) -> Result<(), String> {
+    let existing = find(agent, home);
+    let managed = existing
+        .as_ref()
+        .is_some_and(|p| p.parent() == Some(bin(home).as_path()));
+    if let Some(path) = existing.filter(|_| !managed) {
+        if action == "update"
+            && agent == Agent::Claude
+            && path
+                .canonicalize()
+                .is_ok_and(|p| p.starts_with(home.join(".local/share/claude/versions")))
+        {
+            let mut cmd = agent_command(&path, home).await;
+            cmd.arg("update");
+            execute(cmd, home, 240).await?;
+            return Ok(());
+        }
+        return Err("外部安装请通过原安装工具管理，灵妙不会覆盖或卸载".into());
+    }
+    if !managed && action != "install" {
+        return Err("请先安装".into());
+    }
+    let node = release::node_command(home).await?;
+    let mut npm = release::npm_command(Path::new(node.get_program()), home)?;
+    let remove = action == "remove";
+    npm.args([
+        if remove { "uninstall" } else { "install" },
+        "--global",
+        "--no-audit",
+        "--no-fund",
+        "--prefix",
+    ])
+    .arg(home.join(".lingmiao/agents"))
+    .arg(if remove {
+        agent.package().into()
+    } else {
+        format!("{}@latest", agent.package())
+    });
+    execute(npm, home, 300).await?;
+    Ok(())
+}
+pub async fn run(
+    agent: Agent,
+    home: &Path,
+    action: &str,
+    edit: Option<Edit>,
+) -> Result<Value, String> {
+    let file = agent.config(home);
+    if matches!(action, "install" | "update" | "remove" | "repair") {
+        package(agent, home, action).await?
+    }
+    let mut status = config(agent, &file, action, edit.as_ref())?;
+    if action == "test" {
+        let raw = status["endpoint"].as_str().unwrap_or("");
+        let base = if raw.is_empty() {
+            if agent == Agent::Claude {
+                "https://api.anthropic.com"
+            } else {
+                "https://api.openai.com/v1"
+            }
+        } else {
+            raw
+        };
+        let suffix = if agent == Agent::Claude && !base.trim_end_matches('/').ends_with("/v1") {
+            "/v1/models"
+        } else {
+            "/models"
+        };
+        let url = endpoint_url(&format!("{}{suffix}", base.trim_end_matches('/')))?;
+        let response = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|_| "无法初始化连接")?
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| "连接失败，请检查地址、网络和证书")?;
+        status["result"] = json!(format!(
+            "服务响应 HTTP {}，仅测试网络连通性，未发送密钥。",
+            response.status().as_u16()
+        ));
+    }
+    let path = find(agent, home);
+    status["executable"] = json!(path);
+    status["managed"] = json!(path
+        .as_ref()
+        .is_some_and(|p| p.parent() == Some(bin(home).as_path())));
+    status["native"] = json!(
+        agent == Agent::Claude
+            && path
+                .as_ref()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|p| p.starts_with(home.join(".local/share/claude/versions")))
+    );
+    if let Some(path) = path {
+        let mut cmd = agent_command(&path, home).await;
+        cmd.arg("--version");
+        status["version"] = json!(execute(cmd, home, 8)
+            .await
+            .ok()
+            .and_then(|s| s
+                .split_whitespace()
+                .find(|x| x.contains('.')
+                    && x.len() < 50
+                    && x.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                .map(str::to_owned))
+            .unwrap_or_else(|| "已找到，版本检测失败".into()));
+    }
+    Ok(status)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_roundtrips_without_exposing_keys() {
+        for (agent, raw) in [
+            (
+                Agent::Claude,
+                r#"{"env":{"ANTHROPIC_API_KEY":"old-secret"},"hooks":{"preserved":1}}"#,
+            ),
+            (
+                Agent::Codex,
+                "# preserved\n[mcp_servers.sample]\ncommand='example'\n",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let p = temp.path().join("settings");
+            fs::write(&p, raw).unwrap();
+            let mut edit = Edit {
+                revision: revision(raw),
+                model: "demo".into(),
+                endpoint: "https://example.org/v1".into(),
+                key: "new-secret".into(),
+            };
+            let status = config(agent, &p, "save", Some(&edit)).unwrap();
+            assert_eq!(status["model"], "demo");
+            assert!(!status.to_string().contains("secret"));
+            assert!(read(&p).unwrap().contains("preserved"));
+            assert!(read(&p).unwrap().contains("new-secret"));
+            assert!(config(agent, &p, "save", Some(&edit)).is_err());
+            edit.revision = status["revision"].as_str().unwrap().to_owned();
+            config(agent, &p, "restore", Some(&edit)).unwrap();
+            assert_eq!(read(&p).unwrap(), raw);
+        }
+    }
+    #[test]
+    fn reject_invalid_and_sensitive_urls() {
+        for u in [
+            "http://example.org",
+            "https://user:pw@example.org",
+            "https://example.com?key=secret",
+            "file:///tmp/a",
+        ] {
+            assert!(endpoint_url(u).is_err())
+        }
+        assert!(endpoint_url("http://127.0.0.1:4000").is_ok());
+        assert!(fields(Agent::Codex, "malformed =", None).is_err());
+        assert!(fields(Agent::Claude, "[]", None).is_err());
+    }
+}

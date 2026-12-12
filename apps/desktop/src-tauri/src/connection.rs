@@ -44,7 +44,7 @@ pub struct Health {
     pub runtime: Option<String>,
 }
 
-fn client(base: &Url) -> Result<reqwest::Client, String> {
+pub(super) fn client(base: &Url) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none());
@@ -67,7 +67,7 @@ async fn request(
         .map_err(|_| "实例不可达、TLS 校验失败或请求超时".to_string())
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
 ) -> Result<T, String> {
     let mut data = Vec::new();
@@ -100,17 +100,17 @@ pub async fn probe(base: &Url) -> Result<Health, String> {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionCheck {
     health: Health,
-    needs_setup: bool,
-    enterprise_sso: bool,
+    pub needs_setup: bool,
+    pub enterprise_sso: bool,
     owner_ready: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AuthStatus {
-    needs_setup: bool,
+    pub needs_setup: bool,
     #[serde(default)]
-    enterprise_sso: bool,
+    pub enterprise_sso: bool,
     owner_ready: Option<bool>,
 }
 
@@ -135,10 +135,10 @@ pub async fn check(base: &Url) -> Result<ConnectionCheck, String> {
     })
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Credentials {
-    username: String,
-    password: String,
+    pub username: String,
+    pub password: String,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +148,10 @@ struct LoginResponse {
 }
 
 pub async fn login(base: &Url, credentials: Credentials) -> Result<String, String> {
+    authenticate(base, credentials, false).await
+}
+
+pub(super) async fn authenticate(base: &Url, credentials: Credentials, register: bool) -> Result<String, String> {
     if credentials.username.trim().is_empty()
         || credentials.password.is_empty()
         || credentials.username.len() > 256
@@ -155,7 +159,7 @@ pub async fn login(base: &Url, credentials: Credentials) -> Result<String, Strin
     {
         return Err("请输入有效的 CloudCLI 用户名和密码".into());
     }
-    let endpoint = base.join("api/auth/login").map_err(|_| "登录地址无效")?;
+    let endpoint = base.join(if register { "api/auth/register" } else { "api/auth/login" }).map_err(|_| "登录地址无效")?;
     let response = client(base)?
         .post(endpoint)
         .json(&credentials)
@@ -190,13 +194,14 @@ fn session_token(token: &str) -> bool {
         })
 }
 
-pub fn session_script(base: &Url, token: &str, handoff: &str) -> String {
+pub fn session_script(base: &Url, token: &str, handoff: &str, managed: bool, resume: bool) -> String {
     // WebKit runs this before CloudCLI reads its auth-token key. The session
     // marker prevents an automatic login after a reload or an explicit logout.
     let parameters = serde_json::json!({
         "origin": base.origin().ascii_serialization(),
         "path": base.path(),
         "token": token,
+        "managed": managed, "resume": resume,
         "marker": format!("lingmiao-session:{handoff}"),
     });
     format!(

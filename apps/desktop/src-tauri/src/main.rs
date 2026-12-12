@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod agents;
+mod managed;
 mod connection;
 mod catalog;
 mod release;
@@ -44,6 +46,7 @@ impl Layout {
 struct Host {
     layout: Mutex<Layout>,
     gate: tokio::sync::Mutex<()>,
+    agent_gate: tokio::sync::Mutex<()>,
     install: tokio::sync::Mutex<()>,
     catalog: tokio::sync::Mutex<Option<catalog::Pending>>,
     install_progress: release::InstallReporter,
@@ -103,6 +106,7 @@ async fn connect(
     credentials: Option<connection::Credentials>,
     reload: Option<bool>,
     enterprise_verifier: Option<String>,
+    local_auth: Option<String>,
 ) -> Result<(), String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
@@ -130,7 +134,16 @@ async fn connect(
         probe(&target).await?;
         None
     };
+    let resume=local_auth.as_deref()==Some("resume");
+    let remember=local_auth.as_deref()==Some("remember");
+    let automatic=local_auth.as_deref()==Some("auto") || resume;
     let token = match credentials {
+        Some(creds) if remember => Some(managed::remember(&target,creds).await?),
+        None if automatic && enterprise.is_none() => match managed::session(&target,resume).await {
+            Ok(token)=>token,
+            Err(message) if resume=>return Err(message),
+            Err(_)=>None, // Fall back to the ordinary sign-in page without changing existing accounts.
+        },
         Some(credentials) => Some(connection::login(&target, credentials).await?),
         None => None,
     };
@@ -144,7 +157,7 @@ async fn connect(
     } else if let Some(token) = token {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_err(error)?.as_nanos();
-        Some(connection::session_script(&target, &token, &format!("{id}-{nonce}")))
+        Some(connection::session_script(&target, &token, &format!("{id}-{nonce}"),automatic||remember,resume||remember))
     } else {
         None
     };
@@ -314,6 +327,10 @@ async fn panel(webview: Webview, app: AppHandle, open: bool) -> Result<(), Strin
 fn local_candidates(app: &AppHandle) -> Vec<Url> {
     let mut raw = Vec::new();
     if let Ok(url) = std::env::var("CLOUDCLI_LOCAL_SERVER_URL") { raw.push(url); }
+    // CloudCLI advertises localhost, but managed bootstrap uses one exact IPv4 origin.
+    if install_root(app).ok().and_then(|root|release::installed(&root).ok().flatten()).is_some() {
+        raw.push("http://127.0.0.1:3001/".into());
+    }
     if let Ok(home) = app.path().home_dir() {
         let marker = home.join(".cloudcli").join("local-server.json");
         if std::fs::metadata(&marker).map(|m| m.len() < 65536).unwrap_or(false) {
@@ -601,7 +618,11 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
         external_launcher(&home).await?.ok_or("未找到 CLOUDCLI_BIN")?
     } else if let Some(active) = release::installed(&root)? {
         let mut command = release::node_command(&home).await?;
-        command.arg(active.entry(&root)?);
+        let entry=active.entry(&root)?;
+        if entry.parent().and_then(Path::parent).is_some_and(|p|p.join("auth/desktop-proof.js").is_file()){
+            let _=managed::prepare(&mut command);
+        }
+        command.arg(entry);
         command
     } else {
         external_launcher(&home).await?.ok_or("未检测到 CloudCLI，请先从灵妙 OSS 安装")?
@@ -625,9 +646,17 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
     Err("CloudCLI 尚未就绪，服务会在后台继续启动，请稍后重新发现".into())
 }
 
+#[tauri::command]
+async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:String,edit:Option<agents::Edit>)->Result<serde_json::Value,String>{
+    trusted(&webview)?;
+    let host=app.state::<Host>();
+    let _guard=host.agent_gate.lock().await;
+    agents::run(agent,&app.path().home_dir().map_err(error)?,&action,edit).await
+}
+
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

@@ -1,6 +1,6 @@
 [package]
 name = "lingmiao"
-version = "1.1.0"
+version = "1.2.0"
 description = "Thin desktop client for CloudCLI"
 edition = "2021"
 
@@ -19,3 +19,16 @@ sha2 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dependencies.keyring]
+version = "3.6"
+features = ["apple-native", "windows-native"]
+
+[dependencies.toml_edit]
+version = "0.22"
+
+[dependencies.getrandom]
+version = "0.3"
+
+[dependencies.hmac]
+version = "0.13"

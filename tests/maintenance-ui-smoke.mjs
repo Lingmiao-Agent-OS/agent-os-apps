@@ -50,6 +50,7 @@ try{
             if(!window.__flags.catalogReady)return {status:'waiting',retryAfterMs:1000};
             return {status:'ready',instances:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
           case 'check_connection':return {enterpriseSso:true,ownerReady:true,needsSetup:false,health:running.health};
+          case 'local_agent':return {version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:'',auth:'CLI',path:'/fixture/config',result:'HTTP 401'};
           case 'workspace_settings':return window.__flags.acceptNavigation;
           case 'cloudcli_status':return fixture.mode==='local'
             ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
@@ -143,6 +144,19 @@ try{
   }
   {
     const {page,context,errors}=await open({mode:'fresh'});
+    for(const agent of ['claude','codex']){
+      await page.locator('[data-tab="'+agent+'"]').click();
+      await includes(page,'#agent-executable','/fixture/bin/'+agent);
+      await hidden(page,'[data-agent="remove"]');
+      await page.locator('#agent-model').fill('custom');
+      await page.locator('#agent-key').fill('synthetic-only');
+      await page.locator('[data-agent="save"]').click();
+      await page.locator('#agent-accept').click();
+      await includes(page,'#agent-result','操作完成');
+      assert.equal(await page.locator('#agent-key').inputValue(),'');
+      assert.equal(await page.locator('#agent-model').inputValue(),'custom');
+      assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-only')),false);
+    }
     await page.locator('#tab-connections').click();await visible(page,'#employee-catalog');
     await page.locator('#catalog-help').hover();await visible(page,'#catalog-tip');
     await page.keyboard.press('Escape');await hidden(page,'#catalog-tip');
