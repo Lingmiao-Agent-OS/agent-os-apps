@@ -177,6 +177,25 @@ try{
       assert.equal(await page.locator('#agent-model').inputValue(),'custom');
       assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-only')),false);
     }
+    // Stall both IPC calls, shorten just the UI watchdogs and verify retry.
+    await page.evaluate(()=>{
+      const invoke=window.__TAURI__.core.invoke, later=window.setTimeout.bind(window);
+      window.setTimeout=(fn,ms,...args)=>later(fn,[11000,38000].includes(ms)?50:ms,...args);
+      window.__TAURI__.core.invoke=(cmd,args)=>{
+        if(cmd==='local_agent'&&window.stall===args.action)return new Promise(()=>{});
+        return invoke(cmd,args);
+      };
+    });
+    for(const action of ['inspect','test']){
+      const button=page.locator('[data-agent="'+action+'"]');
+      await page.evaluate(a=>{window.stall=a;},action);
+      await button.click();
+      await includes(page,'#agent-result','超时');
+      assert.equal(await button.isEnabled(),true);
+      await page.evaluate(()=>{window.stall=null;});
+      await button.click();
+      await includes(page,'#agent-result',action==='inspect'?'已刷新':'回复 OK');
+    }
     await page.locator('#tab-connections').click();await visible(page,'#employee-catalog');
     await page.locator('#catalog-help').hover();await visible(page,'#catalog-tip');
     await page.keyboard.press('Escape');await hidden(page,'#catalog-tip');

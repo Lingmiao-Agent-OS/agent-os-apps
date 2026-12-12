@@ -598,3 +598,30 @@ fn require_real_reply() {
     assert!(!check_reply(false, "", "401 secret").unwrap_err().contains("secret"));
     assert!(check_reply(false, "", "Operation not permitted").unwrap_err().contains("权限"));
 }
+
+#[cfg(unix)]
+#[test]
+fn headless_probes_use_selected_model_and_only_final_reply() {
+    fn shell(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script, "fixture"]);
+        cmd
+    }
+    tauri::async_runtime::block_on(async {
+        let claude = shell(r#"test "$1 $2 $3" = "-p --model haiku" && echo OK"#);
+        assert!(probe_model(Agent::Claude, claude).await.is_ok());
+        let codex = shell(r##"
+            test "$1" = exec || exit 1
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -m) test "$2" = gpt-6-luna || exit 1; selected=yes ;;
+                    -o) test "$selected" = yes && echo OK > "$2"; exit $? ;;
+                esac
+                shift
+            done
+            exit 1
+        "##);
+        assert!(probe_model(Agent::Codex, codex).await.is_ok());
+        assert!(probe_model(Agent::Codex, shell("echo OK")).await.is_err());
+    });
+}

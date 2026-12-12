@@ -711,11 +711,15 @@ async function agentAction(action){
     const task=invoke('local_agent',{agent,action,edit});
     const timeout=action==='inspect'?11000:action==='test'?38000:0;
     let timer,data;
+    const started=Date.now(),message=result.textContent;
+    const elapsed=timeout?setInterval(()=>{
+      if(request===agentRequest&&pane===agent)result.textContent=message+' 已等待 '+Math.floor((Date.now()-started)/1000)+' 秒';
+    },1000):null;
     try{
       data=timeout?await Promise.race([task,new Promise((_,reject)=>{
         timer=setTimeout(()=>reject(Error('检测超时，请重试。')),timeout);
       })]):await task;
-    }finally{clearTimeout(timer);}
+    }finally{clearTimeout(timer);clearInterval(elapsed);}
     if(request!==agentRequest||pane!==agent)return;
     if(action==='test'){result.textContent=data.result;return;}
     agentRevision=data.revision;
@@ -772,12 +776,17 @@ async function controlService(serviceId,restart){
       $('currentName').textContent='选择工作区';status('已断开');
     }
     if(state.last==='local'){state.last=null;save();}
+    $('releaseInfo').textContent='';
     result.textContent=found?'已重启，本机运行 '+found.health.version:'服务已停止。';
     if(found&&previous)await connect(previous,false,null,true);
   }catch(error){
     result.textContent=error?.message||String(error);
   }finally{
     await localCheckPromise?.catch(()=>{});
-    await refreshCloudcli().catch(()=>{result.textContent+=' 请重新检查运行状态。';});
+    const current=await refreshCloudcli().catch(()=>{result.textContent+=' 请重新检查运行状态。';});
+    if(current&&!current.running&&previous&&active===previous){
+      clearInterval(poll);active=null;state.last=null;save();
+      $('currentName').textContent='选择工作区';status('已断开');
+    }
   }
 }

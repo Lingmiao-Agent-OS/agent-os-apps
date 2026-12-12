@@ -107,3 +107,39 @@ fn only_exact_listener() {
     assert!(!owns_listener(&s.replace("node", "other"), "123"));
     assert!(!owns_listener(&s.replace("127.0.0.1", "*"), "123"));
 }
+
+#[test]
+fn match_the_running_package_even_after_an_update() {
+    use std::fs::{create_dir_all, write};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let root = home.join("cloudcli");
+    let old = release::package_dir(&root.join("package-old"));
+    let entry = "dist-server/server/modules/cli/cli.js";
+    for file in [entry, "dist/index.html", "dist-server/server/index.js"] {
+        create_dir_all(old.join(file).parent().unwrap()).unwrap();
+        write(old.join(file), "").unwrap();
+    }
+    write(old.join("package.json"), serde_json::json!({
+        "name":"@cloudcli-ai/cloudcli", "version":"1.37.12.1", "bin":{"cloudcli":entry}
+    }).to_string()).unwrap();
+    create_dir_all(home.join(".cloudcli")).unwrap();
+    let set_marker = |path: &Path, pid: i32| {
+        write(home.join(".cloudcli/local-server.json"), serde_json::json!({
+            "pid":pid, "host":"127.0.0.1", "port":3001, "appRoot":path, "updatedAt":"now"
+        }).to_string()).unwrap();
+    };
+    let mut local = Local {
+        url:"http://127.0.0.1:3001/".into(),
+        health:Health {status:"ok".into(), install_mode:"npm".into(), version:Some("1.37.12.1".into()), runtime:None},
+    };
+    set_marker(&old, 42);
+    assert!(identity(home, &root, &local).is_some());
+    set_marker(&old, -1);
+    assert!(identity(home, &root, &local).is_none());
+    set_marker(home, 42);
+    assert!(identity(home, &root, &local).is_none());
+    set_marker(&old, 42);
+    local.health.version = Some("1.37.12.5".into());
+    assert!(identity(home, &root, &local).is_none());
+}

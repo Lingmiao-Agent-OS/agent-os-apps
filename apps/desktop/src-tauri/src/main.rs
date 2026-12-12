@@ -667,10 +667,10 @@ async fn lifecycle(app: &AppHandle, control: Option<(String, bool)>) -> Result<O
         }
         if let Ok(health) = probe(&target).await {
             let local = Local { url: target.to_string(), health };
-            if control.is_some() && (local.health.version != expected_version || service::identity(&home, &root, &local).is_none()) {
-                continue;
+            if control.is_none() || (local.health.version == expected_version
+                && service::identity(&home, &root, &local).is_some()) {
+                return Ok(Some(local));
             }
-            return Ok(Some(local));
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
