@@ -213,3 +213,4 @@ h2 { font-size: 15px; line-height: 1.45; }
 #agent-confirm { width:min(420px,90vw); padding:20px; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:14px; box-shadow:0 12px 40px #02061735; }
 #agent-confirm::backdrop { background:#02061780; }
 #agent-confirm .actions { justify-content:flex-end; }
+.service-actions { flex-wrap:wrap; gap:8px; }

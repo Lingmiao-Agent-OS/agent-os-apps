@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agents;
+mod service;
 mod managed;
 mod connection;
 mod catalog;
@@ -611,6 +612,37 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
         return Ok(found);
     }
 
+    launch(&app, &root).await
+}
+
+#[tauri::command]
+async fn control_local(webview: Webview, app: AppHandle, restart: bool, version: String) -> Result<Option<Local>, String> {
+    trusted(&webview)?;
+    let root = install_root(&app)?;
+    let lock = |name: &str| -> Result<std::fs::File,String> {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(root.join(name)).map_err(error)?;
+        file.try_lock().map_err(|_| "正在安装或操作服务，请稍后再试")?;
+        Ok(file)
+    };
+    let _start = lock("start.lock")?;
+    let _install = lock("install.lock")?;
+    let home = app.path().home_dir().map_err(error)?;
+    if restart {
+        if std::env::var_os("CLOUDCLI_BIN").is_some() { return Err("请先取消外部启动路径覆盖".into()); }
+        release::installed(&root)?.ok_or("请先安装托管版本")?.entry(&root)?;
+        release::node_command(&home).await?;
+    }
+    let current = discover_impl(&app).await.ok_or("未发现服务，请刷新")?;
+    if current.url != "http://127.0.0.1:3001/" || current.health.version.as_deref()!=Some(version.as_str()) {
+        return Err("服务已变化或不属于本机托管地址，请刷新".into());
+    }
+    service::stop(&root,&home,&version).await?;
+    if !restart { return Ok(None); }
+    launch(&app,&root).await.map(Some).map_err(|e| format!("旧服务已停止，启动失败：{e}"))
+}
+
+async fn launch(app: &AppHandle, root: &Path) -> Result<Local,String> {
     let socket = std::net::TcpListener::bind(("127.0.0.1", 3001))
         .map_err(|_| "3001 端口已被占用，且不是已识别的 CloudCLI；请手动启动或连接".to_string())?;
     let home = app.path().home_dir().map_err(error)?;
@@ -650,13 +682,22 @@ async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> 
 async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:String,edit:Option<agents::Edit>)->Result<serde_json::Value,String>{
     trusted(&webview)?;
     let host=app.state::<Host>();
-    let _guard=host.agent_gate.lock().await;
-    agents::run(agent,&app.path().home_dir().map_err(error)?,&action,edit).await
+    let _guard=host.agent_gate.try_lock().map_err(|_|"本机工具正在执行其他操作，请稍后重试")?;
+    let home=app.path().home_dir().map_err(error)?;
+    let task=agents::run(agent,&home,&action,edit);
+    match action.as_str() {
+        "inspect" | "test" => {
+            let seconds=if action=="test" { 30 } else { 10 };
+            tokio::time::timeout(Duration::from_secs(seconds),task).await
+                .map_err(|_|format!("检测超过 {seconds} 秒，请检查网络和工具配置后重试"))?
+        }
+        _=>task.await,
+    }
 }
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

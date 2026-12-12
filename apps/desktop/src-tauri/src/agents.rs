@@ -330,7 +330,9 @@ async fn execute(mut command: Command, home: &Path, seconds: u64) -> Result<Stri
 }
 async fn agent_command(path: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(path);
-    if let Ok(node) = release::node_command(home).await {
+    if let Ok(Ok(node)) =
+        tokio::time::timeout(Duration::from_secs(3), release::node_command(home)).await
+    {
         cmd.envs(node.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
     }
     cmd
@@ -408,6 +410,48 @@ async fn package(agent: Agent, home: &Path, action: &str) -> Result<(), String> 
     execute(npm, home, 300).await?;
     Ok(())
 }
+async fn probe_model(agent: Agent, mut cmd: Command) -> Result<&'static str, String> {
+    let dir = tempfile::tempdir().map_err(|_| "无法创建检测目录")?;
+    let model = match agent {
+        Agent::Claude => {
+            cmd.args([
+                "-p",
+                "--model",
+                "haiku",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+            ]);
+            "Haiku"
+        }
+        Agent::Codex => {
+            cmd.args([
+                "exec",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--color",
+                "never",
+                "-m",
+                "gpt-6.2-luna",
+            ]);
+            "gpt-6.2-luna"
+        }
+    };
+    cmd.arg("Reply with exactly OK. Do not use tools or read files.");
+    let answer = execute(cmd, dir.path(), 25)
+        .await
+        .map_err(|e| format!("{model} 调用失败，{e}。请确认登录、密钥及模型权限。"))?;
+    if answer.trim() != "OK" {
+        return Err(format!("{model} 未返回预期的 OK，请检查模型配置。"));
+    }
+    Ok(model)
+}
+
 pub async fn run(
     agent: Agent,
     home: &Path,
@@ -418,38 +462,13 @@ pub async fn run(
     if matches!(action, "install" | "update" | "remove" | "repair") {
         package(agent, home, action).await?
     }
-    let mut status = config(agent, &file, action, edit.as_ref())?;
     if action == "test" {
-        let raw = status["endpoint"].as_str().unwrap_or("");
-        let base = if raw.is_empty() {
-            if agent == Agent::Claude {
-                "https://api.anthropic.com"
-            } else {
-                "https://api.openai.com/v1"
-            }
-        } else {
-            raw
-        };
-        let suffix = if agent == Agent::Claude && !base.trim_end_matches('/').ends_with("/v1") {
-            "/v1/models"
-        } else {
-            "/models"
-        };
-        let url = endpoint_url(&format!("{}{suffix}", base.trim_end_matches('/')))?;
-        let response = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|_| "无法初始化连接")?
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| "连接失败，请检查地址、网络和证书")?;
-        status["result"] = json!(format!(
-            "服务响应 HTTP {}，仅测试网络连通性，未发送密钥。",
-            response.status().as_u16()
-        ));
+        let path = find(agent, home).ok_or("请先安装本机工具")?;
+        let cmd = agent_command(&path, home).await;
+        let model = probe_model(agent, cmd).await?;
+        return Ok(json!({"result":format!("{model} 已返回 OK，模型调用成功。")}));
     }
+    let mut status = config(agent, &file, action, edit.as_ref())?;
     let path = find(agent, home);
     status["executable"] = json!(path);
     status["managed"] = json!(path
@@ -466,7 +485,7 @@ pub async fn run(
     if let Some(path) = path {
         let mut cmd = agent_command(&path, home).await;
         cmd.arg("--version");
-        status["version"] = json!(execute(cmd, home, 8)
+        status["version"] = json!(execute(cmd, home, 5)
             .await
             .ok()
             .and_then(|s| s
@@ -563,4 +582,31 @@ mod tests {
         assert!(fields(Agent::Codex, "malformed =", None).is_err());
         assert!(fields(Agent::Claude, "[]", None).is_err());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn probes_require_a_successful_noninteractive_model_reply() {
+    tauri::async_runtime::block_on(async {
+        let mock = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script, "fake"]);
+            cmd
+        };
+        assert!(probe_model(
+            Agent::Claude,
+            mock(r#"[ "$1 $2 $3" = "-p --model haiku" ] && echo OK"#)
+        )
+        .await
+        .is_ok());
+        assert!(probe_model(
+            Agent::Codex,
+            mock(r#"[ "$1 $8 $9" = "exec -m gpt-6.2-luna" ] && echo OK"#)
+        )
+        .await
+        .is_ok());
+        for script in ["echo OK; exit 1", "echo 'HTTP 401'", "exit 0"] {
+            assert!(probe_model(Agent::Codex, mock(script)).await.is_err());
+        }
+    });
 }

@@ -46,12 +46,15 @@
         <div id="agent-auth"></div>
       </div>
       <div class="row actions">
-        <button data-agent="inspect">重新检测</button>
+        <button data-agent="inspect">刷新安装信息</button>
+        <button data-agent="test" class="primary" hidden>检测模型连接</button>
         <button data-agent="install" hidden>安装</button>
         <button data-agent="update" hidden>更新</button>
         <button data-agent="repair" hidden>重新安装</button>
         <button data-agent="remove" hidden>卸载</button>
       </div>
+      <p id="probe-note" class="detail"></p>
+      <p class="detail" role="status" id="agent-result"></p>
       <div id="agent-form" hidden>
         <h3>用户配置</h3>
         <p class="detail" id="agent-path"></p>
@@ -63,11 +66,11 @@
         <p class="detail" id="agent-note"></p>
         <div class="row actions">
           <button class="primary" data-agent="save">备份并保存</button>
-          <button data-agent="test">测试已保存地址</button>
+
           <button data-agent="restore">恢复上次备份</button>
         </div>
       </div>
-      <p class="detail" role="status" id="agent-result"></p>
+
     </section>
     <section class="card" id="preferences" data-pane="general" hidden>
       <h2 id="appearance-heading">外观</h2>
@@ -105,6 +108,13 @@
       </div>
       <p class="service-note">CloudCLI 在后台独立运行，退出灵妙后仍可连接。</p>
       <p id="activation-info" class="detail" role="status"></p>
+      <div class="row actions service-actions">
+        <button id="discover">发现本机服务</button><button id="start" class="primary">启动本机</button>
+        <button id="restart-service" hidden>重启服务</button>
+        <button id="stop-service" hidden>停止服务</button>
+        <button id="installRelease" class="primary" hidden>安装 CloudCLI</button>
+      </div>
+      <p class="detail" role="status" id="service-result"></p>
       <p id="releaseInfo" role="status" class="detail"></p>
       <section id="install-progress" class="install-progress" aria-label="安装进度" hidden>
         <div class="row"><strong id="install-phase" role="status"></strong><span id="install-elapsed" class="muted"></span></div>
@@ -112,10 +122,6 @@
         <p id="install-detail" class="detail"></p>
         <details><summary>实时安装活动</summary><pre id="install-log"></pre></details>
       </section>
-      <div class="row actions service-actions">
-        <button id="discover">发现本机服务</button><button id="start" class="primary">启动本机</button>
-        <button id="installRelease" class="primary" hidden>安装 CloudCLI</button>
-      </div>
     </section>
     <section class="card" data-pane="maintenance" id="instance-dependencies">
       <div class="row card-heading"><h2>当前实例的开发依赖</h2><span id="instance-scope" class="scope-tag">尚未连接</span></div>
