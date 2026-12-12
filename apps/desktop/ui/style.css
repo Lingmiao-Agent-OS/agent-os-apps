@@ -214,3 +214,8 @@ h2 { font-size: 15px; line-height: 1.45; }
 #agent-confirm::backdrop { background:#02061780; }
 #agent-confirm .actions { justify-content:flex-end; }
 .service-actions { flex-wrap:wrap; gap:8px; }
+
+#codex-modes h4 { margin:16px 0 6px; }
+#codex-modes .actions { margin-top:0; }
+#codex-modes button[aria-pressed=true] { color:var(--accent); background:var(--wash); border-color:var(--selected); }
+#codex-current { color:var(--muted); font-size:12px; }
