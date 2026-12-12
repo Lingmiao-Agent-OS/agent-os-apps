@@ -1,5 +1,5 @@
-//! Stable platform-specific desktop release discovery and verified download.
-use serde::Serialize;
+//! Channel-specific desktop release discovery and verified download.
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::{Path, PathBuf}, time::Duration};
@@ -32,33 +32,77 @@ impl Platform {
         }
     }
 }
-fn version_key(value:&str) -> Option<[u64;3]> {
-    let fields:Vec<_>=value.split('.').collect();
-    if fields.len()!=3 { return None; }
-    let mut out=[0;3];
-    for (i,v) in fields.into_iter().enumerate() {
-        if v.is_empty() || !v.bytes().all(|b|b.is_ascii_digit()) || (v.len()>1 && v.starts_with('0')) {return None;}
-        out[i]=v.parse().ok()?;
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel { Stable, Preview }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage { Beta(u32), Rc(u32), Stable }
+type Version = ([u64; 3], Stage);
+
+fn version_key(value: &str) -> Option<Version> {
+    let (base, stage) = match value.split_once('-') {
+        None => (value, Stage::Stable),
+        Some((base, suffix)) => {
+            let (kind, n) = suffix.split_once('.')?;
+            if n.starts_with('0') || n.len() > 9 || !n.bytes().all(|b|b.is_ascii_digit()) {
+                return None;
+            }
+            let index = n.parse().ok()?;
+            (base, match kind {
+                "beta" => Stage::Beta(index),
+                "rc" => Stage::Rc(index),
+                _ => return None,
+            })
+        }
+    };
+    let mut parts = base.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        if (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b|b.is_ascii_digit()) {
+            return None;
+        }
+        *number = part.parse().ok()?;
     }
-    Some(out)
+    if parts.next().is_some() { return None; }
+    Some((numbers, stage))
 }
+
+// Returning from a preview to the current stable build is the only permitted downgrade.
+fn transition(current: &str, target: &str, channel: Channel) -> Result<(bool, bool), String> {
+    let from = version_key(current).ok_or("当前灵妙版本格式无效")?;
+    let to = version_key(target).ok_or("发布版本格式无效")?;
+    if (to.1 == Stage::Stable) != (channel == Channel::Stable) {
+        return Err("版本与发行渠道不一致".into());
+    }
+    let rollback = from.1 != Stage::Stable && channel == Channel::Stable && to < from;
+    Ok((to > from || rollback, rollback))
+}
+
 #[derive(Debug)]
-struct Artifact { version:String, name:String, url:String, sha256:String, size:u64 }
-fn select(releases:&Value, platform:Platform) -> Result<Option<Artifact>,String> {
-    let rows=releases.as_array().filter(|v|v.len()<=100).ok_or("正式版列表格式无效")?;
-    let mut best:Option<([u64;3],&str,&Value)>=None;
+struct Artifact {
+    version: String, name: String, url: String, sha256: String, size: u64,
+    published_at: Option<String>, release_notes: Option<String>,
+}
+fn select(releases: &Value, platform: Platform, channel: Channel) -> Result<Option<Artifact>, String> {
+    let rows = releases.as_array().filter(|v|v.len()<=100).ok_or("版本列表格式无效")?;
+    let preview = channel == Channel::Preview;
+    let mut best: Option<(Version, &str, &Value)> = None;
+    let mut seen = std::collections::BTreeSet::new();
     for row in rows {
-        if row["draft"]!=false || row["prerelease"]!=false {continue;}
-        let Some(tag)=row["tag_name"].as_str() else {continue;};
-        let Some(version)=tag.strip_prefix('v').and_then(|s|s.strip_suffix(platform.suffix())) else {continue;};
-        let Some(key)=version_key(version) else {continue;};
-        if best.as_ref().is_some_and(|(k,_,_)|*k==key) {return Err("正式版本标签重复".into());}
-        if best.as_ref().is_none_or(|(k,_,_)|key>*k) { best=Some((key,version,row)); }
+        if row["draft"] != false || row["prerelease"] != preview {continue;}
+        let Some(tag) = row["tag_name"].as_str() else {continue;};
+        let Some(version) = tag.strip_prefix('v').and_then(|s|s.strip_suffix(platform.suffix())) else {continue;};
+        let Some(key) = version_key(version) else {continue;};
+        if (key.1 != Stage::Stable) != preview {continue;}
+        if !seen.insert(key) {return Err("版本标签重复".into());}
+        if best.as_ref().is_none_or(|(k,_,_)|key>*k) {best=Some((key,version,row));}
     }
     let Some((_,version,row))=best else {return Ok(None);};
-    let assets=row["assets"].as_array().ok_or("正式版本缺少安装包")?;
+    let assets=row["assets"].as_array().ok_or("发布版本缺少安装包")?;
     let matches:Vec<_>=assets.iter().filter(|a|a["name"].as_str().is_some_and(|n|platform.matches(version,n))).collect();
-    if matches.len()!=1 {return Err("正式版本安装包缺失或不唯一".into());}
+    if matches.len()!=1 {return Err("发布版本安装包缺失或不唯一".into());}
     let a=matches[0];
     let name=a["name"].as_str().unwrap_or_default();
     let tag=row["tag_name"].as_str().unwrap_or_default();
@@ -66,8 +110,11 @@ fn select(releases:&Value, platform:Platform) -> Result<Option<Artifact>,String>
     let hash=a["digest"].as_str().and_then(|v|v.strip_prefix("sha256:"))
         .filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit())).ok_or("安装包缺少发布 SHA-256")?;
     let size=a["size"].as_u64().filter(|v|*v>0&&*v<=MAX_BYTES).ok_or("安装包大小无效")?;
-    if a["state"]!="uploaded" || a["browser_download_url"]!=url {return Err("正式安装包来源不符合发布契约".into());}
-    Ok(Some(Artifact{version:version.into(),name:name.into(),url,sha256:hash.to_ascii_lowercase(),size}))
+    if a["state"]!="uploaded" || a["browser_download_url"]!=url {return Err("安装包来源不符合发布契约".into());}
+    Ok(Some(Artifact{version:version.into(),name:name.into(),url,sha256:hash.to_ascii_lowercase(),size,
+        published_at:row["published_at"].as_str().map(str::to_owned),
+        release_notes:row["body"].as_str().map(|s|s.chars().take(4096).collect()),
+    }))
 }
 fn client(download:bool) -> Result<reqwest::Client,String> {
     let policy=if download {
@@ -86,33 +133,63 @@ fn trusted_redirect(u:&Url)->bool {
         && u.password().is_none() && u.fragment().is_none()
         && matches!(u.host_str(),Some("release-assets.githubusercontent.com"|"objects.githubusercontent.com"|"github-releases.githubusercontent.com"))
 }
-async fn latest(platform:Platform)->Result<Option<Artifact>,String> {
+async fn latest(platform:Platform,channel:Channel)->Result<Option<Artifact>,String> {
     let mut response=client(false)?.get(API).header("Accept","application/vnd.github+json")
-        .header("Cache-Control","no-cache").send().await.map_err(|_|"无法访问灵妙正式发布源，请检查网络")?;
-    if !response.status().is_success(){return Err(format!("正式版本查询返回 HTTP {}",response.status().as_u16()));}
+        .header("Cache-Control","no-cache").send().await.map_err(|_|"无法访问灵妙发布源，请检查网络")?;
+    if !response.status().is_success(){return Err(format!("发布版本查询返回 HTTP {}",response.status().as_u16()));}
     let mut data=Vec::new();
-    while let Some(chunk)=response.chunk().await.map_err(|_|"正式版本列表读取失败")? {
-        if data.len()+chunk.len()>4*1024*1024 {return Err("正式版本列表过大".into());}
+    while let Some(chunk)=response.chunk().await.map_err(|_|"发布版本列表读取失败")? {
+        if data.len()+chunk.len()>4*1024*1024 {return Err("发布版本列表过大".into());}
         data.extend_from_slice(&chunk);
     }
-    select(&serde_json::from_slice(&data).map_err(|_|"正式版本列表解析失败")?,platform)
+    select(&serde_json::from_slice(&data).map_err(|_|"发布版本列表解析失败")?,platform,channel)
 }
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct UpdateStatus {
     current_version:String, platform:String, latest_version:Option<String>,
-    available:bool, supported:bool, size:Option<u64>,
+    available:bool, supported:bool, size:Option<u64>, downgrade:bool,
+    published_at:Option<String>, release_notes:Option<String>, sha256:Option<String>,
 }
-pub async fn check(current:&str)->Result<UpdateStatus,String> {
-    let key=version_key(current).ok_or("当前灵妙版本格式无效")?;
-    let Some(platform)=Platform::current() else {return Ok(UpdateStatus{
-        current_version:current.into(),platform:"当前平台".into(),latest_version:None,
-        available:false,supported:false,size:None
-    });};
-    let candidate=latest(platform).await?;
-    let available=candidate.as_ref().and_then(|a|version_key(&a.version)).is_some_and(|v|v>key);
-    Ok(UpdateStatus{current_version:current.into(),platform:platform.label().into(),
-        latest_version:candidate.as_ref().map(|a|a.version.clone()),available,supported:true,size:candidate.map(|a|a.size)})
+pub async fn check(current:&str,channel:Channel)->Result<UpdateStatus,String> {
+    let mut status = UpdateStatus {
+        current_version:current.into(), platform:"当前平台".into(), latest_version:None,
+        available:false, supported:false, size:None, downgrade:false,
+        published_at:None, release_notes:None, sha256:None,
+    };
+    let Some(platform) = Platform::current() else {return Ok(status);};
+    status.platform = platform.label().into();
+    status.supported = true;
+    if let Some(a) = latest(platform,channel).await? {
+        (status.available,status.downgrade) = transition(current,&a.version,channel)?;
+        status.latest_version = Some(a.version);
+        status.size = Some(a.size);
+        status.published_at = a.published_at;
+        status.release_notes = a.release_notes;
+        status.sha256 = Some(a.sha256);
+    }
+    Ok(status)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+pub struct Selection {
+    pub version: String,
+    channel: Channel,
+    sha256: String,
+    downgrade_from: Option<String>,
+}
+impl Selection {
+    fn validate(&self, current:&str, a:&Artifact)->Result<(),String> {
+        let (available, downgrade) = transition(current,&a.version,self.channel)?;
+        if !available || a.version != self.version || a.sha256 != self.sha256 {
+            return Err("版本或安装包已变化，请重新检查".into());
+        }
+        if self.downgrade_from.as_deref() != downgrade.then_some(current) {
+            return Err("请重新确认回退版本".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -157,18 +234,15 @@ fn verify_payload(received:u64,expected_size:u64,sha:Sha256,expected_hash:&str)-
     Ok(())
 }
 
-pub async fn download(root:&Path,current:&str,expected:&str,report:impl Fn(&'static str,u64,Option<u64>))->Result<PathBuf,String>{
-    let platform=Platform::current().ok_or("当前平台暂无桌面正式安装包")?;
-    let key=version_key(current).ok_or("当前灵妙版本格式无效")?;
-    let a=latest(platform).await?.ok_or("未找到正式安装包")?;
-    if a.version!=expected || version_key(&a.version).is_none_or(|v|v<=key) {
-        return Err("正式版本已变化或不高于当前版本，请重新检查".into());
-    }
+pub async fn download(root:&Path,current:&str,selection:&Selection,report:impl Fn(&'static str,u64,Option<u64>))->Result<PathBuf,String>{
+    let platform=Platform::current().ok_or("当前平台暂无桌面安装包")?;
+    let a=latest(platform,selection.channel).await?.ok_or("当前渠道未找到安装包")?;
+    selection.validate(current,&a)?;
     if !root.is_dir(){return Err("系统下载目录不可用".into());}
     let target=root.join(&a.name);
     if target.exists(){return Err("下载目录已有同名安装包，请先核对或移走原文件；不会覆盖".into());}
     let mut temp=tempfile::Builder::new().prefix(".lingmiao-update-").tempfile_in(root).map_err(|_|"无法创建下载临时文件")?;
-    let mut response=client(true)?.get(&a.url).header("Accept-Encoding","identity").send().await.map_err(|_|"无法下载正式安装包")?;
+    let mut response=client(true)?.get(&a.url).header("Accept-Encoding","identity").send().await.map_err(|_|"无法下载安装包")?;
     if !response.status().is_success(){return Err(format!("安装包下载返回 HTTP {}",response.status().as_u16()));}
     if response.content_length().is_some_and(|n|n!=a.size){return Err("安装包长度与发布记录不符".into());}
     let mut received=0u64;let mut sha=Sha256::new();
@@ -210,10 +284,52 @@ mod tests {
         let mut draft=release("10.0.0",Platform::MacArm64);draft["draft"]=json!(true);
         let rows=json!([release("1.2.0",Platform::MacArm64),release("1.10.0",Platform::MacArm64),
             release("2.0.0",Platform::WindowsX64),preview,draft]);
-        assert_eq!(select(&rows,Platform::MacArm64).unwrap().unwrap().version,"1.10.0");
-        assert_eq!(select(&rows,Platform::WindowsX64).unwrap().unwrap().version,"2.0.0");
-        assert!(select(&json!([release("1.0.0",Platform::WindowsX64)]),Platform::MacArm64).unwrap().is_none());
+        assert_eq!(select(&rows,Platform::MacArm64,Channel::Stable).unwrap().unwrap().version,"1.10.0");
+        assert_eq!(select(&rows,Platform::WindowsX64,Channel::Stable).unwrap().unwrap().version,"2.0.0");
+        assert!(select(&json!([release("1.0.0",Platform::WindowsX64)]),Platform::MacArm64,Channel::Stable).unwrap().is_none());
     }
+    #[test]
+    fn preview_is_opt_in_and_platform_specific() {
+        let p = Platform::MacArm64;
+        let preview = |version, platform| {
+            let mut row = release(version, platform);
+            row["prerelease"] = json!(true);
+            row["published_at"] = json!("2026-12-12T00:00:00Z");
+            row["body"] = json!("修复更新页");
+            row
+        };
+        let mut draft = preview("2.0.0-rc.1",p);
+        draft["draft"] = json!(true);
+        let rows = json!([preview("1.2.4-rc.2",p),preview("1.2.4-rc.10",p),
+            preview("1.2.4-beta.99",p),release("1.2.3",p),draft,
+            release("9.0.0-rc.1",p),preview("9.0.0",p),preview("9.0.0-rc.1",Platform::WindowsX64)]);
+        let a = select(&rows,p,Channel::Preview).unwrap().unwrap();
+        assert_eq!(a.version,"1.2.4-rc.10");
+        assert_eq!(a.release_notes.as_deref(),Some("修复更新页"));
+        assert_eq!(select(&rows,p,Channel::Stable).unwrap().unwrap().version,"1.2.3");
+        assert!(select(&json!([release("1.2.3",p)]),p,Channel::Preview).unwrap().is_none());
+        assert_eq!(transition("1.2.4-rc.10","1.2.4",Channel::Stable).unwrap(),(true,false));
+        assert_eq!(transition("1.2.4","1.2.4-rc.10",Channel::Preview).unwrap(),(false,false));
+        for bad in ["1.2.4-rc.01","1.2.4-beta.0","1.2.4-rc.1+test","1.2.4-alpha.1"] {
+            assert!(version_key(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn rollback_is_pinned_and_requires_separate_consent() {
+        let p = Platform::WindowsX64;
+        let a = select(&json!([release("1.2.3",p)]),p,Channel::Stable).unwrap().unwrap();
+        let mut request = Selection {version:a.version.clone(),channel:Channel::Stable,
+            sha256:a.sha256.clone(),downgrade_from:None};
+        assert!(request.validate("1.2.4-rc.1",&a).is_err());
+        request.downgrade_from = Some("1.2.4-rc.1".into());
+        assert!(request.validate("1.2.4-rc.1",&a).is_ok());
+        assert!(request.validate("1.2.4-rc.2",&a).is_err());
+        assert!(request.validate("1.2.4",&a).is_err());
+        request.sha256 = "b".repeat(64);
+        assert!(request.validate("1.2.4-rc.1",&a).is_err());
+    }
+
     #[test]
     fn rejects_untrusted_asset_and_metadata(){
         let original=release("1.2.3",Platform::MacArm64);
@@ -221,9 +337,9 @@ mod tests {
             ("digest",json!("sha256:bad")),("size",json!(MAX_BYTES+1)),("state",json!("new")),
             ("name",json!("../lingmiao.dmg"))] {
             let mut row=original.clone();row["assets"][0][field]=value;
-            assert!(select(&json!([row]),Platform::MacArm64).is_err(),"{field}");
+            assert!(select(&json!([row]),Platform::MacArm64,Channel::Stable).is_err(),"{field}");
         }
-        assert!(select(&json!([original.clone(),original]),Platform::MacArm64).is_err());
+        assert!(select(&json!([original.clone(),original]),Platform::MacArm64,Channel::Stable).is_err());
         for v in ["1.2.3-beta","1.2.3.4","01.2.3","../1.2.3","1.2","+1.2.3"] {assert!(version_key(v).is_none());}
     }
     #[test]

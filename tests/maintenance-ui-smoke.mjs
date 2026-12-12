@@ -33,7 +33,8 @@ try{
       const remote={id:'team',name:'远程团队',url:'https://team.example.test/'};
       const local={id:'local',name:'本地 CloudCLI',url:'http://127.0.0.1:3001/'};
       const saved=fixture.mode==='remote'?remote:fixture.mode==='local'?local:null;
-      localStorage.setItem('lingmiao.shell.connections.v1',JSON.stringify({items:saved?[saved]:[],last:saved?.id??null,theme:'light',autoCheck:true}));
+      // Seed once. A reload must keep the user's confirmed channel.
+      if(!localStorage.getItem('lingmiao.shell.connections.v1'))localStorage.setItem('lingmiao.shell.connections.v1',JSON.stringify({items:saved?[saved]:[],last:saved?.id??null,theme:'light',autoCheck:true}));
       window.__calls=[];window.__gates={};window.__flags={installed:false,installing:false,downloading:false,acceptNavigation:false};
       const gate=name=>new Promise(resolve=>{window.__gates[name]=resolve;});
       const running={url:local.url,health:{status:'ok',version:'1.37.9.1',installMode:'npm'}};
@@ -60,12 +61,24 @@ try{
             return {mode,customEndpoint:'https://example.test/v1',customKey:true,version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:mode==='custom'?'https://example.test/v1':'',auth:mode==='official'?'官方 OpenAI · ChatGPT 已登录':'自定义供应商 lingmiao · API Key 已配置',path:'/fixture/config',result:'HTTP 401'};
           case 'workspace_settings':return window.__flags.acceptNavigation;
           case 'cloudcli_status':return fixture.mode==='local'
-            ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
+            ?{installedVersion:fixture.rollback?'1.37.12.6-rc.1':window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
             :{installedVersion:null,externalDetected:false,externalVersion:null,running:null,runtime:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
-          case 'cloudcli_latest':return {version:'1.37.12.1'};
+          case 'distribution_account':
+            if(args.action==='start')return {userCode:'TEST-0001',retryAfterMs:25};
+            if(args.action==='logout')return;
+            return {licenses:[{name:'试用团队',tenant:'demo',channels:['stable','preview'],status:'active',device:args.action==='activate'?'我的电脑':null,expires:2100000000}]};
+          case 'cloudcli_latest':return {version:args.channel==='preview'?'1.37.12.6-rc.2':'1.37.12.1',
+            releaseId:'a'.repeat(64),publishedAt:'2026-12-11T05:00:00Z',releaseNotes:'修复工作台切换'};
           case 'desktop_update_check':
             if(fixture.mode==='remote'){await gate('check');throw Error('fixture release network unavailable');}
-            return {currentVersion:'1.0.0',latestVersion:'1.1.0',available:true,supported:true,platform:'macOS ARM64',size:6291456};
+            if(fixture.rollback){
+              const preview=args.channel==='preview';
+              return {currentVersion:'1.2.4-rc.1',latestVersion:preview?'1.2.4-rc.10':'1.2.3',
+                available:true,downgrade:!preview,supported:true,platform:'macOS ARM64',size:6291456,
+                publishedAt:'2026-12-12T00:00:00Z',releaseNotes:'新增渠道选择 <b>仅文本</b>',sha256:'a'.repeat(64)};
+            }
+            if(args.channel==='preview')return {currentVersion:'1.0.0',latestVersion:null,available:false,supported:true,platform:'Windows x64'};
+            return {currentVersion:'1.0.0',latestVersion:'1.1.0',available:true,supported:true,platform:'macOS ARM64',size:6291456,sha256:'a'.repeat(64)};
           case 'cloudcli_install_progress':return window.__flags.installing
             ?{version:'1.37.12.1',phase:'downloading',running:true,startedAt:Date.now()-1000,updatedAt:Date.now(),receivedBytes:20,totalBytes:100,activity:[]}:null;
           case 'cloudcli_install':
@@ -85,6 +98,62 @@ try{
   const hidden=async(page,selector)=>{await page.locator(selector).waitFor({state:'hidden',timeout:10000});};
   const includes=async(page,selector,content)=>{await page.waitForFunction(({selector,content})=>document.querySelector(selector)?.textContent.includes(content),{selector,content});};
   {
+    const {page,context,errors}=await open({mode:'local',rollback:true},{width:880,height:790});
+    await hidden(page,'#panel');await page.locator('#settings').click();
+    const select=page.locator('#app-channel');
+    await includes(page,'#app-release','低于当前预览版');
+    assert.equal(await select.inputValue(),'stable');
+    await page.locator('#app-download').click();await includes(page,'#update-warning','1.2.4-rc.1');
+    await page.locator('#update-confirm button[value=cancel]').click();
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='desktop_update_download')),false);
+    await select.selectOption('preview');await page.keyboard.press('Escape');await hidden(page,'#update-confirm');
+    assert.equal(await select.inputValue(),'stable');
+    await select.selectOption('preview');await page.locator('#update-accept').click();
+    await includes(page,'#app-release','1.2.4-rc.10');
+    await includes(page,'#app-published','2026');
+    await page.locator('#app-metadata summary').click();
+    await includes(page,'#app-notes','<b>仅文本</b>');
+    assert.equal(await page.locator('#app-notes b').count(),0);
+    await page.locator('#app-channel').scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(out,'preview-channel.png')});
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('lingmiao.shell.connections.v1')).appChannel),'preview');
+    await page.reload();await hidden(page,'#panel');await page.locator('#settings').click();
+    await includes(page,'#app-release','1.2.4-rc.10');
+    assert.equal(await select.inputValue(),'preview');
+    await select.selectOption('stable');await page.locator('#update-accept').click();
+    await includes(page,'#app-release','低于当前预览版');
+    await page.locator('#app-download').click();await page.locator('#update-accept').click();
+    await page.waitForFunction(()=>typeof window.__gates.download==='function');
+    assert.deepEqual(await page.evaluate(()=>window.__calls.find(x=>x.cmd==='desktop_update_download').args.selection),
+      {version:'1.2.3',channel:'stable',downgradeFrom:'1.2.4-rc.1',sha256:'a'.repeat(64)});
+    assert.equal(await select.isDisabled(),true);
+    await page.evaluate(()=>window.__gates.download());
+    await page.locator('#delivery-login').click();await page.locator('#delivery-serial').fill('synthetic-serial');
+    await page.locator('#delivery-activate').click();
+    await includes(page,'#releaseInfo','低于当前安装版本');
+    await page.locator('#delivery-channel').selectOption('preview');await page.locator('#update-accept').click();
+    await includes(page,'#releaseInfo','1.37.12.6-rc.2');
+    await includes(page,'#workbench-notes','修复工作台切换');
+    await page.locator('#workbench-metadata summary').click();
+    await page.locator('#delivery-channel').scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(out,'workbench-channel.png')});
+    assert.equal(await select.inputValue(),'stable');
+    await page.locator('#delivery-channel').selectOption('stable');await page.locator('#update-accept').click();
+    await includes(page,'#releaseInfo','低于当前安装版本');
+    await page.locator('#installRelease').click();await includes(page,'#update-warning','1.37.12.6-rc.1');
+    await page.screenshot({path:path.join(out,'return-to-stable.png')});
+    await page.locator('#update-confirm button[value=cancel]').click();
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='cloudcli_install')),false);
+    await page.locator('#installRelease').click();await page.locator('#update-accept').click();
+    await page.waitForFunction(()=>typeof window.__gates.install==='function');
+    assert.deepEqual(await page.evaluate(()=>window.__calls.find(x=>x.cmd==='cloudcli_install').args.selection),
+      {version:'1.37.12.1',channel:'stable',tenant:'demo',releaseId:'a'.repeat(64),downgradeFrom:'1.37.12.6-rc.1'});
+    await page.evaluate(()=>window.__gates.install());
+    assert.deepEqual(errors,[]);
+    report.push('independent channel choices, plain release notes, persisted opt-in and two explicit return paths');
+    await context.close();
+  }
+  {
     const {page,context,errors}=await open({mode:'fresh'});
     await includes(page,'#runtime-status','未检测到');
     await visible(page,'#tab-maintenance');
@@ -94,6 +163,8 @@ try{
     await page.locator('#tab-maintenance').click();await visible(page,'#runtime-card');
     assert.equal(await page.locator('#installRelease').isDisabled(),true);
     await page.screenshot({path:path.join(out,'first-launch.png'),fullPage:true});
+    await page.locator('#app-channel').selectOption('preview');await page.locator('#update-accept').click();
+    await includes(page,'#app-release','暂无预览版');await hidden(page,'#app-download');await hidden(page,'#app-metadata');
     assert.deepEqual(errors,[]);
     report.push('fresh startup, missing local runtime and connection tab');
     await context.close();
@@ -126,7 +197,13 @@ try{
   {
     const {page,context,errors}=await open({mode:'local'});
     await hidden(page,'#panel');await page.locator('#settings').click();
+    await hidden(page,'#installRelease');
+    await page.locator('#delivery-login').click();
+    await page.locator('#delivery-serial').fill('synthetic-serial');
+    await page.locator('#delivery-activate').click();
     await visible(page,'#installRelease');await includes(page,'#installedVersion','1.37.9.1');
+    assert.equal(await page.locator('#delivery-serial').inputValue(),'');
+    assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-serial')),false);
     await visible(page,'#restart-service');
     await page.locator('#stop-service').click();await page.locator('#agent-cancel').click();
     assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='control_local')),false);

@@ -41,3 +41,22 @@ test('maintenance UI exposes persistent tabs and manual update paths without exp
   const cap=JSON.parse(read('apps/desktop/src-tauri/capabilities/shell.json'));
   assert.deepEqual(cap.webviews,['shell']);
 });
+
+test('four-part preview sorting is stable across channel changes',()=>{
+  const order=['1.37.12.5','1.37.12.6-beta.1','1.37.12.6-rc.1','1.37.12.6-rc.10','1.37.12.6'];
+  for(let i=1;i<order.length;i++){
+    assert.ok(policy.newer(order[i],order[i-1]));
+    assert.equal(policy.localCandidate({installedVersion:order[i]},order[i-1]),null);
+  }
+  for(const v of ['1.2.3-rc.1','1.2.3.4-alpha.1','1.2.3.4-rc.0'])assert.equal(policy.localCandidate({},v),null);
+});
+
+test('workbench return requires a managed preview and a lower stable target',()=>{
+  const installedVersion='1.37.12.6-rc.2', stable='1.37.12.5';
+  assert.deepEqual(policy.workbenchAction({installedVersion},stable,'stable'),{version:stable,downgradeFrom:installedVersion});
+  assert.equal(policy.workbenchAction({installedVersion},stable,'preview'),null);
+  assert.equal(policy.workbenchAction({installedVersion:'1.37.12.6'},stable,'stable'),null);
+  assert.equal(policy.workbenchAction({externalDetected:true,externalVersion:installedVersion},stable,'stable'),null);
+  assert.equal(policy.workbenchAction({installedVersion},'1.37.12.7-rc.1','stable'),null);
+  assert.deepEqual(policy.workbenchAction({installedVersion},'1.37.12.6','stable'),{version:'1.37.12.6',downgradeFrom:null});
+});

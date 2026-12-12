@@ -24,6 +24,17 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/ui" --no-save playwright@1.61.1
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
           LINGMIAO_PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" node tests/maintenance-ui-smoke.mjs
+      - name: Keep update UI evidence (synthetic data only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-channel-acceptance
+          path: |
+            maintenance-artifacts/preview-channel.png
+            maintenance-artifacts/workbench-channel.png
+            maintenance-artifacts/return-to-stable.png
+          retention-days: 14
+          if-no-files-found: warn
   macos-native:
     runs-on: macos-15
     steps:

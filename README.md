@@ -19,6 +19,8 @@
 
 发布流水线由 main 中的 `.github/desktop-release.json` 显式触发，固定已在主干中的源码提交及对应 macOS 构建 run；Windows 在原生 Windows CI 编译并验证安装/卸载后才发布。未通过时不生成空 Release，也不覆盖已有版本资产。日常预览构建不会自动发布正式 Release。
 
+预览渠道候选支持在「设置 → 环境与更新」分别选择灵妙 APP 和本机工作台的正式版或预览版（Beta / RC）。当前正式版 1.2.3 没有渠道选择，首次试用请手动安装候选包。详见[更新渠道、发行及回退约定](docs/environment-update-center.md)。
+
 ## 桌面版 1.2.3 功能
 
 ### 本机工具
