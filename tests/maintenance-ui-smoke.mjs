@@ -238,10 +238,12 @@ try{
     await page.screenshot({path:path.join(out,'maintenance-ready.png'),fullPage:true});
     await page.locator('#restart-service').click();await page.locator('#agent-accept').click();
     await includes(page,'#runningVersion','1.37.12.1');
-    assert.deepEqual(await page.evaluate(()=>window.__calls.find(x=>x.cmd==='control_local').args),{restart:true,version:'1.37.9.1'});
+    assert.deepEqual(await page.evaluate(()=>window.__calls.find(x=>x.cmd==='control_local').args),{restart:true,version:'1.37.9.1',serviceId:'managed-fixture'});
     await page.locator('#settings').click();
     await page.locator('#stop-service').click();await page.locator('#agent-accept').click();
     await includes(page,'#start','启动本机');await hidden(page,'#stop-service');
+    assert.deepEqual(await page.evaluate(()=>window.__calls.filter(x=>x.cmd==='control_local').at(-1).args),
+      {restart:false,version:'1.37.12.1',serviceId:'managed-fixture'});
     assert.deepEqual(errors,[]);
     report.push('local install progress survives tabs/workspace, cancel, restart to installed version, stop and verified download UI');
     await context.close();
