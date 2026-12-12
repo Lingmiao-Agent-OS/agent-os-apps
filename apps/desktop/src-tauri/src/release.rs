@@ -315,7 +315,18 @@ pub async fn node_command(home: &Path) -> Result<Command, String> {
     let (node, _) = detected_node(home)
         .await
         .map_err(RuntimeStatus::into_error)?;
-    command_for_node(&node)
+    let mut command = command_for_node(&node)?;
+    // GUI launches do not inherit shell startup files. Keep Node and inherited
+    // paths first and extend only the service environment, never npm installs.
+    let mut dirs = vec![node.parent().ok_or("Node.js 路径无效")?.to_owned()];
+    dirs.insert(0, crate::agents::bin(home));
+    dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()));
+    #[cfg(unix)]
+    dirs.extend([home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    #[cfg(windows)]
+    dirs.push(home.join("AppData/Roaming/npm"));
+    command.env("PATH", env::join_paths(dirs).map_err(|_| "系统 PATH 无效")?);
+    Ok(command)
 }
 
 async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, String> {
@@ -343,7 +354,7 @@ async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
-fn npm_command(node: &Path, home: &Path) -> Result<Command, String> {
+pub(super) fn npm_command(node: &Path, home: &Path) -> Result<Command, String> {
     let mut node_command = command_for_node(node)?;
     if cfg!(windows) {
         let cli = node

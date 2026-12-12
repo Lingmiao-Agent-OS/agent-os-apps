@@ -46,3 +46,19 @@ test('hands off the session only once on the target origin and path', () => {
   run();
   assert.equal(localStorage.getItem('auth-token'), undefined);
 });
+
+test('managed sessions respect explicit logout even after a new webview, and resume on request',()=>{
+  const localStorage=storage();
+  const window={};window.top=window;
+  const location={origin:'http://127.0.0.1:3001',pathname:'/'};
+  const run=resume=>vm.runInNewContext('('+source+')('+JSON.stringify({...parameters,origin:location.origin,path:'/',managed:true,resume})+')',{window,location,localStorage,sessionStorage:storage()});
+  run(false);
+  assert.equal(localStorage.getItem('auth-token'),parameters.token);
+  localStorage.removeItem('auth-token');
+  localStorage.setItem('lingmiao-managed','paused');
+  run(false);
+  assert.equal(localStorage.getItem('auth-token'),undefined);
+  run(true);
+  assert.equal(localStorage.getItem('auth-token'),parameters.token);
+  assert.equal(localStorage.getItem('lingmiao-managed'),'1');
+});

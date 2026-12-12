@@ -34,7 +34,41 @@
       <button type="button" id="tab-general" data-tab="general">常规设置</button>
       <button type="button" id="tab-maintenance" data-tab="maintenance" aria-current="page">环境与更新</button>
       <button type="button" id="tab-connections" data-tab="connections">连接管理</button>
+      <button type="button" data-tab="claude">Claude Code</button>
+      <button type="button" data-tab="codex">Codex</button>
     </nav>
+    <section class="card" id="local-agent" hidden>
+      <div class="row card-heading"><h2 id="agent-name">本机工具</h2><span class="scope-tag">仅本机</span></div>
+      <p class="detail">这里的操作只影响这台电脑。远程工作区请在「环境与更新」管理。</p>
+      <div class="agent-info">
+        <strong id="agent-version"></strong>
+        <div id="agent-executable"></div>
+        <div id="agent-auth"></div>
+      </div>
+      <div class="row actions">
+        <button data-agent="inspect">重新检测</button>
+        <button data-agent="install" hidden>安装</button>
+        <button data-agent="update" hidden>更新</button>
+        <button data-agent="repair" hidden>重新安装</button>
+        <button data-agent="remove" hidden>卸载</button>
+      </div>
+      <div id="agent-form" hidden>
+        <h3>用户配置</h3>
+        <p class="detail" id="agent-path"></p>
+        <div class="catalog-fields">
+          <label>默认模型<input id="agent-model" autocomplete="off" placeholder="使用工具默认值"></label>
+          <label>API 地址<input id="agent-endpoint" autocomplete="off" placeholder="使用默认地址"></label>
+          <label>新密钥<input id="agent-key" type="password" autocomplete="new-password" placeholder="留空保留已有凭据"></label>
+        </div>
+        <p class="detail" id="agent-note"></p>
+        <div class="row actions">
+          <button class="primary" data-agent="save">备份并保存</button>
+          <button data-agent="test">测试已保存地址</button>
+          <button data-agent="restore">恢复上次备份</button>
+        </div>
+      </div>
+      <p class="detail" role="status" id="agent-result"></p>
+    </section>
     <section class="card" id="preferences" data-pane="general" hidden>
       <h2 id="appearance-heading">外观</h2>
       <div class="theme-picker" role="radiogroup" aria-labelledby="appearance-heading">
@@ -89,14 +123,21 @@
       <div class="dependency-row"><div><strong>Claude Code / Codex</strong><p class="detail">检测版本、安装更新和模型认证</p></div><button data-settings-tab="agents" disabled>Agents 设置</button></div>
       <div class="dependency-row"><div><strong>Agent-OS Harness</strong><p class="detail">Skills、Hooks、MCP 与诊断</p></div><button data-settings-tab="harness" disabled>Harness 设置</button></div>
       <div class="dependency-row"><div><strong>Playwright / 浏览器</strong><p class="detail">浏览器组件、缓存与运行检查</p></div><button data-settings-tab="browser" disabled>浏览器设置</button></div>
+      <p id="navigation-feedback" role="status"></p>
       <p class="detail">操作由当前实例的 CloudCLI 执行，远程依赖不会被装到本机。</p>
     </section>
     <section class="card" id="employee-catalog" data-pane="connections">
-      <div class="row card-heading"><h2>企业授权实例</h2></div>
-      <p class="detail">通过 Agent-OS 员工身份查找已授权的 CloudCLI 实例，不需要 Owner 密码。</p>
+      <div class="catalog-title">
+        <h2>企业授权实例</h2>
+        <button type="button" id="catalog-help" aria-label="了解企业授权实例" aria-describedby="catalog-tip" aria-expanded="false">?</button>
+        <div id="catalog-tip" role="tooltip" hidden>仅使用本机时可跳过。向管理员获取下方两个地址，登录企业账号后，灵妙会列出你有权访问的 CloudCLI 实例。选择「连接」才会切换工作区，届时可能需要再次验证身份。无需提供实例管理员密码，也不会在本机安装服务。</div>
+      </div>
+      <p class="detail">使用企业账号查找团队分配给你的 CloudCLI 实例。</p>
       <details id="catalog-settings"><summary>企业目录地址</summary>
-        <label>IAM Issuer<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
-        <label>Console 地址<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
+        <div class="catalog-fields">
+          <label>身份认证地址（IAM Issuer）<input id="catalog-issuer" autocomplete="off" inputmode="url" placeholder="https://auth.example.com/realms/agent-os"></label>
+          <label>管理中心地址（Console）<input id="catalog-console" autocomplete="off" inputmode="url" placeholder="https://console.example.com"></label>
+        </div>
       </details>
       <div class="row actions"><button class="primary" type="button" id="catalog-discover">登录并发现实例</button><button type="button" id="catalog-cancel" hidden>取消认证</button></div>
       <p class="detail" id="catalog-feedback" role="status"></p>
@@ -106,10 +147,19 @@
     <section class="card" data-pane="connections">
       <div class="row card-heading"><h2>连接</h2><button id="new">＋ 添加连接</button></div>
       <div id="connections"></div>
+      <div id="local-resume" hidden>
+        <p class="detail">灵妙托管的新实例会自动创建本机账号。已有账号可在编辑连接时授权记住密码。主动退出后，点击下方按钮恢复登录。</p>
+        <button id="resume-owner">恢复本机登录</button>
+        <p id="resume-feedback" class="detail" role="status"></p>
+      </div>
     </section>
     <div class="row footer" id="client-actions" data-pane="general" hidden><span id="app-version">灵妙 · 开发预览</span><button id="reconnect">重新连接当前实例</button></div>
   </div>
 </main>
+<dialog id="agent-confirm" aria-labelledby="agent-confirm-title">
+  <h2 id="agent-confirm-title"></h2><p class="detail" id="agent-confirm-text"></p>
+  <div class="row actions"><button id="agent-cancel">取消</button><button class="primary" id="agent-accept">继续</button></div>
+</dialog>
 <dialog id="connection-dialog" aria-labelledby="connection-title">
   <form id="editor">
     <h2 id="connection-title">添加连接</h2>
@@ -122,7 +172,8 @@
       <label>密码<input id="password" type="password" maxlength="4096" autocomplete="off" placeholder="目标机上的密码"></label>
     </fieldset>
     <p class="detail" id="enterprise-hint" hidden>使用 Agent-OS 员工账号。保存后在系统浏览器确认与灵妙一致的校验码，完成认证后返回客户端。不需要 Owner 密码。</p>
-    <p class="detail">灵妙保存连接地址，不保存密码。会话过期后可重新登录。</p>
+    <label class="auto-check" id="remember-row" hidden><input type="checkbox" id="remember-owner">记住本机登录，使用系统凭据库保存</label>
+    <p class="detail">仅可为灵妙托管的本机实例记住密码，远程密码不会保存。</p>
     <p id="connection-feedback" class="detail" role="status"></p>
     <div class="row dialog-actions">
       <button type="button" id="test">检查连接</button>

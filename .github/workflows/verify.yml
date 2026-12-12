@@ -19,6 +19,11 @@ jobs:
       - run: node --test tests/*.test.cjs
       - run: node --check apps/desktop/ui/main.js
       - run: find apps/dingtalk -name '*.js' -print0 | xargs -0 -n1 node --check
+      - name: Check desktop settings and enterprise catalog in Chromium
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui" --no-save playwright@1.61.1
+          "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
+          LINGMIAO_PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" node tests/maintenance-ui-smoke.mjs
   macos-native:
     runs-on: macos-15
     steps:

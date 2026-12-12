@@ -5,6 +5,7 @@ const invoke = (cmd, args={}) => {
   return window.__TAURI__.core.invoke(cmd,args);
 };
 if (navigator.platform.startsWith('Mac')) document.documentElement.classList.add('mac');
+const isOwnerTarget=item=>item?.id==='local'&&item.url==='http://127.0.0.1:3001/'&&!item.enterprise;
 const KEY = 'lingmiao.shell.connections.v1';
 function load() {
   try {
@@ -81,6 +82,7 @@ function render(){
     root.append(row);
   }
   if(!state.items.length){const p=document.createElement('p');p.className='muted';p.textContent='还没有保存的连接。';root.append(p);}
+  $('local-resume').hidden=!state.items.some(isOwnerTarget);
   $('back').hidden=!active;
   $('enterprise-login').hidden=!active?.enterprise;
   $('enterprise-login').disabled=busy;
@@ -119,6 +121,7 @@ async function closePanel(){
   if(!active)return;
   await invoke('panel',{open:false});
   expanded=false;
+  $('agent-key').value='';
   hideQuickSwitcher();
   $('panel').hidden=true;
   render();
@@ -163,14 +166,15 @@ async function toggleSwitcher(){
   $('quick-switcher').hidden=false;
   (list.querySelector('[aria-current]') || list.firstElementChild).focus();
 }
-async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false){
+async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false, auth=null){
   const url=normalize(item.url);
   status('切换中');
   if(switcherOpen)$('quick-notice').textContent='';
   try{
     // A per-attempt verifier never enters saved connection metadata or a URL.
     const enterpriseVerifier=enterpriseLogin?Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join(''):null;
-    await invoke('connect',{url,credentials,reload,enterpriseVerifier});
+    const localAuth=isOwnerTarget(item)?(auth||(!credentials?'auto':null)):null;
+    await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth});
     active={...item,url};
     if(saveConnection){
       const index=state.items.findIndex(saved=>saved.id===item.id);
@@ -209,6 +213,7 @@ function connectionFeedback(message='', error=false){
 function edit(item){
   editing=item?.id??null;
   $('editor').reset();
+  $('remember-row').hidden=!isOwnerTarget(item);
   $('connection-title').textContent=item?'编辑连接':'添加连接';
   $('name').value=item?.name||'';
   $('url').value=item?.url||'';
@@ -232,8 +237,17 @@ async function checkConnection(url){
   return result;
 }
 
+$('resume-owner').onclick=()=>run(async()=>{
+  const item=state.items.find(isOwnerTarget);
+  if(!item)return;
+  $('resume-feedback').textContent='正在验证本机服务…';
+  try{await connect(item,false,null,true,false,'resume');$('resume-feedback').textContent='';}
+  catch(error){$('resume-feedback').textContent=error?.message||String(error);}
+});
 function selectPane(next){
-  if(!['general','maintenance','connections'].includes(next))return;
+  if(!['general','maintenance','connections','claude','codex'].includes(next))return;
+  $('local-agent').hidden=!['claude','codex'].includes(next);
+  $('agent-key').value='';
   pane=next;
   for(const item of document.querySelectorAll('[data-pane]'))item.hidden=item.dataset.pane!==pane;
   for(const item of document.querySelectorAll('[data-tab]')){
@@ -241,9 +255,13 @@ function selectPane(next){
     else item.removeAttribute('aria-current');
   }
   if(pane==='maintenance')renderMaintenanceControls();
+  if(!$('local-agent').hidden)void agentAction('inspect');
 }
 function renderMaintenanceControls(){
   const scope=maintenance.workspaceScope(active);
+  if($('navigation-feedback').dataset.target!==active?.url){
+    $('navigation-feedback').textContent='';$('navigation-feedback').dataset.target=active?.url||'';
+  }
   $('instance-scope').textContent=scope==='local'?'本地实例':scope==='remote'?'远程实例':'尚未连接';
   $('dependency-target').textContent=active
     ? label(active)+' · '+active.url+'。安装、更新和认证由此实例管理。'
@@ -266,9 +284,19 @@ for(const button of document.querySelectorAll('[data-tab]'))button.onclick=()=>{
 $('auto-check').onchange=()=>{state.autoCheck=$('auto-check').checked;save();};
 for(const button of document.querySelectorAll('[data-settings-tab]'))button.onclick=()=>run(async()=>{
   if(!active)return;
-  const opened=await invoke('workspace_settings',{url:active.url,tab:button.dataset.settingsTab});
-  if(opened){await closePanel();return;}
-  notice('当前实例尚不支持快捷导航，点击「返回工作区」，在 CloudCLI 自身设置中打开 '+button.textContent+'。');
+  const feedback=$('navigation-feedback');
+  feedback.textContent='正在打开'+button.textContent+'…';
+  try{
+    const opened=await invoke('workspace_settings',{url:active.url,tab:button.dataset.settingsTab});
+    if(opened){await closePanel();feedback.textContent='';return;}
+    const next=maintenance.workspaceScope(active)==='local'
+      ?'请更新并重启本机 CloudCLI，登录后重试。'
+      :'请确认已登录，或联系管理员更新远程 CloudCLI。';
+    feedback.textContent='当前实例不支持快捷导航或尚未就绪。'+next+'也可返回工作区，在设置中查看已有功能。';
+  }catch(error){
+    feedback.textContent='无法打开'+button.textContent+'：'+(error?.message||String(error));
+  }
+  feedback.scrollIntoView({block:'nearest'});
 });
 
 function showCloudcli(){
@@ -453,7 +481,7 @@ $('manage-connections').onclick=()=>run(()=>showPanel('connect'));
 $('settings').onclick=()=>run(()=>showPanel('settings'));
 $('back').onclick=()=>run(closePanel);
 document.addEventListener('keydown',event=>{
-  if(event.key!=='Escape' || connectionDialog.open || busy)return;
+  if(event.key!=='Escape' || connectionDialog.open || $('agent-confirm').open || busy)return;
   if(switcherOpen){
     event.preventDefault();
     run(toggleSwitcher);
@@ -463,6 +491,25 @@ document.addEventListener('keydown',event=>{
   }
 });
 // Catalog authorization is kept separate from manual connection metadata.
+const help=$('catalog-help'),tip=$('catalog-tip');
+function showHelp(open){
+  tip.hidden=!open;
+  help.setAttribute('aria-expanded',String(open));
+}
+help.onmouseenter=()=>showHelp(true);
+help.onfocus=()=>showHelp(true);
+help.onclick=()=>showHelp(true);
+help.onblur=()=>showHelp(false);
+help.parentElement.onmouseleave=()=>showHelp(false);
+document.addEventListener('pointerdown',event=>{
+  if(!help.parentElement.contains(event.target))showHelp(false);
+});
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&!tip.hidden){
+    event.stopPropagation();
+    showHelp(false);
+  }
+},true);
 const catalogKey='lingmiao.shell.catalog.origin.v1';
 let catalogEpoch=0,catalogTimer=null,catalogRunning=false,catalogCancelling=false;
 try{
@@ -559,7 +606,7 @@ connectionDialog.addEventListener('close',()=>{
   connectionFeedback();
   if(expanded)$('new').focus();
 });
-$('url').oninput=()=>{connectionFeedback();$('login-fields').hidden=false;$('enterprise-hint').hidden=true;};
+$('url').oninput=()=>{$('remember-owner').checked=false;$('remember-row').hidden=true;connectionFeedback();$('login-fields').hidden=false;$('enterprise-hint').hidden=true;};
 $('test').onclick=()=>run(()=>checkConnection(normalize($('url').value)));
 $('editor').onsubmit=e=>{e.preventDefault();run(async()=>{
   const name=$('name').value.trim(),url=normalize($('url').value);
@@ -585,7 +632,7 @@ $('editor').onsubmit=e=>{e.preventDefault();run(async()=>{
   const credentials=username?{username,password}:null;
   if(credentials)connectionFeedback('正在登录目标 CloudCLI……');
   try{
-    await connect(item,true,credentials);
+    await connect(item,true,credentials,false,false,credentials&&$('remember-owner').checked?'remember':null);
   }finally{
     $('password').value='';
   }
@@ -619,5 +666,69 @@ function startMaintenanceChecks(){
 // Only remembered connection restoration is awaited; local environment
 // probing and release queries never block a new remote connection.
 if(last){
-  void run(async()=>{try{await connect(last);}catch(e){notice(e?.message||String(e),true);}}).finally(startMaintenanceChecks);
+  void run(async()=>{try{await connect(last);}catch(e){
+    if(isOwnerTarget(last)){
+      try{await local('start_local');return;}catch(error){notice(error?.message||String(error),true);return;}
+    }
+    notice(e?.message||String(e),true);
+  }}).finally(startMaintenanceChecks);
 }else startMaintenanceChecks();
+
+let agentRevision='',agentRequest=0,pendingAction='';
+const confirmations={
+  install:'使用 npm 在本机用户目录安装最新稳定版，仅供灵妙托管服务使用。',
+  update:'使用 Claude 原生更新器或在原 npm 安装目录更新程序，终端也会使用更新后的版本。正在运行的会话不会重启。',
+  repair:'在灵妙托管目录重新安装最新版本，保留用户配置。',
+  remove:'仅卸载灵妙安装的工具，保留配置与备份。',
+  save:'更新用户配置并保留上一个版本。填写的新密钥将以明文写入工具配置，备份可能含旧密钥。请核对地址是否可信。',
+  restore:'用上次备份替换当前用户配置，同时将当前内容保存为新的备份。'
+};
+async function agentAction(action){
+  const agent=pane,request=++agentRequest;
+  const name=agent==='claude'?'Claude Code':'Codex';
+  const buttons=document.querySelectorAll('[data-agent]');
+  $('agent-name').textContent=name;
+  if(action==='inspect'){
+    $('agent-form').hidden=true;
+    $('agent-version').textContent='正在检测…';
+    $('agent-executable').textContent=$('agent-auth').textContent='';
+    for(const b of buttons)b.hidden=b.dataset.agent!=='inspect';
+  }
+  for(const b of buttons)b.disabled=true;
+  const result=$('agent-result');
+  result.textContent='正在处理本机 '+name+'…';
+  const edit=['save','restore'].includes(action)?{revision:agentRevision,model:$('agent-model').value.trim(),endpoint:$('agent-endpoint').value.trim(),key:$('agent-key').value.trim()}:null;
+  if(edit)$('agent-key').value='';
+  try{
+    const data=await invoke('local_agent',{agent,action,edit});
+    if(request!==agentRequest||pane!==agent)return;
+    if(action==='test'){result.textContent=data.result;return;}
+    agentRevision=data.revision;
+    $('agent-version').textContent=data.executable?(data.version+' · '+(data.managed?'灵妙托管':data.npm?'npm 安装':data.native?'原生安装':'外部安装')):'未找到可执行程序';
+    $('agent-executable').textContent=data.executable||'可以先填写配置，或使用 npm 安装。';
+    $('agent-auth').textContent=data.auth;
+    $('agent-path').textContent=data.path;
+    $('agent-form').hidden=false;
+    $('agent-model').value=data.model;
+    $('agent-endpoint').value=data.endpoint;
+    $('agent-key').value='';
+    $('agent-note').textContent=(agent==='codex'?'自定义供应商使用 Responses API。切换地址需同时提供新密钥。':'保留现有认证方式。')+' 密钥写入用户配置文件。环境变量和项目配置可能影响实际生效值。';
+    const show={install:!data.executable,update:data.managed||data.native||data.npm,remove:data.managed,repair:data.managed,restore:data.backup};
+    for(const b of buttons)b.hidden=show[b.dataset.agent]===false;
+    result.textContent=action==='inspect'?'检测完成。灵妙只会卸载自己安装的工具。':'操作完成。新配置将在下次启动工具时读取。';
+  }catch(error){
+    if(request!==agentRequest||pane!==agent)return;
+    if(action==='inspect')$('agent-version').textContent='检测未完成';
+    result.textContent=error?.message||String(error);
+  }finally{if(request===agentRequest)for(const b of buttons)b.disabled=false;}
+}
+for(const b of document.querySelectorAll('[data-agent]'))b.onclick=()=>{
+  const action=b.dataset.agent;
+  if(!confirmations[action])return void agentAction(action);
+  pendingAction=action;
+  $('agent-confirm-title').textContent=b.textContent+' · '+$('agent-name').textContent;
+  $('agent-confirm-text').textContent=confirmations[action]+(action==='save'?' 目标地址为 '+($('agent-endpoint').value.trim()||'默认地址')+'。':'');
+  $('agent-confirm').showModal();
+};
+$('agent-accept').onclick=()=>{$('agent-confirm').close();void agentAction(pendingAction);};
+$('agent-cancel').onclick=()=>$('agent-confirm').close();
