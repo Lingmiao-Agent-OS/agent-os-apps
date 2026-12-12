@@ -273,7 +273,7 @@ async fn workspace_theme(
 #[tauri::command]
 async fn workspace_settings(webview: Webview, app: AppHandle, url: String, tab: String) -> Result<bool,String> {
     trusted(&webview)?;
-    if !["agents","harness","browser"].contains(&tab.as_str()) {return Err("不支持的设置入口".into());}
+    if !["agents","harness","browser","zentao"].contains(&tab.as_str()) {return Err("不支持的设置入口".into());}
     let target=normalize(&url)?;
     let state=app.state::<Host>();
     let _gate=state.gate.lock().await;

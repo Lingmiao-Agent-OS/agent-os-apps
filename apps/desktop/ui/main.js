@@ -289,6 +289,10 @@ for(const button of document.querySelectorAll('[data-settings-tab]'))button.oncl
   try{
     const opened=await invoke('workspace_settings',{url:active.url,tab:button.dataset.settingsTab});
     if(opened){await closePanel();feedback.textContent='';return;}
+    if(button.dataset.settingsTab==='zentao'){
+      feedback.textContent='请在支持禅道的企业工作区中登录，进入看板或选择项目后再试。';
+      return;
+    }
     const next=maintenance.workspaceScope(active)==='local'
       ?'请更新并重启本机 CloudCLI，登录后重试。'
       :'请确认已登录，或联系管理员更新远程 CloudCLI。';

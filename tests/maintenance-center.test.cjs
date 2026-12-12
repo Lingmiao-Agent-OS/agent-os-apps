@@ -28,6 +28,10 @@ test('scope and native settings intent are restricted to the selected instance',
   assert.equal(open('agents','https://other.example.com'),false);
   assert.equal(open('browser',undefined,'/other/'),false);
   assert.equal(open('exec'),false);assert.equal(events.length,1);
+  assert.equal(open('zentao'),true);
+  assert.equal(events.at(-1).type,'lingmiao:open-zentao');
+  assert.deepEqual(Object.keys(events.at(-1).detail),['tab']);
+  assert.equal(open('zentao','https://other.example.com'),false);
   context.window.dispatchEvent=()=>true;assert.equal(open('agents'),false,'older server does not acknowledge navigation');
 });
 test('maintenance UI exposes persistent tabs and manual update paths without expanding remote IPC',()=>{
