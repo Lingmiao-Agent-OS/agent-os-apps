@@ -897,6 +897,89 @@ mod tests {
         assert!(select(&index).is_err());
     }
 
+    // Exercise the normal installer without sharing a private build, a signing
+    // key or a tenant profile with public CI. This fixture has no dependencies.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn local_package(version: &str, guarded: bool) -> Vec<u8> {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("package");
+        fs::create_dir_all(pkg.join(ENTRY).parent().unwrap()).unwrap();
+        fs::create_dir_all(pkg.join("dist")).unwrap();
+        fs::write(pkg.join("dist/index.html"), "fixture").unwrap();
+        fs::write(pkg.join("dist-server/server/index.js"), "").unwrap();
+        let manifest = json!({
+            "name": PACKAGE, "version": version, "bin": {"cloudcli": ENTRY}
+        });
+        fs::write(pkg.join("package.json"), manifest.to_string()).unwrap();
+        let cli = r#"#!/usr/bin/env node
+const {version} = require('../../../../package.json');
+if (process.argv[2] === '--version') {
+    console.log(version);
+} else if (process.argv[2] === 'start') {
+    require('node:http').createServer((req, res) => {
+        if (req.url === '/health') {
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({version, status:'ok', runtime:'node', installMode:'test'}));
+        } else {
+            res.writeHead(GUARD_STATUS).end();
+        }
+    }).listen(Number(process.env.SERVER_PORT), '127.0.0.1');
+}
+"#;
+        fs::write(pkg.join(ENTRY), cli.replace("GUARD_STATUS", if guarded { "401" } else { "200" })).unwrap();
+        assert!(Command::new("tar")
+            .current_dir(tmp.path())
+            .args(["-czf", "fixture.tgz", "package"])
+            .status().unwrap().success());
+        fs::read(tmp.path().join("fixture.tgz")).unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn native_install_upgrade_and_failed_update_preserve_working_copy() {
+        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            && env::var("LINGMIAO_TEST_NATIVE_INSTALL").as_deref() != Ok("1")
+        {
+            return;
+        }
+        async fn attempt(root: &Path, version: &str, guarded: bool, corrupt: bool) -> Result<Installed, String> {
+            let mut bytes = local_package(version, guarded);
+            let sha256 = Sha256::digest(&bytes).iter()
+                .map(|b| format!("{b:02x}")).collect::<String>();
+            if corrupt {
+                bytes[0] ^= 1;
+            }
+            let response = reqwest::Response::from(tauri::http::Response::new(bytes));
+            let reporter = InstallReporter::default();
+            reporter.begin("fixture".into(), version.into());
+            let item = Release { version: version.into(), sha256 };
+            install_with_progress(root, root, version, item, response, &reporter).await
+        }
+
+        tauri::async_runtime::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let first = attempt(root, "1.37.12.6-rc.1", true, false).await.unwrap();
+            let next = "1.37.12.6-rc.2";
+            let prior = fs::read(root.join("active.json")).unwrap();
+            let error = attempt(root, next, true, true).await.err().unwrap();
+            assert!(error.contains("完整性"), "{error}");
+            assert_eq!(fs::read(root.join("active.json")).unwrap(), prior);
+            let error = attempt(root, next, false, false).await.err().unwrap();
+            assert!(error.contains("认证检查"), "{error}");
+            assert_eq!(fs::read(root.join("active.json")).unwrap(), prior);
+            let updated = attempt(root, next, true, false).await.unwrap();
+            assert_ne!(first.directory, updated.directory);
+            assert_eq!(installed(root).unwrap().unwrap().version, next);
+            // No delivery session or network access is needed to run either copy.
+            for copy in [first, updated] {
+                let mut node = node_command(root).await.unwrap();
+                node.arg(copy.entry(root).unwrap()).arg("--version");
+                assert_eq!(run(node, Duration::from_secs(10), "fixture").await.unwrap(), copy.version);
+            }
+        });
+    }
+
     #[test]
     #[ignore = "downloads the current OSS release and installs its dependencies in a temporary directory"]
     fn oss_install_smoke() {
