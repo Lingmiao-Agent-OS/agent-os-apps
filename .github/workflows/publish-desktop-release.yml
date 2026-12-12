@@ -20,6 +20,8 @@ jobs:
       source: ${{ steps.plan.outputs.source }}
       mac_run: ${{ steps.plan.outputs.mac_run }}
       win_run: ${{ steps.plan.outputs.win_run }}
+      mac_source: ${{ steps.plan.outputs.mac_source }}
+      mac_head: ${{ steps.plan.outputs.mac_head }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,19 +29,36 @@ jobs:
           persist-credentials: false
       - name: Validate explicit dual-platform release plan
         id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="$(jq -er '.version | strings' .github/desktop-release.json)"
           source="$(jq -er '.source | strings' .github/desktop-release.json)"
           mac_run="$(jq -er '.macRun | strings' .github/desktop-release.json)"
           win_run="$(jq -er '.windowsRun | strings' .github/desktop-release.json)"
+          mac_source="$(jq -er '(.macSource // .source) | strings' .github/desktop-release.json)"
+          mac_head="$(jq -er '(.macHead // .source) | strings' .github/desktop-release.json)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$source" =~ ^[0-9a-f]{40}$ && "$mac_source" =~ ^[0-9a-f]{40}$ && "$mac_head" =~ ^[0-9a-f]{40}$ ]]
           [[ "$mac_run" =~ ^[0-9]+$ && "$win_run" =~ ^[0-9]+$ ]]
           git merge-base --is-ancestor "$source" HEAD
           test "$(git show "$source:apps/desktop/src-tauri/tauri.conf.json" | jq -er .version)" = "$version"
           test "$(git show "$source:apps/desktop/src-tauri/tauri.conf.json" | jq -er .bundle.macOS.signingIdentity)" = "-"
-          printf '%s\n' "version=$version" "source=$source" "mac_run=$mac_run" "win_run=$win_run" >> "$GITHUB_OUTPUT"
+          # Reuse a same-repository PR merge build only for an identical source tree.
+          # Keep the actual checkout SHA in the artifact and release notes.
+          if [[ "$mac_source" != "$source" ]]; then
+            first="$(git rev-parse "$source^1")"
+            second="$(git rev-parse "$source^2")"
+            test "$mac_head" = "$second"
+            tree="$(git rev-parse "$source^{tree}")"
+            test "$(git rev-parse "$mac_head^{tree}")" = "$tree"
+            gh api "repos/$GITHUB_REPOSITORY/git/commits/$mac_source" |
+              jq -e --arg sha "$mac_source" --arg tree "$tree" --arg first "$first" --arg second "$second" '.sha == $sha and .tree.sha == $tree and [.parents[].sha] == [$first,$second]'
+          else
+            test "$mac_head" = "$source"
+          fi
+          printf '%s\n' "version=$version" "source=$source" "mac_run=$mac_run" "win_run=$win_run" "mac_source=$mac_source" "mac_head=$mac_head" >> "$GITHUB_OUTPUT"
   publish:
     needs: plan
     runs-on: ubuntu-latest
@@ -53,35 +72,38 @@ jobs:
       SOURCE: ${{ needs.plan.outputs.source }}
       MAC_RUN: ${{ needs.plan.outputs.mac_run }}
       WIN_RUN: ${{ needs.plan.outputs.win_run }}
+      MAC_SOURCE: ${{ needs.plan.outputs.mac_source }}
+      MAC_HEAD: ${{ needs.plan.outputs.mac_head }}
     steps:
-      - name: Verify both immutable main builds and artifact digests
+      - name: Verify both immutable builds and artifact digests
         run: |
           set -euo pipefail
-          check_run() {
-            gh run view "$1" --repo "$GITHUB_REPOSITORY" --json headSha,event,headBranch,name,status,conclusion |
-              jq -e --arg sha "$SOURCE" --arg name "$2" '.headSha == $sha and .event == "push" and .headBranch == "main" and .name == $name and .status == "completed" and .conclusion == "success"'
-          }
-          # Trigger publishing immediately; only the pinned, successful main
-          # artifacts can pass the existing digest and signature evidence checks.
           check_identity() {
             gh run view "$1" --repo "$GITHUB_REPOSITORY" --json headSha,event,headBranch,name |
-              jq -e --arg sha "$SOURCE" --arg name "$2" '.headSha == $sha and .event == "push" and .headBranch == "main" and .name == $name'
+              jq -e --arg sha "$2" --arg name "$3" '.headSha == $sha and .event == "push" and .headBranch == "main" and .name == $name'
           }
-          check_identity "$MAC_RUN" 'Build Lingmiao macOS preview'
-          check_identity "$WIN_RUN" 'Build Lingmiao Windows preview'
+          if [[ "$MAC_SOURCE" == "$SOURCE" ]]; then
+            check_identity "$MAC_RUN" "$SOURCE" 'Build Lingmiao macOS preview'
+          else
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$MAC_RUN" |
+              jq -e --arg repo "$GITHUB_REPOSITORY" --arg head "$MAC_HEAD" '.head_sha == $head and .event == "pull_request" and .name == "Build Lingmiao macOS preview" and .repository.full_name == $repo and .head_repository.full_name == $repo and .status == "completed" and .conclusion == "success"'
+          fi
+          check_identity "$WIN_RUN" "$SOURCE" 'Build Lingmiao Windows preview'
           gh run watch "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status
           gh run watch "$WIN_RUN" --repo "$GITHUB_REPOSITORY" --interval 15 --exit-status
-          check_run "$MAC_RUN" 'Build Lingmiao macOS preview'
-          check_run "$WIN_RUN" 'Build Lingmiao Windows preview'
+          for run in "$MAC_RUN" "$WIN_RUN"; do
+            gh run view "$run" --repo "$GITHUB_REPOSITORY" --json status,conclusion |
+              jq -e '.status == "completed" and .conclusion == "success"'
+          done
           mkdir mac windows
-          gh run download "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --name "lingmiao-macos-arm64-$SOURCE" --dir mac
+          gh run download "$MAC_RUN" --repo "$GITHUB_REPOSITORY" --name "lingmiao-macos-arm64-$MAC_SOURCE" --dir mac
           gh run download "$WIN_RUN" --repo "$GITHUB_REPOSITORY" --name "lingmiao-windows-x64-$SOURCE" --dir windows
           (
             cd mac
-            name="lingmiao_${VERSION}_aarch64_${SOURCE:0:12}.dmg"
+            name="lingmiao_${VERSION}_aarch64_${MAC_SOURCE:0:12}.dmg"
             test -s "$name" && test -s INSTALL-zh-CN.txt
             grep -Fx "Version: $VERSION" build-info.txt
-            grep -Fx "Source: $SOURCE" build-info.txt
+            grep -Fx "Source: $MAC_SOURCE" build-info.txt
             grep -Fx 'Ad-hoc code signature verified before and inside the DMG.' build-info.txt
             sha256sum -c SHA256SUMS.txt
           )
@@ -105,9 +127,9 @@ jobs:
               exit 1
             fi
           done
-          mac_name="lingmiao_${VERSION}_aarch64_${SOURCE:0:12}.dmg"
+          mac_name="lingmiao_${VERSION}_aarch64_${MAC_SOURCE:0:12}.dmg"
           win_name="lingmiao_${VERSION}_x64-setup.exe"
-          printf '%s\n' '灵妙桌面客户端 · Apple Silicon（ARM64）' '' '环境与更新中心、员工授权实例发现。' '先核对 SHA256SUMS.txt，再手动安装 DMG。Ad-hoc 签名、未公证；不可绕过系统恶意软件警告。' '企业认证依赖对应 Console 和 CloudCLI 服务部署；实际设备与真实 IAM 联调仍需现场验收。' "源码：$SOURCE" "构建：https://github.com/$GITHUB_REPOSITORY/actions/runs/$MAC_RUN" > mac-notes.md
+          printf '%s\n' '灵妙桌面客户端 · Apple Silicon（ARM64）' '' '环境与更新中心、员工授权实例发现。' '先核对 SHA256SUMS.txt，再手动安装 DMG。Ad-hoc 签名、未公证；不可绕过系统恶意软件警告。' '企业认证依赖对应 Console 和 CloudCLI 服务部署；实际设备与真实 IAM 联调仍需现场验收。' "发布源码：$SOURCE" "实际 Mac 构建源码：$MAC_SOURCE（与发布源码 Git 文件树完全一致）" "构建：https://github.com/$GITHUB_REPOSITORY/actions/runs/$MAC_RUN" > mac-notes.md
           printf '%s\n' '灵妙桌面客户端 · Windows 10/11 x64' '' '环境与更新中心、员工授权实例发现。' 'NSIS 当前用户安装，已通过 Windows CI 安装、主程序完整性和卸载验证。未配置商业签名；缺少 WebView2 时需联网。' '企业认证依赖对应服务部署；实际设备与真实 IAM 联调仍需现场验收。' "源码：$SOURCE" "构建：https://github.com/$GITHUB_REPOSITORY/actions/runs/$WIN_RUN" > win-notes.md
           # Create both as drafts first, with all validated assets. Never replace assets.
           gh release create "$mac_tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --draft --title "灵妙 $VERSION · macOS ARM64" --notes-file mac-notes.md "mac/$mac_name" mac/SHA256SUMS.txt mac/INSTALL-zh-CN.txt mac/build-info.txt
