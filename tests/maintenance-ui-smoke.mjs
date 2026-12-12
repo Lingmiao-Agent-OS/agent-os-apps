@@ -33,7 +33,8 @@ try{
       const remote={id:'team',name:'远程团队',url:'https://team.example.test/'};
       const local={id:'local',name:'本地 CloudCLI',url:'http://127.0.0.1:3001/'};
       const saved=fixture.mode==='remote'?remote:fixture.mode==='local'?local:null;
-      localStorage.setItem('lingmiao.shell.connections.v1',JSON.stringify({items:saved?[saved]:[],last:saved?.id??null,theme:'light',autoCheck:true}));
+      // Seed once. A reload must keep the user's confirmed channel.
+      if(!localStorage.getItem('lingmiao.shell.connections.v1'))localStorage.setItem('lingmiao.shell.connections.v1',JSON.stringify({items:saved?[saved]:[],last:saved?.id??null,theme:'light',autoCheck:true}));
       window.__calls=[];window.__gates={};window.__flags={installed:false,installing:false,downloading:false,acceptNavigation:false};
       const gate=name=>new Promise(resolve=>{window.__gates[name]=resolve;});
       const running={url:local.url,health:{status:'ok',version:'1.37.9.1',installMode:'npm'}};
@@ -115,6 +116,7 @@ try{
     assert.equal(await page.locator('#app-notes b').count(),0);
     await page.locator('#app-channel').scrollIntoViewIfNeeded();
     await page.screenshot({path:path.join(out,'preview-channel.png')});
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('lingmiao.shell.connections.v1')).appChannel),'preview');
     await page.reload();await hidden(page,'#panel');await page.locator('#settings').click();
     await includes(page,'#app-release','1.2.4-rc.10');
     assert.equal(await select.inputValue(),'preview');
@@ -132,10 +134,14 @@ try{
     await page.locator('#delivery-channel').selectOption('preview');await page.locator('#update-accept').click();
     await includes(page,'#releaseInfo','1.37.12.6-rc.2');
     await includes(page,'#workbench-notes','修复工作台切换');
+    await page.locator('#workbench-metadata summary').click();
+    await page.locator('#delivery-channel').scrollIntoViewIfNeeded();
+    await page.screenshot({path:path.join(out,'workbench-channel.png')});
     assert.equal(await select.inputValue(),'stable');
     await page.locator('#delivery-channel').selectOption('stable');await page.locator('#update-accept').click();
     await includes(page,'#releaseInfo','低于当前安装版本');
     await page.locator('#installRelease').click();await includes(page,'#update-warning','1.37.12.6-rc.1');
+    await page.screenshot({path:path.join(out,'return-to-stable.png')});
     await page.locator('#update-confirm button[value=cancel]').click();
     assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='cloudcli_install')),false);
     await page.locator('#installRelease').click();await page.locator('#update-accept').click();

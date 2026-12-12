@@ -446,6 +446,24 @@ mod tests {
     }
 
     #[test]
+    fn signed_release_notes_are_read_only_after_verification() {
+        let (original, _) = fixture();
+        let mut data: Value = serde_json::from_str(&original.payload).unwrap();
+        data["publishedAt"] = json!("2026-12-12T08:00:00Z");
+        data["releaseNotes"] = json!("支持正式版与预览版");
+        let payload = serde_json::to_string(&data).unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[19;32]).unwrap();
+        let keys = HashMap::from([("test".into(),hex(key.public_key().as_ref()))]);
+        let envelope = |body: String| Envelope {
+            key_id: "test".into(), payload: body, signature: hex(key.sign(payload.as_bytes()).as_ref()),
+        };
+        let item = verify(envelope(payload.clone()), &keys, "demo", "preview").unwrap();
+        assert_eq!(item.published_at.as_deref(), Some("2026-12-12T08:00:00Z"));
+        assert_eq!(item.release_notes.as_deref(), Some("支持正式版与预览版"));
+        assert!(verify(envelope(payload.replace("预览版","其他")), &keys, "demo", "preview").is_err());
+    }
+
+    #[test]
     fn bind_selection_to_verified_tenant_channel_and_release() {
         let (env, keys) = fixture();
         let item = verify(env, &keys, "demo", "preview").unwrap();
