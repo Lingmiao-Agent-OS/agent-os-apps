@@ -60,6 +60,10 @@ try{
           case 'cloudcli_status':return fixture.mode==='local'
             ?{installedVersion:window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
             :{installedVersion:null,externalDetected:false,externalVersion:null,running:null,runtime:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
+          case 'distribution_account':
+            if(args.action==='start')return {userCode:'TEST-0001',retryAfterMs:25};
+            if(args.action==='logout')return;
+            return {licenses:[{name:'试用团队',tenant:'demo',channels:['stable','preview'],status:'active',device:args.action==='activate'?'我的电脑':null,expires:2100000000}]};
           case 'cloudcli_latest':return {version:'1.37.12.1'};
           case 'desktop_update_check':
             if(fixture.mode==='remote'){await gate('check');throw Error('fixture release network unavailable');}
@@ -124,7 +128,13 @@ try{
   {
     const {page,context,errors}=await open({mode:'local'});
     await hidden(page,'#panel');await page.locator('#settings').click();
+    await hidden(page,'#installRelease');
+    await page.locator('#delivery-login').click();
+    await page.locator('#delivery-serial').fill('synthetic-serial');
+    await page.locator('#delivery-activate').click();
     await visible(page,'#installRelease');await includes(page,'#installedVersion','1.37.9.1');
+    assert.equal(await page.locator('#delivery-serial').inputValue(),'');
+    assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-serial')),false);
     await visible(page,'#restart-service');
     await page.locator('#stop-service').click();await page.locator('#agent-cancel').click();
     assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='control_local')),false);

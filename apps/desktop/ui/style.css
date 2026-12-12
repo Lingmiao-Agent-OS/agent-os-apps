@@ -214,3 +214,8 @@ h2 { font-size: 15px; line-height: 1.45; }
 #agent-confirm::backdrop { background:#02061780; }
 #agent-confirm .actions { justify-content:flex-end; }
 .service-actions { flex-wrap:wrap; gap:8px; }
+
+.delivery { margin:14px 0; padding:14px; background:var(--canvas); border:1px solid var(--line); border-radius:10px; }
+.delivery strong { margin-right:auto; }
+.delivery select { width:100%; min-width:0; padding:10px; border-radius:8px; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); }
+.delivery [hidden] { display:none; }

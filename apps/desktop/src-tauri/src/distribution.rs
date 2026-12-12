@@ -1,0 +1,377 @@
+//! Native-only delivery credentials. No URL, bearer or signing key supplied by the webview.
+use crate::{catalog, error, release};
+use reqwest::{Method, Response};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, fs, path::Path, time::Duration};
+use tauri::{AppHandle, Manager, Webview};
+
+const BASE: &str = "/api/distribution/v1";
+const AUTH: &str = "请先验证工作台授权。已安装的工作台和灵妙 APP 可继续使用。";
+const CONFIG: &str = "此客户端未配置发行服务，请联系管理员。仍可连接已有工作台。";
+const INVALID: &str = "工作台签名或发行范围不匹配，已停止安装。";
+const STORE: &str = "无法安全访问系统凭据库，未写入本地明文。";
+
+#[derive(Deserialize)]
+struct Config {
+    issuer: String,
+    console: String,
+    keys: HashMap<String, String>,
+}
+fn config() -> Result<Config, String> {
+    let profile: Config = serde_json::from_str(option_env!("LINGMIAO_DISTRIBUTION").ok_or(CONFIG)?)
+        .map_err(|_| CONFIG)?;
+    if profile.keys.is_empty() {
+        return Err(CONFIG.into());
+    }
+    Ok(profile)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn valid(value: &str, n: usize) -> bool {
+    value.len() == n
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+fn decode(s: &str, n: usize) -> Result<Vec<u8>, String> {
+    if !valid(s, n * 2) {
+        return Err(INVALID.into());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| INVALID.into()))
+        .collect()
+}
+fn device() -> Result<Ed25519KeyPair, String> {
+    let entry =
+        keyring::Entry::new("com.lingmiaoai.workbench.delivery", "device-v1").map_err(|_| STORE)?;
+    let bytes = match entry.get_secret() {
+        Ok(key) => key,
+        Err(keyring::Error::NoEntry) => {
+            let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .map_err(|_| STORE)?;
+            entry.set_secret(key.as_ref()).map_err(|_| STORE)?;
+            entry.get_secret().map_err(|_| STORE)?
+        }
+        Err(_) => return Err(STORE.into()),
+    };
+    Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| STORE.into())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Envelope {
+    key_id: String,
+    payload: String,
+    signature: String,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Item {
+    key_id: String,
+    tenant: String,
+    channel: String,
+    sequence: u64,
+    package: String,
+    version: String,
+    commit: String,
+    sha256: String,
+    source_sha256: String,
+    release_id: String,
+}
+fn scope(tenant: &str, channel: &str) -> Result<(), String> {
+    if tenant.is_empty()
+        || tenant.starts_with('-')
+        || tenant.len() > 48
+        || !tenant
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || !matches!(channel, "stable" | "preview")
+    {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+fn verify(
+    env: Envelope,
+    keys: &HashMap<String, String>,
+    tenant: &str,
+    channel: &str,
+) -> Result<Item, String> {
+    scope(tenant, channel)?;
+    let key = keys.get(&env.key_id).ok_or(INVALID)?;
+    UnparsedPublicKey::new(&ED25519, decode(key, 32)?)
+        .verify(env.payload.as_bytes(), &decode(&env.signature, 64)?)
+        .map_err(|_| INVALID)?;
+    let item: Item = serde_json::from_str(&env.payload).map_err(|_| INVALID)?;
+    let base = item.version.split('-').next().ok_or(INVALID)?;
+    if item.package != "@cloudcli-ai/cloudcli"
+        || item.key_id != env.key_id
+        || item.tenant != tenant
+        || item.channel != channel
+        || !valid(&item.sha256, 64)
+        || !valid(&item.source_sha256, 64)
+        || !valid(&item.commit, 40)
+        || !valid(&item.release_id, 64)
+        || item.sequence == 0
+        || item.sequence >= (1 << 53)
+        || base.split('.').count() != 4
+        || base
+            .split('.')
+            .any(|v| v.len() > 9 || v.len() > 1 && v.starts_with('0'))
+        || release::version_parts(&item.version).is_none()
+        || channel == "stable" && item.version.contains('-')
+    {
+        return Err(INVALID.into());
+    }
+    Ok(item)
+}
+
+fn remember(root: &Path, item: &Item) -> Result<(), String> {
+    fs::create_dir_all(root).map_err(error)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("delivery.lock"))
+        .map_err(error)?;
+    lock.try_lock().map_err(|_| "正在检查工作台版本")?;
+    let path = root.join(format!("delivery-{}-{}.json", item.tenant, item.channel));
+    match fs::read(&path) {
+        Ok(data) => {
+            let last: Item = serde_json::from_slice(&data).map_err(|_| INVALID)?;
+            if &last == item {
+                return Ok(());
+            }
+            if item.sequence <= last.sequence
+                || release::version_parts(&item.version) <= release::version_parts(&last.version)
+            {
+                return Err("拒绝安装回退或重复签发的版本。".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(e)),
+    }
+    let mut record = tempfile::NamedTempFile::new_in(root).map_err(error)?;
+    serde_json::to_writer(&mut record, item).map_err(error)?;
+    record.as_file().sync_all().map_err(error)?;
+    record.persist(path).map_err(error)?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    pending: Option<catalog::Pending>,
+    access: Option<String>,
+    selected: Option<Item>,
+}
+fn accepted(response: Response) -> Result<Response, String> {
+    match response.status().as_u16() {
+        200 => Ok(response),
+        401 => Err("登录已过期，请重新验证工作台授权。".into()),
+        403 => Err("账号、序列号或设备未获授权。已有工作台可继续使用。".into()),
+        404 => Err("当前渠道没有可安装的版本。".into()),
+        409 => Err("设备名额已满或版本发生冲突，请联系管理员。".into()),
+        _ => Err("发行服务暂不可用，当前安装保持不变。".into()),
+    }
+}
+impl Session {
+    async fn signed(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Response, String> {
+        let token = self.access.as_ref().ok_or(AUTH)?;
+        let key = device()?;
+        let origin = config()?.console.trim_end_matches('/').to_string();
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(180))
+            .build()
+            .map_err(|_| CONFIG)?;
+        let challenge = client
+            .post(format!("{origin}{BASE}/challenge"))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|_| "暂时无法验证授权，已安装的工作台仍可使用。")?;
+        let challenge: Value = catalog::json(accepted(challenge)?).await?;
+        let nonce = challenge["nonce"]
+            .as_str()
+            .filter(|x| valid(x, 64))
+            .ok_or(INVALID)?;
+        let digest = hex(&Sha256::digest(&body));
+        let signature = key.sign(format!("{nonce}\n{method}\n{path}\n\n{digest}").as_bytes());
+        let req = client
+            .request(method, format!("{origin}{path}"))
+            .bearer_auth(token)
+            .header("X-Distribution-Nonce", nonce)
+            .header("X-Distribution-Key", hex(key.public_key().as_ref()))
+            .header("X-Distribution-Proof", hex(signature.as_ref()))
+            .header("Content-Type", "application/json");
+        accepted(
+            req.body(body)
+                .send()
+                .await
+                .map_err(|_| "无法连接工作台发行服务")?,
+        )
+    }
+
+    async fn item(&self, tenant: &str, channel: &str) -> Result<Item, String> {
+        scope(tenant, channel)?;
+        let path = format!("{BASE}/releases?tenant={tenant}&channel={channel}");
+        let env = catalog::json(self.signed(Method::GET, &path, vec![]).await?).await?;
+        verify(env, &config()?.keys, tenant, channel)
+    }
+
+    pub(crate) async fn latest(
+        &mut self,
+        root: &Path,
+        tenant: &str,
+        channel: &str,
+    ) -> Result<release::Release, String> {
+        self.selected = None;
+        let item = self.item(tenant, channel).await?;
+        remember(root, &item)?;
+        let release = release::Release {
+            version: item.version.clone(),
+            sha256: item.sha256.clone(),
+        };
+        self.selected = Some(item);
+        Ok(release)
+    }
+
+    pub(crate) async fn package(
+        &self,
+        root: &Path,
+        version: &str,
+    ) -> Result<(release::Release, Response), String> {
+        let picked = self.selected.as_ref().ok_or(AUTH)?;
+        let current = self.item(&picked.tenant, &picked.channel).await?;
+        if current != *picked || version != current.version {
+            return Err("可安装版本发生变化，请重新检查。".into());
+        }
+        remember(root, &current)?;
+        let response = self
+            .signed(
+                Method::GET,
+                &format!("{BASE}/releases/{}/package", current.release_id),
+                vec![],
+            )
+            .await?;
+        Ok((
+            release::Release {
+                version: current.version,
+                sha256: current.sha256,
+            },
+            response,
+        ))
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn distribution_account(
+    webview: Webview,
+    app: AppHandle,
+    action: String,
+    tenant: Option<String>,
+    serial: Option<String>,
+    label: Option<String>,
+) -> Result<Value, String> {
+    crate::trusted(&webview)?;
+    let state = app.state::<crate::Host>();
+    let mut s = state.delivery.lock().await;
+    match action.as_str() {
+        "logout" => {
+            *s = Session::default();
+            Ok(Value::Null)
+        }
+        "start" => {
+            *s = Session::default();
+            let cfg = config()?;
+            let (flow, start, browser) =
+                catalog::start_for(&cfg.issuer, &cfg.console, "agent-os-lingmiao-distribution")
+                    .await?;
+            crate::open_https_browser(&browser)?;
+            s.pending = Some(flow);
+            Ok(json!(start))
+        }
+        "poll" | "me" => {
+            if action == "poll" {
+                match s.pending.as_mut().ok_or(AUTH)?.poll_token().await? {
+                    Err(delay) => return Ok(json!({"retryAfterMs":delay.as_millis() as u64})),
+                    Ok(token) => {
+                        s.pending = None;
+                        s.access = Some(token);
+                    }
+                }
+            }
+            catalog::json(s.signed(Method::GET, &format!("{BASE}/me"), vec![]).await?).await
+        }
+        "activate" => {
+            s.selected = None;
+            let body = json!({"tenant":tenant.ok_or(INVALID)?,"serial":serial.ok_or(INVALID)?,"label":label.ok_or(INVALID)?});
+            catalog::json(
+                s.signed(
+                    Method::POST,
+                    &format!("{BASE}/activations"),
+                    body.to_string().into_bytes(),
+                )
+                .await?,
+            )
+            .await
+        }
+        _ => Err(INVALID.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Generated by the offline Node signer using a throwaway key, then served by the Python gateway.
+    fn fixture() -> (Envelope, HashMap<String, String>) {
+        let mut data: Value =
+            serde_json::from_str(include_str!("../../../../tests/distribution-fixture.json"))
+                .unwrap();
+        let key = data["publicKey"].as_str().unwrap().to_owned();
+        (
+            serde_json::from_value(data["envelope"].take()).unwrap(),
+            HashMap::from([("test".into(), key)]),
+        )
+    }
+
+    #[test]
+    fn signer_gateway_and_desktop_agree() {
+        let (env, keys) = fixture();
+        let item = verify(env, &keys, "demo", "preview").unwrap();
+        assert_eq!(item.sha256, hex(&Sha256::digest(b"test-pkg")));
+        assert_eq!(item.source_sha256, hex(&Sha256::digest(b"test-src")));
+        assert!(verify(fixture().0, &keys, "other", "preview").is_err());
+        assert!(verify(fixture().0, &keys, "demo", "stable").is_err());
+        assert!(verify(fixture().0, &HashMap::new(), "demo", "preview").is_err());
+        let (mut bad, _) = fixture();
+        bad.payload = bad.payload.replace("rc.1", "rc.2");
+        assert!(verify(bad, &keys, "demo", "preview").is_err());
+    }
+
+    #[test]
+    fn refuse_replay_and_replacement() {
+        let (env, keys) = fixture();
+        let mut item = verify(env, &keys, "demo", "preview").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        remember(root.path(), &item).unwrap();
+        remember(root.path(), &item).unwrap();
+        item.sha256 = "b".repeat(64);
+        assert!(remember(root.path(), &item).is_err());
+        item.sequence += 1;
+        item.version = "1.37.12.6-beta.3".into();
+        assert!(remember(root.path(), &item).is_err());
+        item.version = "1.37.12.6".into();
+        remember(root.path(), &item).unwrap();
+        assert!(scope("../demo", "stable").is_err());
+    }
+}

@@ -101,7 +101,24 @@
       <p class="detail">仅连接远程实例时，不要求安装本地 Node.js。</p>
     </section>
     <section class="card" data-pane="maintenance">
-      <div class="row card-heading"><h2>本地 CloudCLI</h2><button id="checkRelease">检查正式版</button></div>
+      <div class="row card-heading"><h2>本机灵妙工作台</h2><button id="checkRelease">检查版本</button></div>
+      <div class="delivery">
+        <div class="row card-heading"><strong>工作台授权</strong>
+          <button id="delivery-login">验证企业授权</button><button id="delivery-logout" hidden>退出授权</button>
+        </div>
+        <p id="delivery-note" class="detail" role="status">仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。</p>
+        <div id="delivery-fields" class="catalog-fields" hidden>
+          <label>所属企业<select id="delivery-tenant"></select></label>
+          <label>发行渠道<select id="delivery-channel"></select></label>
+        </div>
+        <div id="delivery-form" hidden>
+          <div class="catalog-fields">
+            <label>设备名称<input id="delivery-label" maxlength="64" value="我的电脑"></label>
+            <label>企业序列号<input id="delivery-serial" type="password" autocomplete="off" maxlength="128" placeholder="仅在激活时使用"></label>
+          </div>
+          <div class="row actions"><button class="primary" id="delivery-activate">激活本机</button></div>
+        </div>
+      </div>
       <div class="version-grid">
         <div><span class="version-label">本机安装</span><p id="installedVersion">正在检查</p></div>
         <div><span class="version-label">本机运行</span><p id="runningVersion">正在检查</p></div>

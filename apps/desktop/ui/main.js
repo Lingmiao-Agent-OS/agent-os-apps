@@ -330,15 +330,108 @@ async function refreshCloudcli(){
   })();
   try{return await localCheckPromise;}finally{localCheckPromise=null;}
 }
+let deliveryRows=[], deliveryEpoch=0, deliveryTimer, deliveryRevision=0;
+const deliveryRow=()=>deliveryRows.find(r=>r.tenant===$('delivery-tenant').value);
+function resetCandidate(){
+  deliveryRevision++; candidate=null; $('installRelease').hidden=true; $('releaseInfo').textContent='';
+}
+function displayGrant(){
+  resetCandidate();
+  const row=deliveryRow();
+  $('delivery-serial').value='';
+  $('delivery-form').hidden=!row || Boolean(row.device) || row.status!=='active';
+  $('delivery-fields').hidden=!row;
+  if(!row)return;
+  const state=({active:'有效',expired:'授权已到期',revoked:'授权已撤销',paused:'授权已暂停'})[row.status];
+  $('delivery-channel').replaceChildren(...['stable','preview'].filter(k=>row.channels.includes(k)).map(k=>new Option(k==='stable'?'正式版':'预览版',k)));
+  if(!row.channels.includes('stable'))$('delivery-channel').prepend(new Option('请选择渠道','',true,true));
+  const expires=new Date(row.expires*1000).toLocaleDateString();
+  $('delivery-note').textContent=state+' · '+expires+' 到期 · '+(row.device||'本机未激活')+' · '+new Date().toLocaleTimeString()+' 核验'
+    +(row.status!=='active'?'。已安装版本仍可使用，在工作台「关于」页可下载本版源码。':'');
+  if(row.device && row.status==='active' && $('delivery-channel').value)void checkRelease().catch(()=>{});
+}
+function showGrants(result){
+  const chosen=$('delivery-tenant').value;
+  deliveryRows=result.licenses;
+  $('delivery-tenant').replaceChildren(...deliveryRows.map(r=>new Option(r.name,r.tenant)));
+  if(deliveryRows.some(row=>row.tenant===chosen))$('delivery-tenant').value=chosen;
+  $('delivery-login').disabled=false;
+  $('delivery-login').textContent='切换账号';
+  $('delivery-logout').hidden=false;
+  $('delivery-logout').textContent='退出授权';
+  $('delivery-note').textContent='当前账号没有工作台下载权限，请联系企业管理员。';
+  displayGrant();
+}
+function deliveryError(error){
+  resetCandidate();
+  $('delivery-note').textContent=error?.message||String(error);
+  $('delivery-login').disabled=false;
+}
+async function pollDelivery(epoch){
+  try{
+    const result=await invoke('distribution_account',{action:'poll'});
+    if(epoch!==deliveryEpoch)return;
+    if(result.retryAfterMs)deliveryTimer=setTimeout(()=>pollDelivery(epoch),result.retryAfterMs);
+    else showGrants(result);
+  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
+}
+function clearDelivery(){
+  clearTimeout(deliveryTimer);deliveryRows=[];deliveryEpoch++;
+  $('delivery-tenant').replaceChildren();displayGrant();
+  $('delivery-login').disabled=false;
+  $('delivery-login').textContent='验证企业授权';
+  $('delivery-logout').hidden=true;
+  $('delivery-note').textContent='仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。';
+}
+$('delivery-login').onclick=async()=>{
+  clearDelivery();
+  const epoch=deliveryEpoch;
+  $('delivery-login').disabled=true;
+  $('delivery-note').textContent='正在打开统一登录页…';
+  try{
+    const result=await invoke('distribution_account',{action:'start'});
+    if(epoch!==deliveryEpoch)return;
+    $('delivery-note').textContent='请在浏览器核对并输入校验码 '+result.userCode;
+    $('delivery-logout').hidden=false;
+    $('delivery-logout').textContent='取消认证';
+    deliveryTimer=setTimeout(()=>pollDelivery(epoch),result.retryAfterMs);
+  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
+};
+$('delivery-logout').onclick=async()=>{
+  clearDelivery();
+  try{await invoke('distribution_account',{action:'logout'});}catch(error){deliveryError(error);}
+};
+$('delivery-tenant').onchange=displayGrant;
+$('delivery-channel').onchange=()=>{resetCandidate();if($('delivery-channel').value)void checkRelease().catch(()=>{});};
+$('delivery-activate').onclick=async()=>{
+  const tenant=deliveryRow()?.tenant, serial=$('delivery-serial').value.trim(), label=$('delivery-label').value.trim();
+  const epoch=deliveryEpoch;
+  if(!tenant||!serial||!label)return deliveryError('请填写设备名称和序列号。');
+  $('delivery-serial').value='';
+  $('delivery-activate').disabled=true;
+  try{
+    const result=await invoke('distribution_account',{action:'activate',tenant,serial,label});
+    if(epoch===deliveryEpoch)showGrants(result);
+  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
+  finally{$('delivery-activate').disabled=false;}
+};
+
+
 async function checkRelease(refresh=true){
   if(checkingCloudcli||installRequested)return;
   checkingCloudcli=true;candidate=null;showCloudcli();renderMaintenanceControls();
-  $('releaseInfo').textContent='正在检查灵妙 OSS 正式版……';
+  const row=deliveryRow(), channel=$('delivery-channel').value, revision=deliveryRevision;
+  $('releaseInfo').textContent='正在检查灵妙工作台版本…';
   try{
     if(refresh||!cloudcli)await refreshCloudcli();
-    const {version}=await invoke('cloudcli_latest');
+    if(!row?.device || row.status!=='active' || !channel){
+      $('releaseInfo').textContent='安装或更新前，请先验证企业授权并选择发行渠道。';
+      return;
+    }
+    const {version}=await invoke('cloudcli_latest',{tenant:row.tenant,channel});
+    if(revision!==deliveryRevision)return;
     candidate=maintenance.localCandidate(cloudcli,version);
-    $('releaseInfo').textContent=candidate?'OSS 正式版 '+version:'当前安装或运行版本已达到 OSS 正式版 '+version;
+    $('releaseInfo').textContent=candidate?(channel==='preview'?'预览版 ':'正式版 ')+version:'当前安装或运行版本已达到 '+version;
   }catch(e){
     $('releaseInfo').textContent='检查失败：'+(e?.message||String(e))+'。可重新检查。';
     throw e;
@@ -364,7 +457,7 @@ async function checkApp(){
 async function checkAllUpdates(){
   if(checkingAll)return;
   checkingAll=true;renderMaintenanceControls();
-  $('maintenance-summary').textContent='正在检查客户端、本机运行环境与 CloudCLI 正式版……';
+  $('maintenance-summary').textContent='正在检查客户端、本机运行环境与 灵妙工作台版本……';
   try{
     const results=await Promise.allSettled([checkApp(),checkRelease()]);
     const failed=results.filter(r=>r.status==='rejected').length;
@@ -456,7 +549,7 @@ void pollInstallProgress();
 $('installRelease').onclick=async()=>{
   if(busy||checkingCloudcli||installRequested||installSnapshot?.running||!candidate||cloudcli?.runtime.problem)return;
   const requested=candidate;
-  $('releaseInfo').textContent='正在下载并安装 CloudCLI '+requested+'，可切换设置页或继续使用工作区。';
+  $('releaseInfo').textContent='正在下载并安装灵妙工作台 '+requested+'，可切换设置页或继续使用工作区。';
   installRequested=true;
   $('install-progress').hidden=false;
   $('install-phase').textContent='检查环境与版本';

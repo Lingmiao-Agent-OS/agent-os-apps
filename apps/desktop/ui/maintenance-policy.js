@@ -2,12 +2,17 @@
 (function(root){
   'use strict';
   function parts(v){
-    if(typeof v!=='string'||!/^[0-9]+(?:\.[0-9]+){2,3}$/.test(v))return null;
-    const n=v.split('.').map(BigInt);while(n.length<4)n.push(0n);return n;
+    if(typeof v!=='string')return null;
+    const m=/^([0-9]+(?:\.[0-9]+){2,3})(?:-(beta|rc)\.([1-9][0-9]{0,8}))?$/.exec(v);
+    if(!m)return null;
+    const n=m[1].split('.').map(BigInt);
+    if(m[2]&&n.length!==4)return null;
+    while(n.length<4)n.push(0n);
+    return [...n,m[2]==='beta'?0n:m[2]==='rc'?1n:2n,BigInt(m[3]||0)];
   }
   function newer(v,current){
     const a=parts(v),b=parts(current);if(!a||!b)return false;
-    for(let i=0;i<4;i++){if(a[i]!==b[i])return a[i]>b[i];}return false;
+    for(let i=0;i<a.length;i++){if(a[i]!==b[i])return a[i]>b[i];}return false;
   }
   function localCandidate(status,latest){
     if(!status||!parts(latest))return null;

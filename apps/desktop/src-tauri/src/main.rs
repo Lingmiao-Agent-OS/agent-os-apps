@@ -4,6 +4,7 @@ mod service;
 mod managed;
 mod connection;
 mod catalog;
+mod distribution;
 mod release;
 mod app_update;
 use connection::{normalize, probe, is_loopback, Health};
@@ -49,6 +50,7 @@ struct Host {
     gate: tokio::sync::Mutex<()>,
     agent_gate: tokio::sync::Mutex<()>,
     install: tokio::sync::Mutex<()>,
+    delivery: tokio::sync::Mutex<distribution::Session>,
     catalog: tokio::sync::Mutex<Option<catalog::Pending>>,
     install_progress: release::InstallReporter,
     desktop_download: tokio::sync::Mutex<()>,
@@ -542,9 +544,12 @@ fn open_node_download(webview: Webview) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn cloudcli_latest(webview: Webview) -> Result<release::Release, String> {
+async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>, channel:Option<String>) -> Result<release::Release, String> {
     trusted(&webview)?;
-    release::latest().await
+    let state=app.state::<Host>();
+    let mut session=state.delivery.lock().await;
+    let tenant=tenant.filter(|t|!t.is_empty()).ok_or("请先验证工作台授权。已有工作台可直接使用。")?;
+    session.latest(&install_root(&app)?,&tenant,channel.as_deref().unwrap_or("stable")).await
 }
 
 #[tauri::command]
@@ -558,7 +563,10 @@ async fn cloudcli_install(webview: Webview, app: AppHandle, version: String) -> 
         format!("cloudcli-install-{}", state.next.fetch_add(1, Ordering::Relaxed)),
         version.clone(),
     );
-    let result = release::install_with_progress(&root, &home, &version, &state.install_progress).await;
+    let result = async {
+        let (release,response)=state.delivery.lock().await.package(&root,&version).await?;
+        release::install_with_progress(&root, &home, &version, release, response, &state.install_progress).await
+    }.await;
     state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
     result.map(|active| active.version)
 }
@@ -697,7 +705,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
