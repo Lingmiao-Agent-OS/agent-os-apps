@@ -17,7 +17,7 @@ use tauri::tray::TrayIconBuilder;
 use url::Url;
 
 const BAR: f64 = 40.0;
-const SWITCHER_HEIGHT: f64 = 258.0;
+const SWITCHER_HEIGHT: f64 = 328.0;
 const WORKSPACE_LIMIT: usize = 4;
 const SHELL: &str = "shell";
 #[derive(Clone)]
@@ -35,7 +35,7 @@ impl Layout {
     fn remember(&mut self, url: Url, label: String) -> Vec<Workspace> {
         let (mut retired, mut retained): (Vec<_>, Vec<_>) = self.workspaces.drain(..)
             .filter(|workspace| workspace.label != label)
-            .partition(|workspace| workspace.url == url);
+            .partition(|workspace| workspace.url == url && workspace.label.starts_with("workspace-catalog-") == label.starts_with("workspace-catalog-"));
         retained.push(Workspace { url, label });
         if retained.len() > WORKSPACE_LIMIT {
             retired.push(retained.remove(0));
@@ -130,9 +130,12 @@ async fn connect(
     if credentials.is_some() && enterprise_verifier.is_some() {
         return Err("个人密码与企业登录不能同时提交".into());
     }
-    if credentials.is_none() && enterprise_verifier.is_none() && !reload.unwrap_or(false) {
+    // The current catalog account and instance authorization were verified above.
+    // Reuse only an isolated catalog view from the same login lifecycle; logout closes all such views.
+    // A forced reload/enterprise login still performs the browser handoff.
+    if credentials.is_none() && !reload.unwrap_or(false) && (from_catalog || enterprise_verifier.is_none()) {
         let cached = state.layout.lock().map_err(error)?.workspaces.iter()
-            .find(|workspace| workspace.url == target && !workspace.label.starts_with("workspace-catalog-"))
+            .find(|workspace| workspace.url == target && workspace.label.starts_with("workspace-catalog-") == from_catalog)
             .map(|workspace| workspace.label.clone());
         if let Some(view) = cached.and_then(|label| app.get_webview(&label)) {
             return activate_workspace(&window, &app, target, &view);
