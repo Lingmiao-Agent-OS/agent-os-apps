@@ -17,7 +17,7 @@ use tauri::tray::TrayIconBuilder;
 use url::Url;
 
 const BAR: f64 = 40.0;
-const SWITCHER_HEIGHT: f64 = 328.0;
+const SWITCHER: &str = "instance-switcher";
 const WORKSPACE_LIMIT: usize = 4;
 const SHELL: &str = "shell";
 #[derive(Clone)]
@@ -28,6 +28,8 @@ struct Layout {
     active: Option<String>,
     panel: bool,
     switcher: bool,
+    switcher_revision: u64,
+    switcher_count: usize,
     workspaces: Vec<Workspace>,
 }
 
@@ -72,6 +74,10 @@ fn error(e: impl std::fmt::Display) -> String { e.to_string() }
 fn dimensions(window: &Window) -> tauri::Result<LogicalSize<f64>> {
     Ok(window.inner_size()?.to_logical::<f64>(window.scale_factor()?))
 }
+fn shell_height(window_height: f64, expanded: bool) -> f64 {
+    (if expanded { window_height } else { BAR }).clamp(1.0, window_height.max(1.0))
+}
+
 fn layout(window: &Window, app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<Host>();
     // Copy state before calling native methods: resize events may re-enter.
@@ -81,8 +87,8 @@ fn layout(window: &Window, app: &AppHandle) -> tauri::Result<()> {
     };
     let size = dimensions(window)?;
     let expanded = panel || active.is_none();
-    let shell_height = if expanded { size.height } else if switcher { SWITCHER_HEIGHT } else { BAR };
-    let shell_height = shell_height.clamp(1.0, size.height.max(1.0));
+    // Opening the popover never changes the workspace's origin or dimensions.
+    let shell_height = shell_height(size.height, expanded);
     if let Some(shell) = app.get_webview(SHELL) {
         shell.set_position(LogicalPosition::new(0.0, 0.0))?;
         shell.set_size(LogicalSize::new(size.width.max(1.0), shell_height))?;
@@ -93,6 +99,16 @@ fn layout(window: &Window, app: &AppHandle) -> tauri::Result<()> {
             view.set_position(LogicalPosition::new(0.0, shell_height))?;
             view.set_size(LogicalSize::new(size.width.max(1.0), (size.height-shell_height).max(1.0)))?;
             view.show()?;
+        }
+    }
+    // The independent, transparent child is created above the active workspace
+    // by switcher(). Resize it without changing the workspace's bounds.
+    if let Some(overlay) = app.get_webview(SWITCHER) {
+        if expanded || !switcher {
+            overlay.close()?;
+        } else {
+            overlay.set_position(LogicalPosition::new(0.0, BAR))?;
+            overlay.set_size(LogicalSize::new(size.width.max(1.0), (size.height - BAR).max(1.0)))?;
         }
     }
     Ok(())
@@ -399,15 +415,105 @@ async fn workspace_settings(webview: Webview, app: AppHandle, url: String, tab: 
     Ok(serde_json::from_str::<bool>(&response).unwrap_or(false))
 }
 
+#[derive(serde::Deserialize, Serialize)]
+struct SwitcherRow {
+    name: String,
+    address: String,
+    selected: bool,
+    group: Option<String>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct SwitcherPopup {
+    dark: bool,
+    rows: Vec<SwitcherRow>,
+    notice: Option<String>,
+}
+
 #[tauri::command]
-async fn switcher(webview: Webview, app: AppHandle, open: bool) -> Result<(), String> {
+async fn switcher(webview: Webview, app: AppHandle, open: bool, popup: Option<SwitcherPopup>) -> Result<(), String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
     let _gate = state.gate.lock().await;
-    state.layout.lock().map_err(error)?.switcher = open;
+    let window = app.get_window("main").ok_or("窗口不存在")?;
+    if !open {
+        state.layout.lock().map_err(error)?.switcher = false;
+        layout(&window, &app).map_err(error)?;
+        return webview.set_focus().map_err(error);
+    }
+    let (expanded, revision) = {
+        let mut state = state.layout.lock().map_err(error)?;
+        state.switcher_revision = state.switcher_revision.wrapping_add(1);
+        state.switcher = true;
+        state.switcher_count = 0;
+        (state.panel || state.active.is_none(), state.switcher_revision)
+    };
+    // On the full settings page the existing DOM popover can float normally.
+    if expanded {
+        layout(&window, &app).map_err(error)?;
+        return webview.set_focus().map_err(error);
+    }
+    let create = || -> Result<(), String> {
+        let popup = popup.ok_or("缺少实例列表")?;
+        if popup.rows.is_empty() || popup.rows.len() > 512 || popup.rows.iter().any(|row|
+            row.name.len() > 1024 || row.address.len() > 4096 || row.group.as_ref().is_some_and(|v| v.len() > 1024))
+            || popup.notice.as_ref().is_some_and(|v| v.len() > 2048) {
+            return Err("实例列表超出允许范围".into());
+        }
+        state.layout.lock().map_err(error)?.switcher_count = popup.rows.len();
+        // Never send credentials, arbitrary URLs to navigate, or shell commands
+        // to the overlay. Its only privileged action is a checked row index.
+        let payload = serde_json::json!({"revision":revision,"popup":popup});
+        let init = format!("window.__lingmiaoSwitcher = {};", payload);
+        if let Some(old) = app.get_webview(SWITCHER) {
+            old.close().map_err(error)?;
+        }
+        let size = dimensions(&window).map_err(error)?;
+        let builder = WebviewBuilder::new(SWITCHER, WebviewUrl::App("switcher.html".into()))
+            .transparent(true)
+            .focused(true)
+            .initialization_script(init)
+            .on_navigation(|url| ((url.scheme() == "tauri" && url.host_str() == Some("localhost")) ||
+                ((url.scheme() == "http" || url.scheme() == "https") && url.host_str() == Some("tauri.localhost")))
+                && url.path() == "/switcher.html")
+            .on_new_window(|_, _| NewWindowResponse::Deny);
+        let overlay = window.add_child(builder, LogicalPosition::new(0.0, BAR),
+            LogicalSize::new(size.width.max(1.0), (size.height - BAR).max(1.0))).map_err(error)?;
+        overlay.set_focus().map_err(error)
+    };
+    if let Err(err) = create() {
+        state.layout.lock().map_err(error)?.switcher = false;
+        let _ = layout(&window, &app);
+        return Err(err);
+    }
+    Ok(())
+}
+
+// Narrow bridge: the local overlay has no shell capabilities, never performs
+// a connection itself, and cannot replay a selection from a previous opening.
+#[tauri::command]
+async fn switcher_action(webview: Webview, app: AppHandle, revision: u64, action: String, index: Option<usize>) -> Result<(), String> {
+    if webview.label() != SWITCHER { return Err("仅实例选择浮层可调用".into()); }
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    {
+        let mut current = state.layout.lock().map_err(error)?;
+        if !current.switcher || current.panel || current.active.is_none() || revision != current.switcher_revision {
+            return Err("实例列表已失效".into());
+        }
+        match action.as_str() {
+            "select" if index.is_some_and(|i| i < current.switcher_count) => {},
+            "dismiss" | "manage" if index.is_none() => {},
+            _ => return Err("无效实例选择".into()),
+        }
+        current.switcher = false;
+    }
     let window = app.get_window("main").ok_or("窗口不存在")?;
     layout(&window, &app).map_err(error)?;
-    webview.set_focus().map_err(error)
+    let shell = app.get_webview(SHELL).ok_or("控制页面不存在")?;
+    let payload = serde_json::json!({"action":action,"index":index});
+    shell.eval(format!("window.__lingmiaoSwitcherAction?.({});", payload)).map_err(error)?;
+    shell.set_focus().map_err(error)
 }
 
 #[tauri::command]
@@ -952,7 +1058,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
@@ -1068,6 +1174,20 @@ mod tests {
         assert_eq!(layout.revoked_catalog_labels(&allowed), ["changed-id", "changed-url"]);
         assert_eq!(layout.revoked_catalog_labels(&[]), ["kept", "changed-id", "changed-url"]);
     }
+    #[test]
+    fn workspace_height_is_independent_of_the_switcher() {
+        for height in [450.0, 800.0, 1440.0] {
+            let before = Layout { active: Some("workspace".into()), ..Default::default() };
+            let opened = Layout { switcher: true, ..before.clone() };
+            let geometry = |layout: &Layout| {
+                let origin = shell_height(height, layout.panel || layout.active.is_none());
+                (origin, height-origin)
+            };
+            assert_eq!(geometry(&before), (40.0, height-40.0));
+            assert_eq!(geometry(&opened), geometry(&before));
+        }
+    }
+
     #[test]
     fn keeps_recent_workspaces_and_replaces_reauthenticated_views() {
         let mut layout = Layout::default();

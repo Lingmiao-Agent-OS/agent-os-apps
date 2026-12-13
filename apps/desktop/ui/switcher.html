@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>切换工作环境</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="switcher.css">
+  <script defer src="switcher.js"></script>
+</head>
+<body class="switcher-overlay">
+  <section class="switcher-popover" aria-label="切换工作环境">
+    <div class="switcher-heading"><strong>工作环境</strong><button id="dismiss" type="button" aria-label="关闭实例列表">×</button></div>
+    <div id="rows" class="quick-connections"></div>
+    <p id="feedback" role="status"></p>
+    <button id="manage" type="button" class="manage-connections">管理连接 <span aria-hidden="true">→</span></button>
+  </section>
+</body>
+</html>

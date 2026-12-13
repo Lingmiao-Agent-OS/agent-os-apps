@@ -15,7 +15,7 @@ function load() {
 }
 const state=load();
 let active=null, editing=null, busy=false, poll=null, expanded=true, panelMode='connect';
-let cloudcli=null, candidate=null, switcherOpen=false;
+let cloudcli=null, candidate=null, switcherOpen=false, nativeSwitcherRows=[];
 let installSnapshot=null, installPollBusy=false, installRequested=false;
 let pane='workbench',localCheckPromise=null,checkingCloudcli=false,checkingApp=false,checkingAll=false;
 let appStatus=null,appCandidate=null,appDownloading=false,appProgress=null,downloadedVersion=null,appPollBusy=false;
@@ -173,6 +173,8 @@ async function closePanel(){
 }
 function hideQuickSwitcher(){
   switcherOpen=false;
+  nativeSwitcherRows=[];
+  $('current').setAttribute('aria-expanded','false');
   $('quick-switcher').hidden=true;
   $('quick-notice').textContent='';
 }
@@ -234,14 +236,58 @@ async function toggleSwitcher(){
     $('current').focus();
     return;
   }
-  await invoke('switcher',{open:true});
-  switcherOpen=true;
-  $('quick-switcher').hidden=false;
+  // Retain the current catalog grouping and all existing connection callbacks.
+  // Before taking a native snapshot, refresh an expired directory so an old
+  // enterprise entry is never presented as a fresh authorization.
+  if(active&&!expanded&&employee&&!listing&&Date.now()-lastListing>30000)await refreshCatalog();
   renderQuickConnections();
   const list=$('quick-connections');
-  (list.querySelector('[aria-current]')||list.querySelector('button'))?.focus();
-  if(employee&&!listing&&Date.now()-lastListing>30000)void refreshCatalog();
+  switcherOpen=true;
+  try{
+    if(active&&!expanded){
+      let group=null;
+      nativeSwitcherRows=[];
+      for(const element of list.children){
+        if(element.classList.contains('quick-group'))group=element.textContent;
+        if(element.classList.contains('quick-row')){
+          nativeSwitcherRows.push({id:element.dataset.quickId,name:element.querySelector('strong').textContent,
+            address:element.querySelector('small').textContent,selected:element.getAttribute('aria-current')==='true',group});
+        }
+      }
+      const notice=list.querySelector('.quick-empty')?.textContent||null;
+      await invoke('switcher',{open:true,popup:{dark:document.documentElement.dataset.theme==='dark',
+        rows:nativeSwitcherRows.map(({name,address,selected,group})=>({name,address,selected,group})),notice}});
+    }else{
+      await invoke('switcher',{open:true});
+      $('quick-switcher').hidden=false;
+      (list.querySelector('[aria-current]')||list.querySelector('button'))?.focus();
+      if(employee&&!listing&&Date.now()-lastListing>30000)void refreshCatalog();
+    }
+  }catch(error){hideQuickSwitcher();throw error;}
 }
+// The overlay returns only a validated row number. Re-resolve the frozen
+// display entry against the current authorized directory before connecting.
+window.__lingmiaoSwitcherAction=({action,index})=>{
+  if(!switcherOpen||expanded)return;
+  const selected=Number.isInteger(index)?nativeSwitcherRows[index]:null;
+  hideQuickSwitcher();
+  renderQuickConnections();
+  render();
+  if(action==='manage'){void run(()=>showPanel('connect'));return;}
+  if(action==='select'&&selected){
+    const row=Array.from($('quick-connections').querySelectorAll('button')).find(b=>b.dataset.quickId===selected.id
+      &&b.querySelector('strong')?.textContent===selected.name&&b.querySelector('small')?.textContent===selected.address);
+    if(!row){status('实例列表已变化，请重新选择');$('current').focus();return;}
+    if(row.getAttribute('aria-current')!=='true'){row.click();return;}
+  }
+  $('current').focus();
+};
+document.addEventListener('pointerdown',event=>{
+  if(switcherOpen&&!busy&&!$('quick-switcher').contains(event.target)&&!$('current').contains(event.target)){
+    hideQuickSwitcher();render();
+    void invoke('switcher',{open:false}).catch(error=>notice(error?.message||String(error),true));
+  }
+});
 async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false, auth=null){
   const url=normalize(item.url);
   status('切换中');
