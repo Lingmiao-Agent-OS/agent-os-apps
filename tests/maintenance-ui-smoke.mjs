@@ -342,7 +342,12 @@ try{
     await hidden(page,'#catalog-login');await hidden(page,'#catalog-challenge');
     assert.equal(await page.evaluate(()=>window.__calls.find(c=>c.cmd==='catalog_start').args.username),'xiaoming');
     await page.screenshot({path:path.join(out,'enterprise-catalog.png'),fullPage:true});
-    await page.locator('#catalog-instances button').click();await hidden(page,'#panel');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    await includes(page,'#quick-connections','企业授权实例 · xiaoming');
+    await includes(page,'#quick-connections','授权团队 A');
+    await page.screenshot({path:path.join(out,'enterprise-quick-switcher.png')});
+    await page.locator('#quick-connections [data-quick-id="catalog:team-a"]').click();await hidden(page,'#panel');
+    await hidden(page,'#quick-switcher');
     const call=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect').at(-1));
     assert.equal(call.args.url,'https://team-a.example.test/');
     assert.match(call.args.enterpriseVerifier,/^[0-9a-f]{64}$/);
@@ -350,12 +355,19 @@ try{
     const saved=await page.evaluate(()=>localStorage.getItem('lingmiao.shell.connections.v1'));
     assert.ok(!saved.includes(call.args.enterpriseVerifier));
     assert.equal(call.args.catalogInstance,true);
+    assert.equal(call.args.reload,false);
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    assert.equal(await page.locator('#quick-connections [data-quick-id="catalog:team-a"]').getAttribute('aria-current'),'true');
+    await page.locator('#current').click();await hidden(page,'#quick-switcher');
     assert.equal(await page.evaluate(()=>/team-a|xiaoming|王小明|TEST-1234/.test(JSON.stringify(localStorage))),false);
     await page.locator('#settings').click();await page.locator('#tab-connections').click();
     await page.locator('#catalog-logout').click();await visible(page,'#catalog-login');
     await hidden(page,'#catalog-directory');await hidden(page,'#back');
     await includes(page,'#connections','还没有保存的连接');
     assert.equal(await page.locator('#catalog-instances').textContent(),'');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    assert.equal(await page.locator('#quick-connections [data-quick-id^="catalog:"]').count(),0);
+    await page.locator('#current').click();await hidden(page,'#quick-switcher');
     assert.equal(await page.locator('#catalog-name').textContent(),'');
     assert.deepEqual(errors,[]);
     report.push('employee catalog keeps connection tab, manual connection and enterprise handoff intact');
@@ -393,6 +405,31 @@ try{
     assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect').length),1);
     assert.deepEqual(errors,[]);
     report.push('employee restore, permission vs empty, stale responses, switch, logout and local isolation');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'local',restored:true},{width:800,height:600});
+    await hidden(page,'#panel');await includes(page,'#catalog-instances','授权团队 A');
+    const enterprise=page.locator('#quick-connections [data-quick-id="catalog:team-a"]');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    await includes(page,'#quick-connections','企业授权实例 · lisa');
+    assert.equal(await page.locator('#quick-connections [data-quick-id="saved:local"]').getAttribute('aria-current'),'true');
+    await enterprise.click();await includes(page,'#currentName','授权团队 A');
+    await page.locator('#current').click();await page.locator('#quick-connections [data-quick-id="saved:local"]').click();
+    await includes(page,'#currentName','本地 CloudCLI');
+    await page.locator('#current').click();await enterprise.click();await includes(page,'#currentName','授权团队 A');
+    const calls=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect'&&c.args.catalogInstance));
+    assert.equal(calls.length,2);assert.ok(calls.every(c=>c.args.reload===false&&c.args.enterpriseVerifier));
+    await page.locator('#settings').click();await page.locator('#tab-connections').click();
+    await page.evaluate(()=>{window.__flags.empty=true;});
+    await page.locator('#catalog-refresh').click();await includes(page,'#catalog-result','尚未分配');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    assert.equal(await enterprise.count(),0);
+    await includes(page,'#quick-connections','尚未分配');
+    await page.locator('#current').click();await hidden(page,'#quick-switcher');
+    await page.locator('#catalog-logout').click();await visible(page,'#catalog-login');
+    assert.deepEqual(errors,[]);
+    report.push('enterprise quick switch after account restore, local and remote round-trip, revocation refresh and logout');
     await context.close();
   }
   await writeFile(path.join(out,'report.json'),JSON.stringify({status:'pass',scope:'Actual Chromium, mocked native IPC; not macOS/Windows native validation',scenarios:report},null,2));
