@@ -904,6 +904,18 @@ mod tests {
         assert_eq!(stopped, 0, "background service must outlive its launcher");
     }
     #[test]
+    fn enterprise_and_personal_views_of_same_origin_stay_isolated() {
+        let mut layout = Layout::default();
+        let url = normalize("https://team.example/").unwrap();
+        assert!(layout.remember(url.clone(), "workspace-1".into()).is_empty());
+        assert!(layout.remember(url.clone(), "workspace-catalog-2".into()).is_empty());
+        assert_eq!(layout.workspaces.len(), 2);
+        let retired = layout.remember(url, "workspace-catalog-3".into());
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].label, "workspace-catalog-2");
+        assert!(layout.workspaces.iter().any(|w| w.label == "workspace-1"));
+    }
+    #[test]
     fn keeps_recent_workspaces_and_replaces_reauthenticated_views() {
         let mut layout = Layout::default();
         let target = |number| normalize(&format!("https://machine-{number}.example/")).unwrap();
