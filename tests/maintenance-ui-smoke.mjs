@@ -75,9 +75,10 @@ try{
             ?{installedVersion:fixture.rollback?'1.37.12.6-rc.1':window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
             :{installedVersion:null,externalDetected:false,externalVersion:null,running:null,runtime:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
           case 'distribution_account':
-            if(args.action==='start')return {userCode:'TEST-0001',retryAfterMs:25};
-            if(args.action==='logout')return;
-            return {licenses:[{name:'试用团队',tenant:'demo',channels:['stable','preview'],status:'active',device:args.action==='activate'?'我的电脑':null,expires:2100000000}]};
+            if(!['me','activate'].includes(args.action))throw Error('重复认证不应发生');
+            if(args.action==='activate')window.__flags.deliveryActivated=true;
+            if(window.__flags.deliveryDenied)return {licenses:[]};
+            return {licenses:[{name:'试用团队',tenant:'demo',channels:['stable','preview'],status:'active',device:window.__flags.deliveryActivated?'我的电脑':null,expires:2100000000}]};
           case 'cloudcli_latest':return {version:args.channel==='preview'?'1.37.12.6-rc.2':'1.37.12.1',
             releaseId:'a'.repeat(64),publishedAt:'2026-12-11T05:00:00Z',releaseNotes:'修复工作台切换'};
           case 'desktop_update_check':
@@ -109,7 +110,7 @@ try{
   const hidden=async(page,selector)=>{await page.locator(selector).waitFor({state:'hidden',timeout:10000});};
   const includes=async(page,selector,content)=>{await page.waitForFunction(({selector,content})=>document.querySelector(selector)?.textContent.includes(content),{selector,content});};
   {
-    const {page,context,errors}=await open({mode:'local',rollback:true},{width:880,height:790});
+    const {page,context,errors}=await open({mode:'local',rollback:true,restored:true},{width:880,height:790});
     await hidden(page,'#panel');await page.locator('#settings').click();
     await page.locator('#tab-maintenance').click();await visible(page,'#app-update-card');await hidden(page,'#workbench-update-card');
     const select=page.locator('#app-channel');
@@ -142,7 +143,7 @@ try{
     assert.equal(await select.isDisabled(),true);
     await page.evaluate(()=>window.__gates.download());
     await page.locator('#tab-workbench').click();await visible(page,'#workbench-update-card');await hidden(page,'#app-update-card');
-    await page.locator('#delivery-login').click();await page.locator('#delivery-serial').fill('synthetic-serial');
+    await visible(page,'#delivery-form');await page.locator('#delivery-serial').fill('synthetic-serial');
     await page.locator('#delivery-activate').click();
     await includes(page,'#releaseInfo','低于当前安装版本');
     await page.locator('#delivery-channel').selectOption('preview');await page.locator('#update-accept').click();
@@ -178,7 +179,7 @@ try{
     await visible(page,'#workbench-update-card');await visible(page,'#installRelease');await hidden(page,'#app-update-card');
     assert.equal(await page.locator('#installRelease').isDisabled(),true);
     assert.equal(await page.locator('#delivery-channel').isDisabled(),true);
-    await page.locator('#checkRelease').click();await includes(page,'#releaseInfo','请先验证企业授权');
+    await page.locator('#checkRelease').click();await includes(page,'#releaseInfo','请先登录企业账号');
     assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='cloudcli_latest'||x.cmd==='cloudcli_install')),false);
     await page.screenshot({path:path.join(out,'first-launch.png'),fullPage:true});
     await page.locator('#tab-maintenance').click();await visible(page,'#app-update-card');await hidden(page,'#workbench-service-card');
@@ -215,11 +216,13 @@ try{
     await context.close();
   }
   {
-    const {page,context,errors}=await open({mode:'local'});
+    const {page,context,errors}=await open({mode:'local',restored:true});
     await hidden(page,'#panel');await page.locator('#settings').click();
     await visible(page,'#workbench-update-card');await visible(page,'#installRelease');await hidden(page,'#app-update-card');
     assert.equal(await page.locator('#installRelease').isDisabled(),true);
-    await page.locator('#delivery-login').click();
+    await visible(page,'#delivery-form');
+    assert.equal(await page.locator('#delivery-login').textContent(),'刷新授权');
+    assert.ok(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='distribution_account'&&x.args.action==='me')));
     await page.locator('#delivery-serial').fill('synthetic-serial');
     await page.locator('#delivery-activate').click();
     await includes(page,'#releaseInfo','1.37.12.1');await includes(page,'#installedVersion','1.37.9.1');
