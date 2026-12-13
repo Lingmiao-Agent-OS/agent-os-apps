@@ -30,7 +30,19 @@ function confirmUpdate(title,warning,button){
   $('update-accept').textContent=button;
   updateDialog.returnValue='cancel';
   return new Promise(resolve=>{
-    updateDialog.addEventListener('close',()=>resolve(updateDialog.returnValue==='accept'),{once:true});
+    // Finish before the browser queues 'close'. A rapid reopen must never
+    // consume the previous dialog's decision.
+    const form=updateDialog.querySelector('form');
+    function finish(event){
+      event.preventDefault();
+      const accept=event.type==='submit'&&event.submitter?.value==='accept';
+      form.removeEventListener('submit',finish);
+      updateDialog.removeEventListener('cancel',finish);
+      updateDialog.close(accept?'accept':'cancel');
+      resolve(accept);
+    }
+    form.addEventListener('submit',finish);
+    updateDialog.addEventListener('cancel',finish);
     updateDialog.showModal();
   });
 }
