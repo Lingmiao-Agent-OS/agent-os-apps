@@ -33,6 +33,9 @@ jobs:
             maintenance-artifacts/preview-channel.png
             maintenance-artifacts/workbench-channel.png
             maintenance-artifacts/return-to-stable.png
+            maintenance-artifacts/first-launch.png
+            maintenance-artifacts/workbench-ready.png
+            maintenance-artifacts/maintenance-ready.png
           retention-days: 14
           if-no-files-found: warn
   macos-native:
