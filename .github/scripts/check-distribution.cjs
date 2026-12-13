@@ -21,12 +21,15 @@ if (!profile || Object.keys(profile).sort().join(',') !== 'console,issuer,keys' 
     !profile.keys || Object.keys(profile.keys).length !== approved.size) {
   throw new Error('Unexpected public distribution profile')
 }
+const seen = new Set()
 for (const [id, digest] of approved) {
   const key = profile.keys[id]
-  if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) ||
+  if ((id.startsWith('stable-') && id !== 'stable-' + digest.slice(0, 16)) ||
+      seen.has(key) || typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) ||
       createHash('sha256').update(key).digest('hex') !== digest) {
     throw new Error('Distribution key fingerprint mismatch')
   }
+  seen.add(key)
 }
 if (process.argv[2]) {
   if (!readFileSync(process.argv[2]).includes(Buffer.from(raw))) {

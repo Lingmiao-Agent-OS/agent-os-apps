@@ -2,6 +2,7 @@
 //! Refresh credentials are bound to one IAM + Console pair inside the OS vault.
 use super::*;
 use reqwest::StatusCode;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::de::DeserializeOwned;
 
 const STORAGE: &str = "无法访问系统凭据库，请解锁后重试。";
@@ -318,6 +319,65 @@ impl Session {
         self.account = Some(a);
         Ok(Some(result))
     }
+    // Native only; bind the distribution API to this exact identity deployment.
+    pub(crate) async fn distribution_access(&mut self, issuer: &str, console: &str) -> Result<&str, String> {
+        let expected_issuer = exact_https(issuer, REALM)?;
+        let expected_console = exact_https(console, "/")?;
+        let a = self.account.as_mut().ok_or(EXPIRED)?;
+        if a.issuer != expected_issuer || a.console != expected_console {
+            return Err("当前企业账号与工作台发行服务不匹配，请联系管理员。".into());
+        }
+        if Instant::now() >= a.renewed_by {
+            a.renew().await?;
+        }
+        Ok(&a.access)
+    }
+
+    // Obtain a short-lived, exact-audience credential from the trusted
+    // Console. The catalog/distribution bearer never leaves the Console.
+    pub(crate) async fn instance_ticket(&mut self, target: &Url) -> Result<String, String> {
+        let rows = self.instances().await?;
+        let item = rows.instances.iter().find(|row|
+            Url::parse(&row.origin).ok().as_ref() == Some(target))
+            .ok_or("该实例的授权已变更，请刷新列表。")?;
+        let a = self.account.as_mut().ok_or(EXPIRED)?;
+        let origin = target.origin().ascii_serialization();
+        let endpoint = a.console.join("/api/employee/instance-session").map_err(|_| OFFLINE)?;
+        let response = a.client.post(endpoint).bearer_auth(&a.access)
+            .json(&serde_json::json!({"instanceId":item.instance_id,"origin":origin}))
+            .send().await.map_err(|_| OFFLINE)?;
+        match response.status() {
+            StatusCode::OK => {},
+            StatusCode::NOT_FOUND => return Err("管理中心尚未启用统一实例免登，请联系管理员升级。".into()),
+            StatusCode::UNAUTHORIZED => return Err(EXPIRED.into()),
+            StatusCode::FORBIDDEN => return Err("当前员工没有该实例的访问权限。".into()),
+            _ => return Err("企业实例免登服务暂不可用，请稍后重试。".into()),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all="camelCase", deny_unknown_fields)]
+        struct Ticket { instance_id: String, origin: String, access_token: String }
+        let t: Ticket = json(response).await?;
+        if t.instance_id != item.instance_id || t.origin != origin ||
+            t.access_token == a.access || !scoped_ticket(&t.access_token, a.issuer.as_str(), &item.instance_id) {
+            return Err("企业实例凭据范围不匹配，已停止连接。".into());
+        }
+        Ok(t.access_token)
+    }
+
+    // Keep the original employee IAM session fresh independently of any
+    // particular CloudCLI view. Never request offline access or bypass IAM.
+    pub(crate) async fn keepalive(&mut self) -> Result<&'static str, String> {
+        let Some(a)=self.account.as_mut() else {return Ok("inactive")};
+        if Instant::now() + Duration::from_secs(45) >= a.renewed_by {
+            match a.renew().await {
+                Ok(())=>{},
+                Err(e) if e==EXPIRED=>return Ok("expired"),
+                Err(e)=>return Err(e),
+            }
+        }
+        Ok("ready")
+    }
+
     pub async fn instances(&mut self) -> Result<Listing, String> {
         let a = self.account.as_mut().ok_or(EXPIRED)?;
         if Instant::now() >= a.renewed_by {
@@ -355,6 +415,32 @@ impl Session {
     }
 }
 
+// This is only a local scope guard. The target Broker verifies the actual
+// signature, active IAM session and fresh target roles before issuing cookies.
+fn scoped_ticket(token: &str, issuer: &str, instance_id: &str) -> bool {
+    if !opaque(token, 32768) { return false; }
+    let parts: Vec<_> = token.split('.').collect();
+    if parts.len()!=3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-' || b==b'_')) {
+        return false;
+    }
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(parts[1]) else { return false; };
+    let Ok(claim) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false; };
+    let audience = format!("agent-os-cloudcli-instance-{instance_id}");
+    let aud = &claim["aud"];
+    let exact = aud.as_str()==Some(audience.as_str()) ||
+        aud.as_array().is_some_and(|v| v.len()==1 && v[0].as_str()==Some(audience.as_str()));
+    let Ok(time) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else { return false; };
+    let now = time.as_secs();
+    exact && claim["iss"].as_str()==Some(issuer) &&
+        claim["azp"].as_str()==Some("agent-os-lingmiao-instance-exchange") &&
+        claim["typ"].as_str()==Some("Bearer") &&
+        claim["sub"].as_str().is_some_and(|s| !s.is_empty()) &&
+        claim["exp"].as_u64().is_some_and(|exp| exp>now && exp<=now+130) &&
+        claim["resource_access"].as_object().is_some_and(|roles|
+            roles.len()==1 && roles.get(&audience).and_then(|v| v["roles"].as_array())
+                .is_some_and(|v| v.iter().any(|r| r.as_str()==Some("cloudcli-access"))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +451,23 @@ mod tests {
             username: "staff01".into(),
             refresh: "private-fixture".into(),
         }
+    }
+
+    #[test]
+    fn only_one_instance_audience_leaves_the_native_host() {
+        let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+60;
+        let issuer="https://iam.test/realms/agent-os";
+        let target="agent-os-cloudcli-instance-dev-a";
+        let mut claim=serde_json::json!({"iss":issuer,"azp":"agent-os-lingmiao-instance-exchange","typ":"Bearer",
+            "sub":"employee","aud":target,"exp":exp,"resource_access":{(target):{"roles":["cloudcli-access"]}}});
+        let encode=|v:&serde_json::Value| format!("header.{}.signature", URL_SAFE_NO_PAD.encode(v.to_string()));
+        assert!(scoped_ticket(&encode(&claim),issuer,"dev-a"));
+        claim["aud"]=serde_json::json!([target,"agent-os-distribution-api"]);
+        assert!(!scoped_ticket(&encode(&claim),issuer,"dev-a"));
+        claim["aud"]=serde_json::json!(target);
+        assert!(!scoped_ticket(&encode(&claim),issuer,"dev-b"));
+        claim["azp"]=serde_json::json!(CLIENT);
+        assert!(!scoped_ticket(&encode(&claim),issuer,"dev-a"));
     }
 
     #[test]

@@ -213,6 +213,10 @@ pub fn session_script(base: &Url, token: &str, handoff: &str, managed: bool, res
 /// Validate the exact HTTPS team endpoint; old personal/local path-prefix
 /// connections are unaffected. Only a SHA-256 challenge reaches the browser.
 pub fn enterprise_handoff(base: &Url, verifier: &str) -> Result<(Url, Url, String), String> {
+    enterprise_handoff_mode(base, verifier, false)
+}
+
+fn enterprise_handoff_mode(base: &Url, verifier: &str, silent: bool) -> Result<(Url, Url, String), String> {
     if base.scheme() != "https" || base.path() != "/" || base.port().is_some()
         || is_loopback(base) || base.host_str().is_none()
         || !base.host_str().unwrap_or_default().contains('.')
@@ -231,9 +235,107 @@ pub fn enterprise_handoff(base: &Url, verifier: &str) -> Result<(Url, Url, Strin
         "origin": base.origin().ascii_serialization(),
         "verifier": verifier,
         "fingerprint": fingerprint,
+        "silent": silent,
     });
     let script = format!("({})({params});", include_str!("enterprise_handoff.js").trim());
     Ok((start, wait, script))
+}
+
+const NATIVE_COOKIE: &str = "__Host-agent_os_cloudcli_native";
+const SESSION_COOKIE: &str = "__Host-agent_os_cloudcli";
+
+fn native_client() -> Result<reqwest::Client,String> {
+    reqwest::Client::builder().https_only(true)
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none()).build()
+        .map_err(|_| "无法初始化企业会话连接".into())
+}
+
+fn cookie_value(view:&tauri::Webview, target:&Url, name:&str, prefix:&str) -> Result<Option<String>,String> {
+    let cookies=view.cookies_for_url(target.clone()).map_err(|_| "无法读取企业工作区会话状态")?;
+    let mut values=cookies.iter().filter(|c| c.name()==name);
+    let Some(cookie)=values.next() else {return Ok(None)};
+    let value=cookie.value();
+    if values.next().is_some() || !value.strip_prefix(prefix).is_some_and(|s|
+        s.len()==43 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-' || b==b'_')) {
+        return Err("企业工作区会话格式无效".into());
+    }
+    Ok(Some(value.to_owned()))
+}
+
+pub(crate) enum NativeSession { Ready, Waiting, Expired(Option<String>) }
+
+pub(crate) async fn native_session(view:&tauri::Webview, target:&Url) -> Result<NativeSession,String> {
+    let session=cookie_value(view,target,SESSION_COOKIE,"ccli_sso_")?;
+    let marker=cookie_value(view,target,NATIVE_COOKIE,"")?;
+    let Some(session)=session else {
+        if view.url().ok().is_some_and(|url| url.origin()==target.origin() &&
+            url.path()=="/api/auth/oidc/desktop/wait") {
+            return Ok(NativeSession::Waiting);
+        }
+        return Ok(NativeSession::Expired(marker));
+    };
+    let url=target.join("api/auth/oidc/session").map_err(|_| "实例会话地址无效")?;
+    let response=native_client()?.get(url)
+        .header("X-Agent-OS-CSRF","1")
+        .header(reqwest::header::COOKIE,format!("{SESSION_COOKIE}={session}"))
+        .send().await.map_err(|_| "实例会话暂不可达")?;
+    match response.status().as_u16() {
+        200=>{
+            let body:serde_json::Value=read_json(response).await?;
+            let actor=body.get("actor").ok_or("实例会话响应无效")?;
+            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_|"系统时间无效")?.as_millis();
+            if !["issuer","subject","instanceId","sessionId"].iter().all(|key|
+                actor.get(*key).and_then(|v|v.as_str()).is_some_and(|v|!v.is_empty())) ||
+                !body.get("expiresAt").and_then(|v|v.as_u64()).is_some_and(|v|(v as u128)>now) {
+                return Err("实例会话响应无效，请稍后重试。".into());
+            }
+            Ok(NativeSession::Ready)
+        },
+        401=>Ok(NativeSession::Expired(marker)),
+        _=>Err("实例会话核验暂不可用，请稍后重试。".into()),
+    }
+}
+
+// The exchanged token only goes to the exact authorized target, never to a
+// WebView. Its HttpOnly session cookie is issued by the existing one-use redeem.
+pub(crate) async fn native_handoff(base:&Url, verifier:&str, token:&str, resume:Option<&str>) -> Result<(Url,Url,String),String> {
+    let handoff=enterprise_handoff_mode(base,verifier,true)?;
+    let challenge=handoff.0.query_pairs().find(|(k,_)| k=="challenge")
+        .ok_or("企业交接参数无效")?.1.into_owned();
+    let mut body=serde_json::json!({"challenge":challenge});
+    if let Some(marker)=resume {body["resume"]=serde_json::json!(marker);}
+    let endpoint=base.join("api/auth/oidc/desktop/native").map_err(|_| "企业免登地址无效")?;
+    let response=native_client()?.post(endpoint).bearer_auth(token).json(&body)
+        .send().await.map_err(|_| "实例免登暂不可用，网络恢复后可重试。")?;
+    match response.status().as_u16() {
+        200=>{},
+        401|403=>return Err("实例拒绝当前企业身份，请核对员工及实例授权。".into()),
+        404=>return Err("目标实例尚未升级企业免登服务，请联系管理员。".into()),
+        409=>return Err("实例恢复标记失效，请在下拉框重新连接，无需再次登录企业账号。".into()),
+        _=>return Err("实例免登服务暂不可用，请稍后重试。".into()),
+    }
+    let result:serde_json::Value=read_json(response).await?;
+    if result.get("ready").and_then(|v|v.as_bool())!=Some(true) {
+        return Err("实例未确认安全会话交接。".into());
+    }
+    Ok(handoff)
+}
+
+pub(crate) async fn native_logout(view:&tauri::Webview,target:&Url) -> Result<(),String> {
+    let mut values=Vec::new();
+    for (name,prefix) in [(SESSION_COOKIE,"ccli_sso_"),(NATIVE_COOKIE,"")] {
+        if let Some(value)=cookie_value(view,target,name,prefix)? {values.push(format!("{name}={value}"));}
+    }
+    if values.is_empty(){return Ok(());}
+    let endpoint=target.join("api/auth/oidc/logout").map_err(|_| "企业退出地址无效")?;
+    let response=native_client()?.post(endpoint)
+        .header(reqwest::header::ORIGIN,target.origin().ascii_serialization())
+        .header("X-Agent-OS-CSRF","1").header(reqwest::header::COOKIE,values.join("; "))
+        .timeout(Duration::from_secs(4)).send().await.map_err(|_| "实例退出请求未确认")?;
+    if !response.status().is_success(){return Err("实例退出请求未确认".into());}
+    Ok(())
 }
 
 impl ConnectionCheck {

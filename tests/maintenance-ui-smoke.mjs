@@ -44,6 +44,10 @@ try{
           case 'plugin:app|version':return '1.0.0';
           case 'connect':case 'panel':case 'switcher':return;
           case 'health':return running.health;
+          case 'catalog_maintain':return window.__flags.nativeState||'ready';
+          case 'catalog_keepalive':
+            if(window.__flags.iamOffline)throw Error('网络不可用');
+            return window.__flags.iamState||'ready';
           case 'workspace_theme':return null;
           case 'catalog_restore':
             if(fixture.offline&&!window.__flags.online)throw Error('网络不可用');
@@ -75,9 +79,10 @@ try{
             ?{installedVersion:fixture.rollback?'1.37.12.6-rc.1':window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
             :{installedVersion:null,externalDetected:false,externalVersion:null,running:null,runtime:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
           case 'distribution_account':
-            if(args.action==='start')return {userCode:'TEST-0001',retryAfterMs:25};
-            if(args.action==='logout')return;
-            return {licenses:[{name:'试用团队',tenant:'demo',channels:['stable','preview'],status:'active',device:args.action==='activate'?'我的电脑':null,expires:2100000000}]};
+            if(!['me','activate'].includes(args.action))throw Error('重复认证不应发生');
+            if(args.action==='activate')window.__flags.deliveryActivated=true;
+            if(window.__flags.deliveryDenied)return {licenses:[]};
+            return {licenses:[{name:'试用团队',tenant:'demo',channels:['stable','preview'],status:'active',device:window.__flags.deliveryActivated?'我的电脑':null,expires:2100000000}]};
           case 'cloudcli_latest':return {version:args.channel==='preview'?'1.37.12.6-rc.2':'1.37.12.1',
             releaseId:'a'.repeat(64),publishedAt:'2026-12-11T05:00:00Z',releaseNotes:'修复工作台切换'};
           case 'desktop_update_check':
@@ -109,7 +114,7 @@ try{
   const hidden=async(page,selector)=>{await page.locator(selector).waitFor({state:'hidden',timeout:10000});};
   const includes=async(page,selector,content)=>{await page.waitForFunction(({selector,content})=>document.querySelector(selector)?.textContent.includes(content),{selector,content});};
   {
-    const {page,context,errors}=await open({mode:'local',rollback:true},{width:880,height:790});
+    const {page,context,errors}=await open({mode:'local',rollback:true,restored:true},{width:880,height:790});
     await hidden(page,'#panel');await page.locator('#settings').click();
     await page.locator('#tab-maintenance').click();await visible(page,'#app-update-card');await hidden(page,'#workbench-update-card');
     const select=page.locator('#app-channel');
@@ -142,7 +147,7 @@ try{
     assert.equal(await select.isDisabled(),true);
     await page.evaluate(()=>window.__gates.download());
     await page.locator('#tab-workbench').click();await visible(page,'#workbench-update-card');await hidden(page,'#app-update-card');
-    await page.locator('#delivery-login').click();await page.locator('#delivery-serial').fill('synthetic-serial');
+    await visible(page,'#delivery-form');await page.locator('#delivery-serial').fill('synthetic-serial');
     await page.locator('#delivery-activate').click();
     await includes(page,'#releaseInfo','低于当前安装版本');
     await page.locator('#delivery-channel').selectOption('preview');await page.locator('#update-accept').click();
@@ -178,7 +183,7 @@ try{
     await visible(page,'#workbench-update-card');await visible(page,'#installRelease');await hidden(page,'#app-update-card');
     assert.equal(await page.locator('#installRelease').isDisabled(),true);
     assert.equal(await page.locator('#delivery-channel').isDisabled(),true);
-    await page.locator('#checkRelease').click();await includes(page,'#releaseInfo','请先验证企业授权');
+    await page.locator('#checkRelease').click();await includes(page,'#releaseInfo','请先登录企业账号');
     assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='cloudcli_latest'||x.cmd==='cloudcli_install')),false);
     await page.screenshot({path:path.join(out,'first-launch.png'),fullPage:true});
     await page.locator('#tab-maintenance').click();await visible(page,'#app-update-card');await hidden(page,'#workbench-service-card');
@@ -215,11 +220,13 @@ try{
     await context.close();
   }
   {
-    const {page,context,errors}=await open({mode:'local'});
+    const {page,context,errors}=await open({mode:'local',restored:true});
     await hidden(page,'#panel');await page.locator('#settings').click();
     await visible(page,'#workbench-update-card');await visible(page,'#installRelease');await hidden(page,'#app-update-card');
     assert.equal(await page.locator('#installRelease').isDisabled(),true);
-    await page.locator('#delivery-login').click();
+    await visible(page,'#delivery-form');
+    assert.equal(await page.locator('#delivery-login').textContent(),'刷新授权');
+    assert.ok(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='distribution_account'&&x.args.action==='me')));
     await page.locator('#delivery-serial').fill('synthetic-serial');
     await page.locator('#delivery-activate').click();
     await includes(page,'#releaseInfo','1.37.12.1');await includes(page,'#installedVersion','1.37.9.1');
@@ -342,7 +349,12 @@ try{
     await hidden(page,'#catalog-login');await hidden(page,'#catalog-challenge');
     assert.equal(await page.evaluate(()=>window.__calls.find(c=>c.cmd==='catalog_start').args.username),'xiaoming');
     await page.screenshot({path:path.join(out,'enterprise-catalog.png'),fullPage:true});
-    await page.locator('#catalog-instances button').click();await hidden(page,'#panel');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    await includes(page,'#quick-connections','企业授权实例 · xiaoming');
+    await includes(page,'#quick-connections','授权团队 A');
+    await page.screenshot({path:path.join(out,'enterprise-quick-switcher.png')});
+    await page.locator('#quick-connections [data-quick-id="catalog:team-a"]').click();await hidden(page,'#panel');
+    await hidden(page,'#quick-switcher');
     const call=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect').at(-1));
     assert.equal(call.args.url,'https://team-a.example.test/');
     assert.match(call.args.enterpriseVerifier,/^[0-9a-f]{64}$/);
@@ -350,12 +362,19 @@ try{
     const saved=await page.evaluate(()=>localStorage.getItem('lingmiao.shell.connections.v1'));
     assert.ok(!saved.includes(call.args.enterpriseVerifier));
     assert.equal(call.args.catalogInstance,true);
+    assert.equal(call.args.reload,false);
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    assert.equal(await page.locator('#quick-connections [data-quick-id="catalog:team-a"]').getAttribute('aria-current'),'true');
+    await page.locator('#current').click();await hidden(page,'#quick-switcher');
     assert.equal(await page.evaluate(()=>/team-a|xiaoming|王小明|TEST-1234/.test(JSON.stringify(localStorage))),false);
     await page.locator('#settings').click();await page.locator('#tab-connections').click();
     await page.locator('#catalog-logout').click();await visible(page,'#catalog-login');
     await hidden(page,'#catalog-directory');await hidden(page,'#back');
     await includes(page,'#connections','还没有保存的连接');
     assert.equal(await page.locator('#catalog-instances').textContent(),'');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    assert.equal(await page.locator('#quick-connections [data-quick-id^="catalog:"]').count(),0);
+    await page.locator('#current').click();await hidden(page,'#quick-switcher');
     assert.equal(await page.locator('#catalog-name').textContent(),'');
     assert.deepEqual(errors,[]);
     report.push('employee catalog keeps connection tab, manual connection and enterprise handoff intact');
@@ -393,6 +412,40 @@ try{
     assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect').length),1);
     assert.deepEqual(errors,[]);
     report.push('employee restore, permission vs empty, stale responses, switch, logout and local isolation');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'local',restored:true},{width:800,height:600});
+    await hidden(page,'#panel');await includes(page,'#catalog-instances','授权团队 A');
+    await page.evaluate(()=>{window.__flags.iamOffline=true;window.dispatchEvent(new Event('online'));});
+    await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='catalog_keepalive'));
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='catalog_logout')),false);
+    await page.evaluate(()=>{window.__flags.iamOffline=false;});
+    const enterprise=page.locator('#quick-connections [data-quick-id="catalog:team-a"]');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    await includes(page,'#quick-connections','企业授权实例 · lisa');
+    assert.equal(await page.locator('#quick-connections [data-quick-id="saved:local"]').getAttribute('aria-current'),'true');
+    await enterprise.click();await includes(page,'#currentName','授权团队 A');
+    await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='catalog_maintain'));
+    await page.evaluate(()=>{window.__flags.nativeState='restored';window.dispatchEvent(new Event('online'));});
+    await includes(page,'#status','正在恢复企业会话');
+    await page.evaluate(()=>{window.__flags.nativeState='ready';window.dispatchEvent(new Event('online'));});
+    await includes(page,'#status','服务可达');
+    await page.locator('#current').click();await page.locator('#quick-connections [data-quick-id="saved:local"]').click();
+    await includes(page,'#currentName','本地 CloudCLI');
+    await page.locator('#current').click();await enterprise.click();await includes(page,'#currentName','授权团队 A');
+    const calls=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect'&&c.args.catalogInstance));
+    assert.equal(calls.length,2);assert.ok(calls.every(c=>c.args.reload===false&&c.args.enterpriseVerifier));
+    await page.locator('#settings').click();await page.locator('#tab-connections').click();
+    await page.evaluate(()=>{window.__flags.empty=true;});
+    await page.locator('#catalog-refresh').click();await includes(page,'#catalog-result','尚未分配');
+    await page.locator('#current').click();await visible(page,'#quick-switcher');
+    assert.equal(await enterprise.count(),0);
+    await includes(page,'#quick-connections','尚未分配');
+    await page.locator('#current').click();await hidden(page,'#quick-switcher');
+    await page.locator('#catalog-logout').click();await visible(page,'#catalog-login');
+    assert.deepEqual(errors,[]);
+    report.push('enterprise quick switch after account restore, local and remote round-trip, revocation refresh and logout');
     await context.close();
   }
   await writeFile(path.join(out,'report.json'),JSON.stringify({status:'pass',scope:'Actual Chromium, mocked native IPC; not macOS/Windows native validation',scenarios:report},null,2));

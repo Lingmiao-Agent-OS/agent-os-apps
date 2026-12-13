@@ -1,4 +1,4 @@
-function completeEnterpriseHandoff({origin, verifier, fingerprint}) {
+function completeEnterpriseHandoff({origin, verifier, fingerprint, silent=false}) {
   // A remote workspace receives no native commands. The one-time verifier is
   // used only on the exact target HTTPS wait page, never in a URL or storage.
   if (window.top !== window || location.origin !== origin ||
@@ -8,7 +8,8 @@ function completeEnterpriseHandoff({origin, verifier, fingerprint}) {
     const code = document.getElementById('desktop-code');
     const status = document.getElementById('desktop-status');
     if (!code || !status) return;
-    code.textContent = fingerprint;
+    code.textContent = silent?'':fingerprint;
+    if(silent){const hint=document.querySelector('main > p');if(hint)hint.textContent='正在恢复企业身份，无需在浏览器再次确认。';}
     const deadline = Date.now() + 300000;
     while (Date.now() < deadline && location.origin === origin &&
            location.pathname === '/api/auth/oidc/desktop/wait') {
@@ -35,7 +36,7 @@ function completeEnterpriseHandoff({origin, verifier, fingerprint}) {
           status.textContent = '认证交接失败。请通过灵妙顶部「企业登录」重新发起。';
           return;
         }
-        status.textContent = '等待系统浏览器完成登录…';
+        status.textContent = silent?'正在完成统一身份交接…':'等待系统浏览器完成登录…';
       } catch {
         status.textContent = '暂时无法连接认证服务，正在检查…';
       }

@@ -35,6 +35,7 @@ jobs:
             maintenance-artifacts/return-to-stable.png
             maintenance-artifacts/first-launch.png
             maintenance-artifacts/workbench-ready.png
+            maintenance-artifacts/enterprise-quick-switcher.png
             maintenance-artifacts/maintenance-ready.png
           retention-days: 14
           if-no-files-found: warn

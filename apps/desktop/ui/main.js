@@ -30,7 +30,19 @@ function confirmUpdate(title,warning,button){
   $('update-accept').textContent=button;
   updateDialog.returnValue='cancel';
   return new Promise(resolve=>{
-    updateDialog.addEventListener('close',()=>resolve(updateDialog.returnValue==='accept'),{once:true});
+    // Finish before the browser queues 'close'. A rapid reopen must never
+    // consume the previous dialog's decision.
+    const form=updateDialog.querySelector('form');
+    function finish(event){
+      event.preventDefault();
+      const accept=event.type==='submit'&&event.submitter?.value==='accept';
+      form.removeEventListener('submit',finish);
+      updateDialog.removeEventListener('cancel',finish);
+      updateDialog.close(accept?'accept':'cancel');
+      resolve(accept);
+    }
+    form.addEventListener('submit',finish);
+    updateDialog.addEventListener('cancel',finish);
     updateDialog.showModal();
   });
 }
@@ -176,6 +188,45 @@ function quickRow(name, address, selected, action){
   button.onclick=action;
   return button;
 }
+function quickGroup(list,text){
+  const heading=document.createElement('p');heading.className='quick-group';heading.textContent=text;list.append(heading);
+}
+function renderQuickConnections(){
+  const list=$('quick-connections');
+  const focused=document.activeElement?.dataset?.quickId;
+  list.replaceChildren();
+  const addSaved=item=>{
+    const selected=!active?.catalog&&active?.id===item.id;
+    const row=quickRow(label(item),item.url,selected,()=>run(()=>selected&&!expanded?toggleSwitcher():connect(item)));
+    row.dataset.quickId='saved:'+item.id;list.append(row);
+  };
+  quickGroup(list,'本机工作台');
+  const localItem=state.items.find(item=>item.id==='local');
+  if(localItem)addSaved(localItem);
+  else{
+    const row=quickRow('本地 CloudCLI','发现或启动本机服务',false,()=>run(()=>local('start_local')));
+    row.dataset.quickId='local-discover';list.append(row);
+  }
+  if(employee&&catalogPhase==='idle'){
+    quickGroup(list,'企业授权实例 · '+employee.username);
+    const epoch=catalogEpoch;
+    for(const item of catalogRows){
+      const id='catalog:'+item.instanceId;
+      const selected=!!active?.catalog&&active.id===id;
+      const row=quickRow(item.name,item.origin,selected,
+        ()=>run(()=>selected&&!expanded?toggleSwitcher():connectCatalog(item,epoch)));
+      row.dataset.quickId=id;list.append(row);
+    }
+    if(!catalogRows.length){
+      const message=document.createElement('p');message.className='quick-empty';
+      message.textContent=listing?'正在查询已授权实例…':$('catalog-result').textContent||'尚未分配可用实例';
+      list.append(message);
+    }
+  }
+  const saved=state.items.filter(item=>item.id!=='local');
+  if(saved.length){quickGroup(list,'手动连接');for(const item of saved)addSaved(item);}
+  if(focused){const row=Array.from(list.querySelectorAll('button')).find(b=>b.dataset.quickId===focused);row?.focus();}
+}
 async function toggleSwitcher(){
   if(switcherOpen){
     await invoke('switcher',{open:false});
@@ -183,21 +234,13 @@ async function toggleSwitcher(){
     $('current').focus();
     return;
   }
-  const list=$('quick-connections');
-  list.replaceChildren();
-  if(!state.items.some(item=>item.id==='local')){
-    list.append(quickRow('本地 CloudCLI','发现或启动本机服务',false,
-      ()=>run(()=>local('start_local'))));
-  }
-  for(const item of state.items){
-    const selected=active?.id===item.id;
-    list.append(quickRow(label(item),item.url,selected,
-      ()=>run(()=>selected && !expanded ? toggleSwitcher() : connect(item))));
-  }
   await invoke('switcher',{open:true});
   switcherOpen=true;
   $('quick-switcher').hidden=false;
-  (list.querySelector('[aria-current]') || list.firstElementChild).focus();
+  renderQuickConnections();
+  const list=$('quick-connections');
+  (list.querySelector('[aria-current]')||list.querySelector('button'))?.focus();
+  if(employee&&!listing&&Date.now()-lastListing>30000)void refreshCatalog();
 }
 async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false, auth=null){
   const url=normalize(item.url);
@@ -222,16 +265,29 @@ async function connect(item, saveConnection=false, credentials=null, reload=fals
     notice('');startPoll();requestThemeSync();
   }catch(e){status(active?'旧工作区保留':'连接失败');if(!expanded && !switcherOpen)await showPanel(panelMode);throw e;}
 }
+let healthBusy=false;
 async function refreshActiveHealth(){
   const current=active;
-  if(!current || busy)return;
+  if(!current || busy || healthBusy)return;
+  healthBusy=true;
   try{
     await invoke('health',{url:current.url});
+    if(active!==current||busy)return;
+    if(current.catalog&&!expanded&&!switcherOpen){
+      const result=await invoke('catalog_maintain',{url:current.url});
+      if(active!==current||busy)return;
+      if(result==='signedOut'){status('实例已退出 · 可重新连接');return;}
+      if(result==='waiting'||result==='restored'){status('正在恢复企业会话');return;}
+      if(result==='inactive')return;
+    }
     if(active===current && !busy)status('服务可达',true);
-  }catch{
-    if(active===current && !busy)status('连接异常 · 可重试');
-  }
+  }catch(error){
+    if(active===current && !busy)status(current.catalog?'企业会话异常 · 自动重试':'连接异常 · 可重试');
+  }finally{healthBusy=false;}
 }
+window.addEventListener('online',()=>void refreshActiveHealth());
+window.addEventListener('focus',()=>void refreshActiveHealth());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshActiveHealth();});
 function startPoll(){
   clearInterval(poll);
   setTimeout(refreshActiveHealth,0);
@@ -309,7 +365,7 @@ function renderMaintenanceControls(){
   const grant=deliveryRow();
   $('delivery-channel').disabled=!grant?.device||grant.status!=='active'||busy||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
   $('delivery-tenant').disabled=installRequested;
-  $('delivery-logout').disabled=installRequested;
+  $('delivery-login').disabled=busy||installRequested||!!deliveryQuery||catalogPhase==='logout'||catalogPhase==='restore'||catalogPhase==='login';
   $('app-download').hidden=!appCandidate||appCandidate===downloadedVersion;
   $('app-download').disabled=busy||checkingApp||appDownloading;
   $('app-downloads').hidden=!downloadedVersion;
@@ -379,10 +435,16 @@ async function refreshCloudcli(){
   try{return await localCheckPromise;}finally{localCheckPromise=null;}
 }
 let chosenChannel='stable';
-let deliveryRows=[], deliveryEpoch=0, deliveryTimer, deliveryRevision=0;
+let deliveryRows=[], deliveryEpoch=0, deliveryRevision=0, deliveryQuery=null, deliveryStatus='idle';
 const deliveryRow=()=>deliveryRows.find(r=>r.tenant===$('delivery-tenant').value);
 function workbenchGateMessage(row=deliveryRow(),channel=$('delivery-channel').value){
-  if(!row)return '安装或更新前，请先验证企业授权并选择发行渠道。';
+  if(!row){
+    if(!employee)return '安装或更新前，请先登录企业账号。已有工作台仍可使用。';
+    if(deliveryStatus==='loading')return '正在检查当前企业账号的工作台授权…';
+    if(deliveryStatus==='error')return '暂时无法核验工作台授权，请查看下方详情并刷新。';
+    if(deliveryStatus==='ready')return '当前账号没有工作台下载权限，请联系企业管理员。';
+    return '正在等待企业发行授权，请刷新授权。';
+  }
   if(row.status!=='active')return '企业授权不可用，请联系管理员。已安装工作台可继续使用。';
   if(!row.device)return '请在下方工作台授权中激活本机，再检查可用版本。';
   if(!channel)return '请选择企业授权允许的发行渠道。';
@@ -394,14 +456,15 @@ function resetCandidate(){
   $('releaseInfo').textContent=workbenchGateMessage();
   showCloudcli();renderMaintenanceControls();
 }
-function displayGrant(){
+function displayGrant(autoCheck=true){
   resetCandidate();
   const row=deliveryRow();
+  const previousChannel=chosenChannel;
   $('delivery-serial').value='';
   $('delivery-form').hidden=!row || Boolean(row.device) || row.status!=='active';
   $('delivery-fields').hidden=!row;
   if(!row){
-    $('delivery-channel').replaceChildren(new Option('请先验证企业授权',''));
+    $('delivery-channel').replaceChildren(new Option('尚未获取发行授权',''));
     chosenChannel='';
     $('releaseInfo').textContent=workbenchGateMessage();
     renderMaintenanceControls();return;
@@ -409,66 +472,68 @@ function displayGrant(){
   const state=({active:'有效',expired:'授权已到期',revoked:'授权已撤销',paused:'授权已暂停'})[row.status];
   $('delivery-channel').replaceChildren(...['stable','preview'].filter(k=>row.channels.includes(k)).map(k=>new Option(channelName(k),k)));
   if(!row.channels.includes('stable'))$('delivery-channel').prepend(new Option('请选择渠道','',true,true));
+  if(previousChannel && row.channels.includes(previousChannel))$('delivery-channel').value=previousChannel;
   chosenChannel=$('delivery-channel').value;
   const expires=new Date(row.expires*1000).toLocaleDateString();
   $('delivery-note').textContent=state+' · '+expires+' 到期 · '+(row.device||'本机未激活')+' · '+new Date().toLocaleTimeString()+' 核验'
     +(row.status!=='active'?'。已安装版本仍可使用，在工作台「关于」页可下载本版源码。':'');
   $('releaseInfo').textContent=workbenchGateMessage();
   renderMaintenanceControls();
-  if(row.device && row.status==='active' && $('delivery-channel').value)void checkRelease().catch(()=>{});
+  if(autoCheck && row.device && row.status==='active' && $('delivery-channel').value)void checkRelease().catch(()=>{});
 }
-function showGrants(result){
+function showGrants(result, autoCheck=true){
   const chosen=$('delivery-tenant').value;
+  if(!Array.isArray(result?.licenses))throw Error('发行授权响应无效。');
+  deliveryStatus='ready';
   deliveryRows=result.licenses;
   $('delivery-tenant').replaceChildren(...deliveryRows.map(r=>new Option(r.name,r.tenant)));
   if(deliveryRows.some(row=>row.tenant===chosen))$('delivery-tenant').value=chosen;
-  $('delivery-login').disabled=false;
-  $('delivery-login').textContent='切换账号';
-  $('delivery-logout').hidden=false;
-  $('delivery-logout').textContent='退出授权';
+  else chosenChannel='';
+  $('delivery-login').textContent='刷新授权';
   $('delivery-note').textContent='当前账号没有工作台下载权限，请联系企业管理员。';
-  displayGrant();
+  displayGrant(autoCheck);
 }
 function deliveryError(error){
-  resetCandidate();
+  deliveryRows=[];deliveryStatus='error';
+  $('delivery-tenant').replaceChildren();
+  displayGrant(false);
   $('delivery-note').textContent=error?.message||String(error);
-  $('delivery-login').disabled=false;
-}
-async function pollDelivery(epoch){
-  try{
-    const result=await invoke('distribution_account',{action:'poll'});
-    if(epoch!==deliveryEpoch)return;
-    if(result.retryAfterMs)deliveryTimer=setTimeout(()=>pollDelivery(epoch),result.retryAfterMs);
-    else showGrants(result);
-  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
 }
 function clearDelivery(){
-  clearTimeout(deliveryTimer);deliveryRows=[];deliveryEpoch++;
-  $('delivery-tenant').replaceChildren();displayGrant();
-  $('delivery-login').disabled=false;
-  $('delivery-login').textContent='验证企业授权';
-  $('delivery-logout').hidden=true;
-  $('delivery-note').textContent='仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。';
+  deliveryRows=[];deliveryEpoch++;deliveryQuery=null;deliveryStatus='idle';chosenChannel='';
+  $('delivery-tenant').replaceChildren();
+  $('delivery-login').textContent=employee?'刷新授权':'登录企业账号';
+  $('delivery-note').textContent='复用连接管理中的企业账号。已安装工作台可直接连接。';
+  displayGrant(false);
 }
-$('delivery-login').onclick=async()=>{
-  clearDelivery();
-  const epoch=deliveryEpoch;
-  $('delivery-login').disabled=true;
-  $('delivery-note').textContent='正在打开统一登录页…';
-  try{
-    const result=await invoke('distribution_account',{action:'start'});
-    if(epoch!==deliveryEpoch)return;
-    $('delivery-note').textContent='请在浏览器核对并输入校验码 '+result.userCode;
-    $('delivery-logout').hidden=false;
-    $('delivery-logout').textContent='取消认证';
-    deliveryTimer=setTimeout(()=>pollDelivery(epoch),result.retryAfterMs);
-  }catch(error){if(epoch===deliveryEpoch)deliveryError(error);}
+async function refreshDelivery(autoCheck=true){
+  if(!employee||catalogPhase!=='idle'||installRequested)return;
+  if(deliveryQuery)return deliveryQuery;
+  const epoch=deliveryEpoch, who=employee.username;
+  deliveryStatus='loading';
+  $('delivery-note').textContent='正在核验 '+who+' 的工作台授权…';
+  $('delivery-login').textContent='刷新授权';
+  resetCandidate();
+  const task=(async()=>{
+    try{
+      const result=await invoke('distribution_account',{action:'me'});
+      if(epoch!==deliveryEpoch||employee?.username!==who)return;
+      showGrants(result,autoCheck);
+    }catch(error){
+      if(epoch===deliveryEpoch)deliveryError(error);
+    }
+  })();
+  deliveryQuery=task;renderMaintenanceControls();
+  try{await task;}finally{
+    if(deliveryQuery===task){deliveryQuery=null;renderMaintenanceControls();}
+  }
+}
+$('delivery-login').onclick=()=>{
+  if(employee){void refreshDelivery();return;}
+  selectPane('connections');
+  $('catalog-username').focus();
 };
-$('delivery-logout').onclick=async()=>{
-  clearDelivery();
-  try{await invoke('distribution_account',{action:'logout'});}catch(error){deliveryError(error);}
-};
-$('delivery-tenant').onchange=displayGrant;
+$('delivery-tenant').onchange=()=>{chosenChannel='';displayGrant();};
 $('delivery-channel').onchange=async()=>{
   const select=$('delivery-channel'), next=select.value, revision=deliveryRevision;
   select.value=chosenChannel;
@@ -522,7 +587,7 @@ async function checkRelease(refresh=true){
       void checkRelease().catch(()=>{});
   }
 }
-$('checkRelease').onclick=()=>void checkRelease().catch(()=>{});
+$('checkRelease').onclick=()=>employee?void refreshDelivery():void checkRelease().catch(()=>{});
 $('app-channel').onchange=async()=>{
   const select=$('app-channel'), next=select.value;
   select.value=state.appChannel;
@@ -560,7 +625,7 @@ async function checkAllUpdates(){
   checkingAll=true;renderMaintenanceControls();
   $('maintenance-summary').textContent='正在检查客户端、本机运行环境与 灵妙工作台版本……';
   try{
-    const results=await Promise.allSettled([checkApp(),checkRelease()]);
+    const results=await Promise.allSettled([checkApp(),employee?refreshDelivery():checkRelease()]);
     const failed=results.filter(r=>r.status==='rejected').length;
     $('maintenance-summary').textContent=failed
       ?'部分检查未完成（'+failed+' 项），请查看各组件反馈。当前工作区不受影响。'
@@ -717,7 +782,7 @@ document.addEventListener('keydown',event=>{
 },true);
 const catalogKey='lingmiao.shell.catalog.origin.v1';
 let catalogEpoch=0,catalogTimer=null,catalogPhase='idle',employee=null,listing=false;
-let lastListing=0;
+let lastListing=0,catalogRows=[],catalogKeepaliveBusy=false;
 try{
   const config=JSON.parse(localStorage.getItem(catalogKey)??'{"issuer":"https://auth.agent-os.lingmiaoai.com/realms/agent-os","console":"https://console.agent-os.lingmiaoai.com"}');
   $('catalog-issuer').value=typeof config.issuer==='string'?config.issuer:'';
@@ -740,6 +805,7 @@ function catalogControls(){
   for(const id of ['catalog-refresh','catalog-logout','catalog-switch']){
     $(id).disabled=catalogPhase!=='idle'||busy||(id==='catalog-refresh'&&listing);
   }
+  if(switcherOpen)renderQuickConnections();
 }
 function stopChallenge(){
   clearTimeout(catalogTimer);
@@ -754,19 +820,30 @@ function showAccount(result){
   $('catalog-account').textContent=employee.username===employee.displayName?'':'@'+employee.username;
   $('catalog-company').textContent=new URL(result.console).hostname;
   $('catalog-storage').hidden=!!result.remembered;
-  catalogPhase='idle';stopChallenge();catalogFeedback('');catalogControls();
-  void refreshCatalog();
+  catalogPhase='idle';stopChallenge();catalogFeedback('');clearDelivery();catalogControls();
+  void refreshCatalog();void refreshDelivery(state.autoCheck);
 }
 function clearRows(){
+  catalogRows=[];lastListing=0;
   $('catalog-instances').replaceChildren();
   $('catalog-count').textContent='';
   $('catalog-result').textContent='';
   $('catalog-result').dataset.error='false';
 }
+async function connectCatalog(item,epoch,reload=false){
+  if(!employee||epoch!==catalogEpoch||catalogPhase!=='idle'||!catalogRows.includes(item))return;
+  const url=normalize(item.origin);
+  const result=await invoke('check_connection',{url});
+  if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
+    throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
+  if(!employee||epoch!==catalogEpoch||!catalogRows.includes(item))return;
+  await connect({id:'catalog:'+item.instanceId,name:item.name,url,enterprise:true,catalog:true},false,null,reload,true);
+}
 function renderCatalog(rows,epoch){
+  catalogRows=rows;
   const root=$('catalog-instances');
   $('catalog-count').textContent=String(rows.length);
-  $('catalog-result').textContent=rows.length?'选择实例后，在浏览器确认工作区登录。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
+  $('catalog-result').textContent=rows.length?'选择实例后，自动使用当前企业身份连接。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
   for(const item of rows){
     const row=document.createElement('div');row.className='instance';
     const details=document.createElement('div');details.className='details';
@@ -774,23 +851,15 @@ function renderCatalog(rows,epoch){
     const address=document.createElement('small');address.textContent=item.origin;
     details.append(title,address);row.append(details);
     const button=document.createElement('button');button.type='button';button.textContent='连接';
-    button.onclick=()=>run(async()=>{
-      if(!employee||epoch!==catalogEpoch||catalogPhase!=='idle')return;
-      const url=normalize(item.origin);
-      const result=await invoke('check_connection',{url});
-      if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
-        throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
-      if(!employee||epoch!==catalogEpoch)return;
-      await connect({id:crypto.randomUUID(),name:item.name,url,enterprise:true,catalog:true},false,null,true,true);
-    });
+    button.onclick=()=>run(()=>connectCatalog(item,epoch));
     row.append(button);root.append(row);
   }
 }
 async function refreshCatalog(){
   if(!employee||listing||catalogPhase!=='idle')return;
   const epoch=++catalogEpoch;
-  listing=true;clearRows();catalogControls();
-  $('catalog-result').textContent='正在查询已授权实例…';
+  listing=true;clearRows();
+  $('catalog-result').textContent='正在查询已授权实例…';catalogControls();
   try{
     const result=await invoke('catalog_instances');
     if(epoch!==catalogEpoch)return;
@@ -864,16 +933,29 @@ async function restoreCatalog(){
     catalogPhase='recovery';catalogFeedback(error?.message||String(error),true);catalogControls();
   }
 }
+async function keepCatalogAlive(){
+  if(!employee||catalogPhase!=='idle'||catalogKeepaliveBusy||busy||listing)return;
+  const epoch=catalogEpoch;
+  catalogKeepaliveBusy=true;
+  try{
+    const result=await invoke('catalog_keepalive');
+    if(epoch!==catalogEpoch||!employee||catalogPhase!=='idle')return;
+    if(result==='expired')await leaveCatalog(false,true);
+  }catch{
+    // Transport, vault or profile verification failure is not proof of expiry.
+    // Keep the UI intact and retry; APIs continue to enforce live permissions.
+  }finally{catalogKeepaliveBusy=false;}
+}
 async function leaveCatalog(switching,expired=false){
   if((busy&&!expired)||!['idle','recovery'].includes(catalogPhase))return;
-  ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();catalogControls();
+  ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();clearDelivery();catalogControls();
   catalogFeedback('正在退出企业账号…');
   try{
     await invoke('catalog_logout');
     if(active?.catalog){
       active=null;clearInterval(poll);status('未连接');$('currentName').textContent='选择工作环境';
     }
-    employee=null;lastListing=0;catalogPhase='idle';
+    employee=null;lastListing=0;catalogPhase='idle';clearDelivery();
     for(const id of ['catalog-name','catalog-account','catalog-company'])$(id).textContent='';
     $('catalog-username').value='';$('catalog-settings').open=false;
     catalogFeedback(expired?'企业登录已失效，请重新登录。':switching?'请输入另一位员工的用户名，验证时请在浏览器切换为相同账号。':'已退出灵妙企业账号。本机连接和系统浏览器登录保持不变。');
@@ -889,6 +971,10 @@ $('catalog-switch').onclick=()=>leaveCatalog(true);
 $('catalog-logout').onclick=$('catalog-forget').onclick=()=>leaveCatalog(false);
 $('catalog-retry').onclick=restoreCatalog;
 void restoreCatalog();
+setInterval(keepCatalogAlive,60000);
+window.addEventListener('online',()=>void keepCatalogAlive());
+window.addEventListener('focus',()=>void keepCatalogAlive());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void keepCatalogAlive();});
 $('discover').onclick=()=>run(()=>local('discover'));
 $('start').onclick=()=>run(()=>local('start_local'));
 $('new').onclick=()=>edit(null);

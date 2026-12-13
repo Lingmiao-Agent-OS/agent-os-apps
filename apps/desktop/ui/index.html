@@ -129,7 +129,7 @@
     <section class="card" id="workbench-update-card" data-pane="workbench">
       <div class="row card-heading"><div><h2>CloudCLI 版本更新</h2><p class="detail">独立于 APP 更新；新版本安装成功后，手动重启工作台生效。</p></div><button id="checkRelease">检查更新</button></div>
       <label class="app-channel">发行渠道
-        <select id="delivery-channel" disabled><option value="">请先验证企业授权</option></select>
+        <select id="delivery-channel" disabled><option value="">尚未获取发行授权</option></select>
       </label>
       <div class="workbench-release">
         <p id="releaseInfo" role="status" class="detail">安装或更新前，请先验证企业授权并选择发行渠道。</p>
@@ -149,9 +149,9 @@
     <section class="card" id="workbench-authorization-card" data-pane="workbench">
       <div class="delivery workbench-authorization">
         <div class="row card-heading"><h2>工作台授权</h2>
-          <button id="delivery-login">验证企业授权</button><button id="delivery-logout" hidden>退出授权</button>
+          <button id="delivery-login">登录企业账号</button>
         </div>
-        <p id="delivery-note" class="detail" role="status">仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。</p>
+        <p id="delivery-note" class="detail" role="status">复用连接管理中的企业账号。已安装工作台可直接连接。</p>
         <div id="delivery-fields" class="catalog-fields" hidden>
           <label>所属企业<select id="delivery-tenant"></select></label>
         </div>

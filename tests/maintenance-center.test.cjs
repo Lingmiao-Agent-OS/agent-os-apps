@@ -70,3 +70,10 @@ test('workbench return requires a managed preview and a lower stable target',()=
   assert.equal(policy.workbenchAction({installedVersion},'1.37.12.7-rc.1','stable'),null);
   assert.deepEqual(policy.workbenchAction({installedVersion},'1.37.12.6','stable'),{version:'1.37.12.6',downgradeFrom:null});
 });
+
+test('workbench delivery uses the employee session, never a second interactive login',()=>{
+  const shell=read('apps/desktop/ui/main.js');
+  assert.ok(shell.includes("invoke('distribution_account',{action:'me'})"));
+  assert.ok(!shell.includes("invoke('distribution_account',{action:'start'})"));
+  assert.ok(!shell.includes("invoke('distribution_account',{action:'poll'})"));
+});
