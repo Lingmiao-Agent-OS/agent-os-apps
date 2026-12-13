@@ -1,9 +1,9 @@
 {
-  "version": "1.2.7",
+  "version": "1.2.8",
   "channel": "stable",
-  "source": "8eba24a3beb6d8500c95487d6b409a41ffe6d3fb",
-  "macRun": "49119392798",
-  "windowsRun": "49119392188",
+  "source": "60a5c774abdee066f5619a0ada74ea486ef32ec6",
+  "macRun": "49127252127",
+  "windowsRun": "49127252196",
   "pruneOlderStableReleases": true,
-  "releaseNotes": "修复 CloudCLI 安装和更新时 npm 反复联网导致的十分钟安装超时（PR #22）。优先使用本地 npm 缓存，缺失依赖仍可联网，限制单次请求耗时及重试次数。保留原有 600 秒总上限、签名校验、文件校验、健康检查和切换逻辑，不修改全局 npm 配置。"
+  "releaseNotes": "实例选择菜单改为独立半透明浮层，展开和收起不改变工作区的位置和尺寸；保留本机、企业授权及手动连接分组、键盘选择、退出和权限校验。延续 1.2.7 的安装更新修复。"
 }
