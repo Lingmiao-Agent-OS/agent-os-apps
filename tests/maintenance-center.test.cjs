@@ -36,8 +36,14 @@ test('scope and native settings intent are restricted to the selected instance',
 });
 test('maintenance UI exposes persistent tabs and manual update paths without expanding remote IPC',()=>{
   const html=read('apps/desktop/ui/index.html'),js=read('apps/desktop/ui/main.js'),rust=read('apps/desktop/src-tauri/src/main.rs');
-  for(const id of ['tab-general','tab-maintenance','tab-connections','app-check','app-download','check-all','auto-check','runtime-card','instance-dependencies'])
+  for(const id of ['tab-general','tab-maintenance','tab-workbench','tab-instance-tools','tab-connections','app-check','app-download','check-all','auto-check','runtime-card','instance-dependencies','workbench-service-card','workbench-update-card','workbench-authorization-card','workbench-update-dot','app-update-dot'])
     assert.match(html,new RegExp('id="'+id+'"'));
+  for(const [id,pane] of [['app-update-card','maintenance'],['workbench-service-card','workbench'],['workbench-update-card','workbench'],['workbench-authorization-card','workbench'],['runtime-card','workbench']])
+    assert.match(html,new RegExp('id="'+id+'" data-pane="'+pane+'"'));
+  assert.match(html,/data-pane="instance-tools" id="instance-dependencies"/);
+  assert.match(html,/id="installRelease" class="primary" disabled/);
+  assert.doesNotMatch(js,/\$\('installRelease'\)\.hidden/);
+  assert.match(js,/if\(!row\?\.device \|\| row\.status!=='active' \|\| !channel\)/);
   assert.match(js,/void checkAllUpdates\(/);
   assert.match(js,/workspace_settings/);
   assert.match(rust,/async fn desktop_update_download/);
