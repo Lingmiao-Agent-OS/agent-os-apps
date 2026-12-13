@@ -32,3 +32,15 @@ test('catalog keeps credentials in native code and validates chosen enterprise i
   assert.match(html,/id="catalog-code"/);
   assert.match(read('apps/desktop/src-tauri/tauri.conf.json'),/connect-src ipc: http:\/\/ipc\.localhost/);
 });
+
+test('quick switch reuses the employee directory without persisting enterprise rows or bypassing native authorization',()=>{
+  const ui=read('apps/desktop/ui/main.js'),main=read('apps/desktop/src-tauri/src/main.rs');
+  assert.match(ui,/for\(const item of catalogRows\)/);
+  assert.match(ui,/catalogRows=\[\];lastListing=0/);
+  assert.match(ui,/connectCatalog\(item,epoch\)/);
+  assert.match(ui,/if\(!active\.catalog\)\{state\.last=active\.id;save\(\);\}/);
+  const authorize=main.indexOf('state.catalog.lock().await.instances().await?');
+  const reuse=main.indexOf('workspace.label.starts_with("workspace-catalog-") == from_catalog');
+  assert.ok(authorize>=0&&reuse>authorize);
+  assert.match(main,/builder.incognito\(true\)/);
+});
