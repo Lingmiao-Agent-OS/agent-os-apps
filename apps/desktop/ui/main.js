@@ -176,6 +176,45 @@ function quickRow(name, address, selected, action){
   button.onclick=action;
   return button;
 }
+function quickGroup(list,text){
+  const heading=document.createElement('p');heading.className='quick-group';heading.textContent=text;list.append(heading);
+}
+function renderQuickConnections(){
+  const list=$('quick-connections');
+  const focused=document.activeElement?.dataset?.quickId;
+  list.replaceChildren();
+  const addSaved=item=>{
+    const selected=!active?.catalog&&active?.id===item.id;
+    const row=quickRow(label(item),item.url,selected,()=>run(()=>selected&&!expanded?toggleSwitcher():connect(item)));
+    row.dataset.quickId='saved:'+item.id;list.append(row);
+  };
+  quickGroup(list,'本机工作台');
+  const localItem=state.items.find(item=>item.id==='local');
+  if(localItem)addSaved(localItem);
+  else{
+    const row=quickRow('本地 CloudCLI','发现或启动本机服务',false,()=>run(()=>local('start_local')));
+    row.dataset.quickId='local-discover';list.append(row);
+  }
+  if(employee&&catalogPhase==='idle'){
+    quickGroup(list,'企业授权实例 · '+employee.username);
+    const epoch=catalogEpoch;
+    for(const item of catalogRows){
+      const id='catalog:'+item.instanceId;
+      const selected=!!active?.catalog&&active.id===id;
+      const row=quickRow(item.name,item.origin,selected,
+        ()=>run(()=>selected&&!expanded?toggleSwitcher():connectCatalog(item,epoch)));
+      row.dataset.quickId=id;list.append(row);
+    }
+    if(!catalogRows.length){
+      const message=document.createElement('p');message.className='quick-empty';
+      message.textContent=listing?'正在查询已授权实例…':$('catalog-result').textContent||'尚未分配可用实例';
+      list.append(message);
+    }
+  }
+  const saved=state.items.filter(item=>item.id!=='local');
+  if(saved.length){quickGroup(list,'手动连接');for(const item of saved)addSaved(item);}
+  if(focused){const row=Array.from(list.querySelectorAll('button')).find(b=>b.dataset.quickId===focused);row?.focus();}
+}
 async function toggleSwitcher(){
   if(switcherOpen){
     await invoke('switcher',{open:false});
@@ -183,21 +222,13 @@ async function toggleSwitcher(){
     $('current').focus();
     return;
   }
-  const list=$('quick-connections');
-  list.replaceChildren();
-  if(!state.items.some(item=>item.id==='local')){
-    list.append(quickRow('本地 CloudCLI','发现或启动本机服务',false,
-      ()=>run(()=>local('start_local'))));
-  }
-  for(const item of state.items){
-    const selected=active?.id===item.id;
-    list.append(quickRow(label(item),item.url,selected,
-      ()=>run(()=>selected && !expanded ? toggleSwitcher() : connect(item))));
-  }
   await invoke('switcher',{open:true});
   switcherOpen=true;
   $('quick-switcher').hidden=false;
-  (list.querySelector('[aria-current]') || list.firstElementChild).focus();
+  renderQuickConnections();
+  const list=$('quick-connections');
+  (list.querySelector('[aria-current]')||list.querySelector('button'))?.focus();
+  if(employee&&!listing&&Date.now()-lastListing>30000)void refreshCatalog();
 }
 async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false, auth=null){
   const url=normalize(item.url);
@@ -717,7 +748,7 @@ document.addEventListener('keydown',event=>{
 },true);
 const catalogKey='lingmiao.shell.catalog.origin.v1';
 let catalogEpoch=0,catalogTimer=null,catalogPhase='idle',employee=null,listing=false;
-let lastListing=0;
+let lastListing=0,catalogRows=[];
 try{
   const config=JSON.parse(localStorage.getItem(catalogKey)??'{"issuer":"https://auth.agent-os.lingmiaoai.com/realms/agent-os","console":"https://console.agent-os.lingmiaoai.com"}');
   $('catalog-issuer').value=typeof config.issuer==='string'?config.issuer:'';
@@ -740,6 +771,7 @@ function catalogControls(){
   for(const id of ['catalog-refresh','catalog-logout','catalog-switch']){
     $(id).disabled=catalogPhase!=='idle'||busy||(id==='catalog-refresh'&&listing);
   }
+  if(switcherOpen)renderQuickConnections();
 }
 function stopChallenge(){
   clearTimeout(catalogTimer);
@@ -758,12 +790,23 @@ function showAccount(result){
   void refreshCatalog();
 }
 function clearRows(){
+  catalogRows=[];lastListing=0;
   $('catalog-instances').replaceChildren();
   $('catalog-count').textContent='';
   $('catalog-result').textContent='';
   $('catalog-result').dataset.error='false';
 }
+async function connectCatalog(item,epoch,reload=false){
+  if(!employee||epoch!==catalogEpoch||catalogPhase!=='idle'||!catalogRows.includes(item))return;
+  const url=normalize(item.origin);
+  const result=await invoke('check_connection',{url});
+  if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
+    throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
+  if(!employee||epoch!==catalogEpoch||!catalogRows.includes(item))return;
+  await connect({id:'catalog:'+item.instanceId,name:item.name,url,enterprise:true,catalog:true},false,null,reload,true);
+}
 function renderCatalog(rows,epoch){
+  catalogRows=rows;
   const root=$('catalog-instances');
   $('catalog-count').textContent=String(rows.length);
   $('catalog-result').textContent=rows.length?'选择实例后，在浏览器确认工作区登录。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
@@ -774,23 +817,15 @@ function renderCatalog(rows,epoch){
     const address=document.createElement('small');address.textContent=item.origin;
     details.append(title,address);row.append(details);
     const button=document.createElement('button');button.type='button';button.textContent='连接';
-    button.onclick=()=>run(async()=>{
-      if(!employee||epoch!==catalogEpoch||catalogPhase!=='idle')return;
-      const url=normalize(item.origin);
-      const result=await invoke('check_connection',{url});
-      if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
-        throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
-      if(!employee||epoch!==catalogEpoch)return;
-      await connect({id:crypto.randomUUID(),name:item.name,url,enterprise:true,catalog:true},false,null,true,true);
-    });
+    button.onclick=()=>run(()=>connectCatalog(item,epoch));
     row.append(button);root.append(row);
   }
 }
 async function refreshCatalog(){
   if(!employee||listing||catalogPhase!=='idle')return;
   const epoch=++catalogEpoch;
-  listing=true;clearRows();catalogControls();
-  $('catalog-result').textContent='正在查询已授权实例…';
+  listing=true;clearRows();
+  $('catalog-result').textContent='正在查询已授权实例…';catalogControls();
   try{
     const result=await invoke('catalog_instances');
     if(epoch!==catalogEpoch)return;
