@@ -32,14 +32,16 @@
     <div id="notice" role="status"></div>
     <nav class="settings-tabs" aria-label="设置分类">
       <button type="button" id="tab-general" data-tab="general">常规设置</button>
-      <button type="button" id="tab-maintenance" data-tab="maintenance" aria-current="page">环境与更新</button>
       <button type="button" id="tab-connections" data-tab="connections">连接管理</button>
+      <button type="button" id="tab-workbench" data-tab="workbench" aria-current="page">本机工作台<span id="workbench-update-dot" class="tab-update-dot" aria-label="工作台有更新或待重启" hidden></span></button>
+      <button type="button" id="tab-maintenance" data-tab="maintenance">APP 更新<span id="app-update-dot" class="tab-update-dot" aria-label="APP 有更新" hidden></span></button>
+      <button type="button" id="tab-instance-tools" data-tab="instance-tools">实例工具</button>
       <button type="button" data-tab="claude">Claude Code</button>
       <button type="button" data-tab="codex">Codex</button>
     </nav>
     <section class="card" id="local-agent" hidden>
       <div class="row card-heading"><h2 id="agent-name">本机工具</h2><span class="scope-tag">仅本机</span></div>
-      <p class="detail">这里的操作只影响这台电脑。远程工作区请在「环境与更新」管理。</p>
+      <p class="detail">这里的操作只影响这台电脑。当前连接实例的工具请在「实例工具」管理。</p>
       <div class="agent-info">
         <strong id="agent-version"></strong>
         <div id="agent-executable"></div>
@@ -89,13 +91,13 @@
         <label class="theme-option"><input type="radio" name="theme" value="dark"><span><i class="theme-icon moon" aria-hidden="true"></i>深色</span></label>
       </div>
     </section>
-    <section class="card update-header" data-pane="maintenance">
-      <div class="row card-heading"><div><h2>环境与更新</h2><p class="detail">首次安装与日常维护共用，检查不影响正在运行的任务。</p></div><button id="check-all">检查全部</button></div>
+    <section class="card update-header" data-pane="general" hidden>
+      <div class="row card-heading"><div><h2>更新偏好</h2><p class="detail">分别检查灵妙 APP 和本机工作台，检查不会影响正在运行的任务。</p></div><button id="check-all">检查全部</button></div>
       <label class="auto-check"><input id="auto-check" type="checkbox">启动后自动检查更新（仅检查，不自动安装）</label>
       <p id="maintenance-summary" class="detail" role="status"></p>
     </section>
-    <section class="card" data-pane="maintenance">
-      <div class="row card-heading"><div><h2>灵妙 APP</h2><p id="app-current" class="detail">正在读取当前版本</p></div><button id="app-check">检查更新</button></div>
+    <section class="card" id="app-update-card" data-pane="maintenance" hidden>
+      <div class="row card-heading"><div><h2>灵妙 APP 更新</h2><p id="app-current" class="detail">正在读取当前版本</p></div><button id="app-check">检查更新</button></div>
       <label class="app-channel">发行渠道
         <select id="app-channel"><option value="stable">正式版</option><option value="preview">预览版（Beta / RC）</option></select>
       </label>
@@ -109,32 +111,8 @@
       <div class="row actions"><button id="app-download" class="primary" hidden>下载安装包</button><button id="app-downloads" hidden>打开下载目录</button><button id="app-releases">发布页</button></div>
       <p class="detail">下载后校验 SHA-256，请手动安装。APP 不会自动覆盖或跳过系统安全检查。</p>
     </section>
-    <section class="card" id="runtime-card" data-pane="maintenance">
-      <div class="row card-heading"><h2>Node.js / npm</h2><button id="recheck-runtime">重新检测</button></div>
-      <p id="runtime-status" class="detail" role="status">正在检查本地环境</p>
-      <div id="runtime-guide" class="runtime-guide" hidden><strong>本地 CloudCLI 安装要求 Node.js 22+ 及 npm</strong><p id="runtime-problem" class="detail" role="status"></p></div>
-      <div class="row actions"><button id="get-node">官方安装 / 更新 Node.js</button></div>
-      <p class="detail">仅连接远程实例时，不要求安装本地 Node.js。</p>
-    </section>
-    <section class="card" data-pane="maintenance">
-      <div class="row card-heading"><h2>本机灵妙工作台</h2><button id="checkRelease">检查版本</button></div>
-      <div class="delivery">
-        <div class="row card-heading"><strong>工作台授权</strong>
-          <button id="delivery-login">验证企业授权</button><button id="delivery-logout" hidden>退出授权</button>
-        </div>
-        <p id="delivery-note" class="detail" role="status">仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。</p>
-        <div id="delivery-fields" class="catalog-fields" hidden>
-          <label>所属企业<select id="delivery-tenant"></select></label>
-          <label>发行渠道<select id="delivery-channel"></select></label>
-        </div>
-        <div id="delivery-form" hidden>
-          <div class="catalog-fields">
-            <label>设备名称<input id="delivery-label" maxlength="64" value="我的电脑"></label>
-            <label>企业序列号<input id="delivery-serial" type="password" autocomplete="off" maxlength="128" placeholder="仅在激活时使用"></label>
-          </div>
-          <div class="row actions"><button class="primary" id="delivery-activate">激活本机</button></div>
-        </div>
-      </div>
+    <section class="card" id="workbench-service-card" data-pane="workbench">
+      <div class="row card-heading"><div><h2>本机灵妙工作台</h2><p class="detail">CloudCLI · 独立运行的本地核心工作台</p></div><span id="workbench-status" class="scope-tag" role="status">正在检测</span></div>
       <div class="version-grid">
         <div><span class="version-label">本机安装</span><p id="installedVersion">正在检查</p></div>
         <div><span class="version-label">本机运行</span><p id="runningVersion">正在检查</p></div>
@@ -145,10 +123,17 @@
         <button id="discover">发现本机服务</button><button id="start" class="primary">启动本机</button>
         <button id="restart-service" hidden>重启服务</button>
         <button id="stop-service" hidden>停止服务</button>
-        <button id="installRelease" class="primary" hidden>安装 CloudCLI</button>
       </div>
       <p class="detail" role="status" id="service-result"></p>
-      <p id="releaseInfo" role="status" class="detail"></p>
+    </section>
+    <section class="card" id="workbench-update-card" data-pane="workbench">
+      <div class="row card-heading"><div><h2>CloudCLI 版本更新</h2><p class="detail">独立于 APP 更新；新版本安装成功后，手动重启工作台生效。</p></div><button id="checkRelease">检查更新</button></div>
+      <label class="app-channel">发行渠道
+        <select id="delivery-channel" disabled><option value="">请先验证企业授权</option></select>
+      </label>
+      <div class="workbench-release">
+        <p id="releaseInfo" role="status" class="detail">安装或更新前，请先验证企业授权并选择发行渠道。</p>
+        <div class="row actions"><button id="installRelease" class="primary" disabled>安装或更新 CloudCLI</button></div>
       <div id="workbench-metadata" class="release-metadata" hidden>
         <span id="workbench-published"></span>
         <details><summary>更新说明</summary><p id="workbench-notes" dir="auto"></p></details>
@@ -159,8 +144,34 @@
         <p id="install-detail" class="detail"></p>
         <details><summary>实时安装活动</summary><pre id="install-log"></pre></details>
       </section>
+      </div>
     </section>
-    <section class="card" data-pane="maintenance" id="instance-dependencies">
+    <section class="card" id="workbench-authorization-card" data-pane="workbench">
+      <div class="delivery workbench-authorization">
+        <div class="row card-heading"><h2>工作台授权</h2>
+          <button id="delivery-login">验证企业授权</button><button id="delivery-logout" hidden>退出授权</button>
+        </div>
+        <p id="delivery-note" class="detail" role="status">仅在本机安装或更新灵妙工作台时需要授权。已有工作台可直接连接。</p>
+        <div id="delivery-fields" class="catalog-fields" hidden>
+          <label>所属企业<select id="delivery-tenant"></select></label>
+        </div>
+        <div id="delivery-form" hidden>
+          <div class="catalog-fields">
+            <label>设备名称<input id="delivery-label" maxlength="64" value="我的电脑"></label>
+            <label>企业序列号<input id="delivery-serial" type="password" autocomplete="off" maxlength="128" placeholder="仅在激活时使用"></label>
+          </div>
+          <div class="row actions"><button class="primary" id="delivery-activate">激活本机</button></div>
+        </div>
+      </div>
+    </section>
+    <section class="card" id="runtime-card" data-pane="workbench">
+      <div class="row card-heading"><h2>Node.js / npm</h2><button id="recheck-runtime">重新检测</button></div>
+      <p id="runtime-status" class="detail" role="status">正在检查本地环境</p>
+      <div id="runtime-guide" class="runtime-guide" hidden><strong>本地 CloudCLI 安装要求 Node.js 22+ 及 npm</strong><p id="runtime-problem" class="detail" role="status"></p></div>
+      <div class="row actions"><button id="get-node">官方安装 / 更新 Node.js</button></div>
+      <p class="detail">仅连接远程实例时，不要求安装本地 Node.js。</p>
+    </section>
+    <section class="card" data-pane="instance-tools" id="instance-dependencies" hidden>
       <div class="row card-heading"><h2>当前实例的开发依赖</h2><span id="instance-scope" class="scope-tag">尚未连接</span></div>
       <p id="dependency-target" class="detail">先连接 CloudCLI，再管理该实例的开发工具。</p>
       <div class="dependency-row"><div><strong>Claude Code / Codex</strong><p class="detail">检测版本、安装更新和模型认证</p></div><button data-settings-tab="agents" disabled>Agents 设置</button></div>
