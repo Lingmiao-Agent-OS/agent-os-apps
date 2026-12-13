@@ -21,7 +21,7 @@ const SWITCHER_HEIGHT: f64 = 328.0;
 const WORKSPACE_LIMIT: usize = 4;
 const SHELL: &str = "shell";
 #[derive(Clone)]
-struct Workspace { url: Url, label: String }
+struct Workspace { url: Url, label: String, catalog_id: Option<String> }
 
 #[derive(Clone, Default)]
 struct Layout {
@@ -32,11 +32,18 @@ struct Layout {
 }
 
 impl Layout {
-    fn remember(&mut self, url: Url, label: String) -> Vec<Workspace> {
+    fn revoked_catalog_labels(&self, allowed: &[catalog::Instance]) -> Vec<String> {
+        self.workspaces.iter()
+            .filter(|w| w.catalog_id.as_deref().is_some_and(|id|
+                !allowed.iter().any(|row| row.matches(id, &w.url))))
+            .map(|w| w.label.clone()).collect()
+    }
+
+    fn remember(&mut self, url: Url, label: String, catalog_id: Option<String>) -> Vec<Workspace> {
         let (mut retired, mut retained): (Vec<_>, Vec<_>) = self.workspaces.drain(..)
             .filter(|workspace| workspace.label != label)
             .partition(|workspace| workspace.url == url && workspace.label.starts_with("workspace-catalog-") == label.starts_with("workspace-catalog-"));
-        retained.push(Workspace { url, label });
+        retained.push(Workspace { url, label, catalog_id });
         if retained.len() > WORKSPACE_LIMIT {
             retired.push(retained.remove(0));
         }
@@ -111,9 +118,10 @@ async fn connect(
     enterprise_verifier: Option<String>,
     local_auth: Option<String>,
     catalog_instance: Option<bool>,
+    catalog_instance_id: Option<String>,
 ) -> Result<(), String> {
     trusted(&webview)?;
-    connect_workspace(app,url,credentials,reload,enterprise_verifier,local_auth,catalog_instance,false).await.map(|_|())
+    connect_workspace(app,url,credentials,reload,enterprise_verifier,local_auth,catalog_instance,catalog_instance_id,false).await.map(|_|())
 }
 
 async fn connect_workspace(
@@ -124,6 +132,7 @@ async fn connect_workspace(
     enterprise_verifier: Option<String>,
     local_auth: Option<String>,
     catalog_instance: Option<bool>,
+    catalog_instance_id: Option<String>,
     recover_only: bool,
 ) -> Result<&'static str, String> {
     let state = app.state::<Host>();
@@ -133,19 +142,25 @@ async fn connect_workspace(
     let target = normalize(&url)?;
     let window = app.get_window("main").ok_or("窗口不存在")?;
     let from_catalog = catalog_instance.unwrap_or(false);
-    if recover_only {
-        let layout=state.layout.lock().map_err(error)?;
-        if layout.panel || layout.switcher || !layout.workspaces.iter().any(|w|
-            Some(&w.label)==layout.active.as_ref() && w.url==target && w.label.starts_with("workspace-catalog-")) {
-            return Ok("inactive");
-        }
+    let catalog_instance_id = if recover_only {
+        // Renewal is bound to the active native view, never a fresh ID from the URL.
+        let layout = state.layout.lock().map_err(error)?;
+        if layout.panel || layout.switcher { return Ok("inactive"); }
+        let id = layout.workspaces.iter().find(|w|
+            Some(&w.label) == layout.active.as_ref() && w.url == target)
+            .and_then(|w| w.catalog_id.clone());
+        if id.is_none() { return Ok("inactive"); }
+        id
+    } else { catalog_instance_id };
+    if from_catalog != catalog_instance_id.is_some() {
+        return Err("请刷新企业目录后重新连接。".into());
     }
-    if from_catalog && !recover_only {
+    if let Some(id) = catalog_instance_id.as_deref().filter(|_| !recover_only) {
         if enterprise_verifier.is_none() || credentials.is_some() || local_auth.is_some() {
             return Err("请通过企业账号连接已授权实例。".into());
         }
         let current = state.catalog.lock().await.instances().await?;
-        if !current.instances.iter().any(|row| Url::parse(&row.origin).ok().as_ref()==Some(&target)) {
+        if !current.instances.iter().any(|row| row.matches(id, &target)) {
             return Err("该实例的授权已变更，请刷新列表。".into());
         }
     }
@@ -158,17 +173,18 @@ async fn connect_workspace(
     let mut replaced_view=None;
     if credentials.is_none() && (from_catalog || !reload.unwrap_or(false) && enterprise_verifier.is_none()) {
         let cached = state.layout.lock().map_err(error)?.workspaces.iter()
-            .find(|workspace| workspace.url == target && workspace.label.starts_with("workspace-catalog-") == from_catalog)
+            .find(|workspace| workspace.url == target && workspace.label.starts_with("workspace-catalog-") == from_catalog
+                && workspace.catalog_id == catalog_instance_id)
             .map(|workspace| workspace.label.clone());
         if let Some(view) = cached.and_then(|label| app.get_webview(&label)) {
             if from_catalog {
                 match connection::native_session(&view,&target).await? {
                     connection::NativeSession::Ready if !reload.unwrap_or(false) => {
-                        if !recover_only {activate_workspace(&window,&app,target,&view)?;}
+                        if !recover_only {activate_workspace(&window,&app,target,&view,catalog_instance_id)?;}
                         return Ok("ready");
                     }
                     connection::NativeSession::Waiting if !reload.unwrap_or(false) => {
-                        if !recover_only {activate_workspace(&window,&app,target,&view)?;}
+                        if !recover_only {activate_workspace(&window,&app,target,&view,catalog_instance_id)?;}
                         return Ok("waiting");
                     }
                     connection::NativeSession::Expired(marker) if recover_only => {
@@ -180,7 +196,7 @@ async fn connect_workspace(
                 }
                 replaced_view=Some(view);
             } else {
-                activate_workspace(&window,&app,target,&view)?;
+                activate_workspace(&window,&app,target,&view,catalog_instance_id)?;
                 return Ok("ready");
             }
         } else if recover_only {return Ok("inactive");}
@@ -190,8 +206,8 @@ async fn connect_workspace(
         if !check.supports_enterprise() {
             return Err("目标 CloudCLI 尚未启用企业认证或未初始化 Owner".into());
         }
-        if from_catalog {
-            let ticket=state.catalog.lock().await.instance_ticket(&target).await?;
+        if let Some(id) = catalog_instance_id.as_deref() {
+            let ticket=state.catalog.lock().await.instance_ticket(&target,id).await?;
             Some(connection::native_handoff(&target,verifier,&ticket,resume_marker.as_deref()).await?)
         } else {
             Some(connection::enterprise_handoff(&target, verifier)?)
@@ -259,7 +275,7 @@ async fn connect_workspace(
         }
       }
     }
-    if let Err(err) = activate_workspace(&window, &app, target, &view) {
+    if let Err(err) = activate_workspace(&window, &app, target, &view, catalog_instance_id) {
         let _ = view.close();
         return Err(err);
     }
@@ -272,10 +288,10 @@ async fn catalog_maintain(webview:Webview,app:AppHandle,url:String)->Result<&'st
     let mut bytes=[0u8;32];
     getrandom::fill(&mut bytes).map_err(|_| "无法生成企业会话交接凭据")?;
     let verifier=bytes.iter().map(|b|format!("{b:02x}")).collect();
-    connect_workspace(app,url,None,Some(false),Some(verifier),None,Some(true),true).await
+    connect_workspace(app,url,None,Some(false),Some(verifier),None,Some(true),None,true).await
 }
 
-fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview) -> Result<(), String> {
+fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview, catalog_id: Option<String>) -> Result<(), String> {
     let state = app.state::<Host>();
     let previous = state.layout.lock().map_err(error)?.clone();
     let label = view.label().to_owned();
@@ -289,7 +305,7 @@ fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview
         state.active = Some(label.clone());
         state.panel = false;
         state.switcher = false;
-        state.remember(url, label)
+        state.remember(url, label, catalog_id)
     };
     if let Err(err) = layout(window, app) {
         let _ = view.hide();
@@ -699,10 +715,54 @@ async fn catalog_keepalive(webview: Webview, app: AppHandle) -> Result<&'static 
     app.state::<Host>().catalog.lock().await.keepalive().await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectoryUpdate {
+    #[serde(flatten)]
+    listing: catalog::Listing,
+    workspace_closed: bool,
+}
+
 #[tauri::command]
-async fn catalog_instances(webview: Webview, app: AppHandle) -> Result<Option<catalog::Listing>,String> {
+async fn catalog_instances(webview: Webview, app: AppHandle) -> Result<Option<DirectoryUpdate>,String> {
     trusted(&webview)?;
-    app.state::<Host>().catalog.lock().await.listing().await
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    let Some(listing) = state.catalog.lock().await.listing().await? else {
+        return Ok(None);
+    };
+    // Only an authoritative directory response may retire a workspace. A
+    // transport error is not evidence of revocation. CloudCLI still enforces
+    // every capability check independently of this shell.
+    let workspace_closed = retire_catalog_views(&app, &listing.instances).await?;
+    Ok(Some(DirectoryUpdate { listing, workspace_closed }))
+}
+
+async fn retire_catalog_views(app: &AppHandle, allowed: &[catalog::Instance]) -> Result<bool, String> {
+    let state = app.state::<Host>();
+    let labels = state.layout.lock().map_err(error)?.revoked_catalog_labels(allowed);
+    if labels.is_empty() { return Ok(false); }
+    let workspaces = state.layout.lock().map_err(error)?.workspaces.clone();
+    for workspace in workspaces.iter().filter(|w| labels.contains(&w.label)) {
+        if let Some(view) = app.get_webview(&workspace.label) {
+            let _ = connection::native_logout(&view,&workspace.url).await;
+            view.close().map_err(error)?;
+        }
+    }
+    let closed = {
+        let mut display = state.layout.lock().map_err(error)?;
+        display.workspaces.retain(|w| !labels.contains(&w.label));
+        let closed = display.active.as_ref().is_some_and(|label| labels.contains(label));
+        if closed {
+            display.active = None;
+            display.panel = true;
+            display.switcher = false;
+        }
+        closed
+    };
+    let window = app.get_window("main").ok_or("窗口不存在")?;
+    layout(&window, app).map_err(error)?;
+    Ok(closed)
 }
 
 #[tauri::command]
@@ -710,26 +770,7 @@ async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
     trusted(&webview)?;
     let state=app.state::<Host>();
     let _gate=state.gate.lock().await;
-    let workspaces: Vec<_>=state.layout.lock().map_err(error)?.workspaces.iter()
-        .filter(|w| w.label.starts_with("workspace-catalog-"))
-        .cloned().collect();
-    let labels:Vec<_>=workspaces.iter().map(|w|w.label.clone()).collect();
-    for workspace in &workspaces {
-        if let Some(view)=app.get_webview(&workspace.label) {
-            let _=connection::native_logout(&view,&workspace.url).await;
-            view.close().map_err(error)?;
-        }
-    }
-    {
-        let mut display=state.layout.lock().map_err(error)?;
-        display.workspaces.retain(|w|!labels.contains(&w.label));
-        if display.active.as_ref().is_some_and(|label|labels.contains(label)) {
-            display.active=None;
-            display.panel=true;
-        }
-    }
-    let window=app.get_window("main").ok_or("窗口不存在")?;
-    layout(&window,&app).map_err(error)?;
+    retire_catalog_views(&app, &[]).await?;
     let mut session=state.catalog.lock().await;
     *state.delivery.lock().await=distribution::Session::default();
     session.logout().await
@@ -1003,26 +1044,42 @@ mod tests {
     fn enterprise_and_personal_views_of_same_origin_stay_isolated() {
         let mut layout = Layout::default();
         let url = normalize("https://team.example/").unwrap();
-        assert!(layout.remember(url.clone(), "workspace-1".into()).is_empty());
-        assert!(layout.remember(url.clone(), "workspace-catalog-2".into()).is_empty());
+        assert!(layout.remember(url.clone(), "workspace-1".into(), None).is_empty());
+        assert!(layout.remember(url.clone(), "workspace-catalog-2".into(), Some("id".into())).is_empty());
         assert_eq!(layout.workspaces.len(), 2);
-        let retired = layout.remember(url, "workspace-catalog-3".into());
+        let retired = layout.remember(url, "workspace-catalog-3".into(), Some("id".into()));
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].label, "workspace-catalog-2");
         assert!(layout.workspaces.iter().any(|w| w.label == "workspace-1"));
+    }
+    #[test]
+    fn directory_reconciliation_ignores_personal_views_and_checks_both_id_and_url() {
+        let mut layout = Layout::default();
+        let url = |host| normalize(&format!("https://{host}.example.test/")).unwrap();
+        layout.remember(url("personal"), "manual".into(), None);
+        layout.remember(url("same"), "kept".into(), Some("same".into()));
+        layout.remember(url("moved"), "changed-id".into(), Some("old-id".into()));
+        layout.remember(url("old"), "changed-url".into(), Some("moved".into()));
+        let allowed: Vec<catalog::Instance> = serde_json::from_str(r#"[
+            {"instanceId":"same","name":"renamed","origin":"https://same.example.test"},
+            {"instanceId":"new-id","name":"B","origin":"https://moved.example.test"},
+            {"instanceId":"moved","name":"C","origin":"https://elsewhere.example.test"}
+        ]"#).unwrap();
+        assert_eq!(layout.revoked_catalog_labels(&allowed), ["changed-id", "changed-url"]);
+        assert_eq!(layout.revoked_catalog_labels(&[]), ["kept", "changed-id", "changed-url"]);
     }
     #[test]
     fn keeps_recent_workspaces_and_replaces_reauthenticated_views() {
         let mut layout = Layout::default();
         let target = |number| normalize(&format!("https://machine-{number}.example/")).unwrap();
         for number in 0..WORKSPACE_LIMIT {
-            assert!(layout.remember(target(number), number.to_string()).is_empty());
+            assert!(layout.remember(target(number), number.to_string(), None).is_empty());
         }
-        assert!(layout.remember(target(0), "0".into()).is_empty());
-        let retired = layout.remember(target(WORKSPACE_LIMIT), "new-machine".into());
+        assert!(layout.remember(target(0), "0".into(), None).is_empty());
+        let retired = layout.remember(target(WORKSPACE_LIMIT), "new-machine".into(), None);
         assert_eq!(retired.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["1"]);
 
-        let retired = layout.remember(target(0), "signed-in-again".into());
+        let retired = layout.remember(target(0), "signed-in-again".into(), None);
         assert_eq!(retired.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["0"]);
         assert_eq!(layout.workspaces.last().unwrap().label, "signed-in-again");
         assert_eq!(layout.workspaces.len(), WORKSPACE_LIMIT);

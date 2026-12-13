@@ -1,9 +1,11 @@
 function completeEnterpriseHandoff({origin, verifier, fingerprint, silent=false}) {
   // A remote workspace receives no native commands. The one-time verifier is
   // used only on the exact target HTTPS wait page, never in a URL or storage.
-  if (window.top !== window || location.origin !== origin ||
-      location.pathname !== '/api/auth/oidc/desktop/wait' ||
-      !/^[a-f0-9]{64}$/.test(verifier) || !/^[A-F0-9]{12}$/.test(fingerprint)) return;
+  const trustedWait = () => window.top === window && location.origin === origin &&
+    origin.startsWith('https://') && location.pathname === '/api/auth/oidc/desktop/wait' &&
+    !location.search && !location.hash;
+  if (!trustedWait() || !/^[a-f0-9]{64}$/.test(verifier) ||
+      !/^[A-F0-9]{12}$/.test(fingerprint)) return;
   const run = async () => {
     const code = document.getElementById('desktop-code');
     const status = document.getElementById('desktop-status');
@@ -11,8 +13,7 @@ function completeEnterpriseHandoff({origin, verifier, fingerprint, silent=false}
     code.textContent = silent?'':fingerprint;
     if(silent){const hint=document.querySelector('main > p');if(hint)hint.textContent='正在恢复企业身份，无需在浏览器再次确认。';}
     const deadline = Date.now() + 300000;
-    while (Date.now() < deadline && location.origin === origin &&
-           location.pathname === '/api/auth/oidc/desktop/wait') {
+    while (Date.now() < deadline && trustedWait()) {
       try {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 8000);
@@ -25,6 +26,7 @@ function completeEnterpriseHandoff({origin, verifier, fingerprint, silent=false}
           });
         } finally { clearTimeout(timeout); }
         if (response.status === 200 && (await response.json()).ready === true) {
+          if (!trustedWait() || Date.now() >= deadline) return;
           // The broker installed a secure HttpOnly cookie. Never store its
           // credential or fall back to a previous owner JWT.
           localStorage.removeItem('auth-token');

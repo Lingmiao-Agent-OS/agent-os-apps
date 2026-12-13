@@ -7,16 +7,16 @@ const source=fs.readFileSync(path.join(__dirname,'../apps/desktop/src-tauri/src/
 const origin='https://cloudcli.example.test';
 const verifier='a'.repeat(64);
 const fingerprint='ABCDEF012345';
-function fixture(pathname,actualOrigin=origin){
+function fixture(pathname,actualOrigin=origin,extras={},onRedeem=()=>{}){
   let callback,requests=[],writes=[],navigations=[];
   const code={},status={};
   const window={};window.top=window;
-  const location={origin:actualOrigin,pathname,replace:p=>navigations.push(p)};
+  const location={origin:actualOrigin,pathname,...extras,replace:p=>navigations.push(p)};
   const context={window,location,AbortController,Date,JSON,Promise,setTimeout,clearTimeout,
     document:{readyState:'loading',addEventListener:(type,fn)=>{assert.equal(type,'DOMContentLoaded');callback=fn;},
       getElementById:id=>id==='desktop-code'?code:status},
     localStorage:{removeItem:key=>writes.push(['remove',key]),setItem:(...args)=>writes.push(['set',...args])},
-    fetch:async(url,options)=>{requests.push({url,options});return {status:200,json:async()=>({ready:true})};}};
+    fetch:async(url,options)=>{requests.push({url,options});onRedeem(location);return {status:200,json:async()=>({ready:true})};}};
   vm.runInNewContext('('+source+')('+JSON.stringify({origin,verifier,fingerprint})+');',context);
   return {start:()=>callback?.(),hasStart:()=>!!callback,requests,writes,navigations,code,status};
 }
@@ -43,4 +43,20 @@ test('desktop claims via same-origin POST and uses cookie only, never stores the
   assert.deepEqual(JSON.parse(options.body),{verifier});
   assert.deepEqual(f.writes,[['remove','auth-token']]);
   assert.deepEqual(f.navigations,['/']);
+});
+
+test('enterprise verifier is never sent from a decorated wait page',()=>{
+  for(const extras of [{search:'?project=a'},{hash:'#redirect'}]){
+    const f=fixture('/api/auth/oidc/desktop/wait',origin,extras);
+    assert.equal(f.hasStart(),false);
+    assert.equal(f.requests.length,0);
+  }
+});
+test('a route change in flight prevents storage changes and workspace navigation',async()=>{
+  const f=fixture('/api/auth/oidc/desktop/wait',origin,{},location=>{location.hash='#another';});
+  f.start();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.requests.length,1);
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.navigations,[]);
 });

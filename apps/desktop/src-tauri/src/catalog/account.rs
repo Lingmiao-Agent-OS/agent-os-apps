@@ -335,10 +335,10 @@ impl Session {
 
     // Obtain a short-lived, exact-audience credential from the trusted
     // Console. The catalog/distribution bearer never leaves the Console.
-    pub(crate) async fn instance_ticket(&mut self, target: &Url) -> Result<String, String> {
+    pub(crate) async fn instance_ticket(&mut self, target: &Url, expected_id: &str) -> Result<String, String> {
         let rows = self.instances().await?;
         let item = rows.instances.iter().find(|row|
-            Url::parse(&row.origin).ok().as_ref() == Some(target))
+            row.matches(expected_id, target))
             .ok_or("该实例的授权已变更，请刷新列表。")?;
         let a = self.account.as_mut().ok_or(EXPIRED)?;
         let origin = target.origin().ascii_serialization();
