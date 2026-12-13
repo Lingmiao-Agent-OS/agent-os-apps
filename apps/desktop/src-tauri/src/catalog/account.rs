@@ -318,6 +318,20 @@ impl Session {
         self.account = Some(a);
         Ok(Some(result))
     }
+    // Native only; bind the distribution API to this exact identity deployment.
+    pub(crate) async fn distribution_access(&mut self, issuer: &str, console: &str) -> Result<&str, String> {
+        let expected_issuer = exact_https(issuer, REALM)?;
+        let expected_console = exact_https(console, "/")?;
+        let a = self.account.as_mut().ok_or(EXPIRED)?;
+        if a.issuer != expected_issuer || a.console != expected_console {
+            return Err("当前企业账号与工作台发行服务不匹配，请联系管理员。".into());
+        }
+        if Instant::now() >= a.renewed_by {
+            a.renew().await?;
+        }
+        Ok(&a.access)
+    }
+
     pub async fn instances(&mut self) -> Result<Listing, String> {
         let a = self.account.as_mut().ok_or(EXPIRED)?;
         if Instant::now() >= a.renewed_by {

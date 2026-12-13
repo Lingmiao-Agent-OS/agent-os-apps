@@ -9,7 +9,7 @@ use std::{collections::HashMap, fs, path::Path, time::Duration};
 use tauri::{AppHandle, Manager, Webview};
 
 const BASE: &str = "/api/distribution/v1";
-const AUTH: &str = "请先验证工作台授权。已安装的工作台和灵妙 APP 可继续使用。";
+const AUTH: &str = "请先登录企业账号并检查工作台授权。已安装的工作台和灵妙 APP 可继续使用。";
 const CONFIG: &str = "此客户端未配置发行服务，请联系管理员。仍可连接已有工作台。";
 const INVALID: &str = "工作台签名或发行范围不匹配，已停止安装。";
 const STORE: &str = "无法安全访问系统凭据库，未写入本地明文。";
@@ -224,14 +224,12 @@ fn update_record(root: &Path, item: &Item) -> Result<(), String> {
 
 #[derive(Default)]
 pub(crate) struct Session {
-    pending: Option<catalog::Pending>,
-    access: Option<String>,
     selected: Option<Item>,
 }
 fn accepted(response: Response) -> Result<Response, String> {
     match response.status().as_u16() {
         200 => Ok(response),
-        401 => Err("登录已过期，请重新验证工作台授权。".into()),
+        401 => Err("当前企业登录无法通过发行授权核验，请刷新授权；若持续失败请联系管理员检查 IAM 配置。".into()),
         403 => Err("账号、序列号或设备未获授权。已有工作台可继续使用。".into()),
         404 => Err("当前渠道没有可安装的版本。".into()),
         409 => Err("设备名额已满或版本发生冲突，请联系管理员。".into()),
@@ -239,8 +237,7 @@ fn accepted(response: Response) -> Result<Response, String> {
     }
 }
 impl Session {
-    async fn signed(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Response, String> {
-        let token = self.access.as_ref().ok_or(AUTH)?;
+    async fn signed(&self, token: &str, method: Method, path: &str, body: Vec<u8>) -> Result<Response, String> {
         let key = device()?;
         let origin = config()?.console.trim_end_matches('/').to_string();
         let client = reqwest::Client::builder()
@@ -278,23 +275,24 @@ impl Session {
         )
     }
 
-    async fn item(&self, tenant: &str, channel: &str) -> Result<Item, String> {
+    async fn item(&self, token: &str, tenant: &str, channel: &str) -> Result<Item, String> {
         scope(tenant, channel)?;
         let profile = config()?;
         let keys = package_keys(&profile)?;
         let path = format!("{BASE}/releases?tenant={tenant}&channel={channel}");
-        let env = catalog::json(self.signed(Method::GET, &path, vec![]).await?).await?;
+        let env = catalog::json(self.signed(token, Method::GET, &path, vec![]).await?).await?;
         verify(env, keys, tenant, channel)
     }
 
     pub(crate) async fn latest(
         &mut self,
+        token: &str,
         root: &Path,
         tenant: &str,
         channel: &str,
     ) -> Result<Details, String> {
         self.selected = None;
-        let item = self.item(tenant, channel).await?;
+        let item = self.item(token, tenant, channel).await?;
         remember(root, &item)?;
         let release = Details {
             version: item.version.clone(),
@@ -308,6 +306,7 @@ impl Session {
 
     pub(crate) async fn package(
         &self,
+        token: &str,
         root: &Path,
         selection: &Selection,
     ) -> Result<(release::Release, Response), String> {
@@ -315,13 +314,14 @@ impl Session {
         if !selection.matches(picked) {
             return Err("企业、渠道或安装包已变化，请重新检查。".into());
         }
-        let current = self.item(&picked.tenant, &picked.channel).await?;
+        let current = self.item(token, &picked.tenant, &picked.channel).await?;
         if current != *picked {
             return Err("可安装版本发生变化，请重新检查。".into());
         }
         remember(root, &current)?;
         let response = self
             .signed(
+                token,
                 Method::GET,
                 &format!("{BASE}/releases/{}/package", current.release_id),
                 vec![],
@@ -337,6 +337,12 @@ impl Session {
     }
 }
 
+// Callers hold the catalog lock throughout authorization; no second token cache.
+pub(crate) async fn employee_access(session: &mut catalog::Session) -> Result<&str, String> {
+    let cfg = config()?;
+    session.distribution_access(&cfg.issuer, &cfg.console).await
+}
+
 #[tauri::command]
 pub(crate) async fn distribution_account(
     webview: Webview,
@@ -347,47 +353,22 @@ pub(crate) async fn distribution_account(
     label: Option<String>,
 ) -> Result<Value, String> {
     crate::trusted(&webview)?;
+    if !matches!(action.as_str(), "me" | "activate") {
+        return Err("工作台授权使用连接管理中的企业账号。".into());
+    }
     let state = app.state::<crate::Host>();
+    let mut employee = state.catalog.lock().await;
+    let token = employee_access(&mut employee).await?;
     let mut s = state.delivery.lock().await;
+    s.selected = None;
     match action.as_str() {
-        "logout" => {
-            *s = Session::default();
-            Ok(Value::Null)
-        }
-        "start" => {
-            *s = Session::default();
-            let cfg = config()?;
-            let (flow, start, browser) =
-                catalog::start_for(&cfg.issuer, &cfg.console, "agent-os-lingmiao-distribution")
-                    .await?;
-            crate::open_https_browser(&browser)?;
-            s.pending = Some(flow);
-            Ok(json!(start))
-        }
-        "poll" | "me" => {
-            if action == "poll" {
-                match s.pending.as_mut().ok_or(AUTH)?.poll_token().await? {
-                    Err(delay) => return Ok(json!({"retryAfterMs":delay.as_millis() as u64})),
-                    Ok(token) => {
-                        s.pending = None;
-                        s.access = Some(token);
-                    }
-                }
-            }
-            catalog::json(s.signed(Method::GET, &format!("{BASE}/me"), vec![]).await?).await
-        }
+        "me" => catalog::json(s.signed(token, Method::GET, &format!("{BASE}/me"), vec![]).await?).await,
         "activate" => {
-            s.selected = None;
             let body = json!({"tenant":tenant.ok_or(INVALID)?,"serial":serial.ok_or(INVALID)?,"label":label.ok_or(INVALID)?});
             catalog::json(
-                s.signed(
-                    Method::POST,
-                    &format!("{BASE}/activations"),
-                    body.to_string().into_bytes(),
-                )
+                s.signed(token, Method::POST, &format!("{BASE}/activations"), body.to_string().into_bytes())
                 .await?,
-            )
-            .await
+            ).await
         }
         _ => Err(INVALID.into()),
     }

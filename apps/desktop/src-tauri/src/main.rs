@@ -617,6 +617,7 @@ async fn catalog_cancel(webview: Webview, app: AppHandle) -> Result<(),String> {
     let mut session=state.catalog.lock().await;
     session.pending=None;
     // A final poll can complete while cancellation is queued.
+    *state.delivery.lock().await=distribution::Session::default();
     if session.signed_in() { session.logout().await?; }
     Ok(())
 }
@@ -655,6 +656,7 @@ async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
     let window=app.get_window("main").ok_or("窗口不存在")?;
     layout(&window,&app).map_err(error)?;
     let mut session=state.catalog.lock().await;
+    *state.delivery.lock().await=distribution::Session::default();
     session.logout().await
 }
 
@@ -668,9 +670,11 @@ fn open_node_download(webview: Webview) -> Result<(), String> {
 async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>, channel:Option<String>) -> Result<distribution::Details, String> {
     trusted(&webview)?;
     let state=app.state::<Host>();
+    let tenant=tenant.filter(|t|!t.is_empty()).ok_or("请先检查工作台授权。已有工作台可直接使用。")?;
+    let mut employee=state.catalog.lock().await;
+    let token=distribution::employee_access(&mut employee).await?;
     let mut session=state.delivery.lock().await;
-    let tenant=tenant.filter(|t|!t.is_empty()).ok_or("请先验证工作台授权。已有工作台可直接使用。")?;
-    session.latest(&install_root(&app)?,&tenant,channel.as_deref().unwrap_or("stable")).await
+    session.latest(token,&install_root(&app)?,&tenant,channel.as_deref().unwrap_or("stable")).await
 }
 
 #[tauri::command]
@@ -686,7 +690,12 @@ async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribut
         version.clone(),
     );
     let result = async {
-        let (release,response)=state.delivery.lock().await.package(&root,&selection).await?;
+        let (release,response)={
+            let mut employee=state.catalog.lock().await;
+            let token=distribution::employee_access(&mut employee).await?;
+            let package=state.delivery.lock().await.package(token,&root,&selection).await?;
+            package
+        };
         release::install_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref()).await
     }.await;
     state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
