@@ -250,7 +250,7 @@ async function connect(item, saveConnection=false, credentials=null, reload=fals
     // A per-attempt verifier never enters saved connection metadata or a URL.
     const enterpriseVerifier=enterpriseLogin?Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join(''):null;
     const localAuth=isOwnerTarget(item)?(auth||(!credentials?'auto':null)):null;
-    await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth,catalogInstance:!!item.catalog});
+    await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth,catalogInstance:!!item.catalog,catalogInstanceId:item.catalog?item.instanceId:null});
     active={...item,url};
     if(saveConnection){
       const index=state.items.findIndex(saved=>saved.id===item.id);
@@ -828,6 +828,7 @@ function clearRows(){
   $('catalog-instances').replaceChildren();
   $('catalog-count').textContent='';
   $('catalog-result').textContent='';
+  $('catalog-ai').hidden=true;
   $('catalog-result').dataset.error='false';
 }
 async function connectCatalog(item,epoch,reload=false){
@@ -837,12 +838,13 @@ async function connectCatalog(item,epoch,reload=false){
   if(!result.enterpriseSso||!result.ownerReady||result.needsSetup)
     throw Error('该实例尚未启用企业模式或 Owner 未就绪，请联系管理员。');
   if(!employee||epoch!==catalogEpoch||!catalogRows.includes(item))return;
-  await connect({id:'catalog:'+item.instanceId,name:item.name,url,enterprise:true,catalog:true},false,null,reload,true);
+  await connect({id:'catalog:'+item.instanceId,name:item.name,url,enterprise:true,catalog:true,instanceId:item.instanceId},false,null,reload,true);
 }
 function renderCatalog(rows,epoch){
   catalogRows=rows;
   const root=$('catalog-instances');
   $('catalog-count').textContent=String(rows.length);
+  $('catalog-ai').hidden=!rows.length;
   $('catalog-result').textContent=rows.length?'选择实例后，自动使用当前企业身份连接。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
   for(const item of rows){
     const row=document.createElement('div');row.className='instance';
@@ -867,6 +869,11 @@ async function refreshCatalog(){
       await leaveCatalog(false,true);
       return;
     }
+    if(result.workspaceClosed && active?.catalog){
+      clearCatalogWorkspace();
+      catalogFeedback('当前实例的授权或地址已变更，已关闭该工作区。请选择仍有权限的实例。');
+      render();
+    }else catalogFeedback('');
     $('catalog-storage').hidden=!!result.remembered;
     lastListing=Date.now();
     renderCatalog(result.instances,epoch);
@@ -946,15 +953,18 @@ async function keepCatalogAlive(){
     // Keep the UI intact and retry; APIs continue to enforce live permissions.
   }finally{catalogKeepaliveBusy=false;}
 }
+function clearCatalogWorkspace(){
+  if(!active?.catalog)return;
+  expanded=true;hideQuickSwitcher();$('panel').hidden=false;
+  active=null;clearInterval(poll);status('未连接');$('currentName').textContent='选择工作环境';
+}
 async function leaveCatalog(switching,expired=false){
   if((busy&&!expired)||!['idle','recovery'].includes(catalogPhase))return;
   ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();clearDelivery();catalogControls();
   catalogFeedback('正在退出企业账号…');
   try{
     await invoke('catalog_logout');
-    if(active?.catalog){
-      active=null;clearInterval(poll);status('未连接');$('currentName').textContent='选择工作环境';
-    }
+    clearCatalogWorkspace();
     employee=null;lastListing=0;catalogPhase='idle';clearDelivery();
     for(const id of ['catalog-name','catalog-account','catalog-company'])$(id).textContent='';
     $('catalog-username').value='';$('catalog-settings').open=false;

@@ -63,7 +63,7 @@ try{
           case 'catalog_instances':
             if(window.__flags.hold)await gate('listing');
             if(window.__flags.forbidden)throw Error('缺少应用权限，请管理员检查灵妙 APP 和 CloudCLI 两项授权。');
-            return {remembered:true,instances:window.__flags.empty?[]:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
+            return {remembered:true,workspaceClosed:!!window.__flags.workspaceClosed,instances:window.__flags.empty?[]:[{instanceId:'team-a',name:'授权团队 A',origin:'https://team-a.example.test'}]};
           case 'check_connection':return {enterpriseSso:true,ownerReady:true,needsSetup:false,health:running.health};
           case 'control_local':
             if(args.serviceId!==running.serviceId)throw Error('stale identity');
@@ -362,12 +362,19 @@ try{
     const saved=await page.evaluate(()=>localStorage.getItem('lingmiao.shell.connections.v1'));
     assert.ok(!saved.includes(call.args.enterpriseVerifier));
     assert.equal(call.args.catalogInstance,true);
+    assert.equal(call.args.catalogInstanceId,'team-a');
+    assert.equal(call.args.localAuth,null);
+    assert.deepEqual(Object.keys(call.args).sort(),['catalogInstance','catalogInstanceId','credentials','enterpriseVerifier','localAuth','reload','url']);
     assert.equal(call.args.reload,false);
     await page.locator('#current').click();await visible(page,'#quick-switcher');
     assert.equal(await page.locator('#quick-connections [data-quick-id="catalog:team-a"]').getAttribute('aria-current'),'true');
     await page.locator('#current').click();await hidden(page,'#quick-switcher');
     assert.equal(await page.evaluate(()=>/team-a|xiaoming|王小明|TEST-1234/.test(JSON.stringify(localStorage))),false);
     await page.locator('#settings').click();await page.locator('#tab-connections').click();
+    await includes(page,'#catalog-ai','无需在本机填写 API Key');
+    await page.evaluate(()=>{window.__flags.empty=true;window.__flags.workspaceClosed=true;});
+    await page.locator('#catalog-refresh').click();await includes(page,'#catalog-feedback','已关闭该工作区');
+    await hidden(page,'#back');await hidden(page,'#catalog-ai');await visible(page,'#catalog-identity');
     await page.locator('#catalog-logout').click();await visible(page,'#catalog-login');
     await hidden(page,'#catalog-directory');await hidden(page,'#back');
     await includes(page,'#connections','还没有保存的连接');

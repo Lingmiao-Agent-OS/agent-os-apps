@@ -85,6 +85,12 @@ pub struct Instance {
     pub origin: String,
 }
 
+impl Instance {
+    pub fn matches(&self, id: &str, target: &Url) -> bool {
+        self.instance_id == id && Url::parse(&self.origin).ok().as_ref() == Some(target)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Directory { instances: Vec<Instance> }
@@ -215,7 +221,12 @@ mod tests {
         let issuer=exact_https("https://iam.example.test/realms/agent-os",REALM).unwrap();
         let console=exact_https("https://console.example.test","/").unwrap();
         let input=r#"{"instances":[{"instanceId":"dev-a","name":"Dev A","origin":"https://dev-a.example.test"}]}"#;
-        assert_eq!(validate(serde_json::from_str(input).unwrap(),&issuer,&console).unwrap().len(),1);
+        let rows = validate(serde_json::from_str(input).unwrap(), &issuer, &console).unwrap();
+        assert_eq!(rows.len(), 1);
+        let target = Url::parse("https://dev-a.example.test/").unwrap();
+        assert!(rows[0].matches("dev-a", &target));
+        assert!(!rows[0].matches("dev-b", &target));
+        assert!(!rows[0].matches("dev-a", &Url::parse("https://dev-b.example.test").unwrap()));
         let duplicate=r#"{"instances":[{"instanceId":"dev-a","name":"A","origin":"https://dev.example.test"},{"instanceId":"dev-b","name":"B","origin":"https://dev.example.test"}]}"#;
         assert!(validate(serde_json::from_str(duplicate).unwrap(),&issuer,&console).is_err());
         assert!(validate(serde_json::from_str(&input.replace("https://dev-a.example.test","https://console.example.test")).unwrap(),&issuer,&console).is_err());
