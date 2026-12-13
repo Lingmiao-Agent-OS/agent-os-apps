@@ -364,6 +364,20 @@ impl Session {
         Ok(t.access_token)
     }
 
+    // Keep the original employee IAM session fresh independently of any
+    // particular CloudCLI view. Never request offline access or bypass IAM.
+    pub(crate) async fn keepalive(&mut self) -> Result<&'static str, String> {
+        let Some(a)=self.account.as_mut() else {return Ok("inactive")};
+        if Instant::now() + Duration::from_secs(45) >= a.renewed_by {
+            match a.renew().await {
+                Ok(())=>{},
+                Err(e) if e==EXPIRED=>return Ok("expired"),
+                Err(e)=>return Err(e),
+            }
+        }
+        Ok("ready")
+    }
+
     pub async fn instances(&mut self) -> Result<Listing, String> {
         let a = self.account.as_mut().ok_or(EXPIRED)?;
         if Instant::now() >= a.renewed_by {

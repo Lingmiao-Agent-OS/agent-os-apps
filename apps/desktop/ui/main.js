@@ -770,7 +770,7 @@ document.addEventListener('keydown',event=>{
 },true);
 const catalogKey='lingmiao.shell.catalog.origin.v1';
 let catalogEpoch=0,catalogTimer=null,catalogPhase='idle',employee=null,listing=false;
-let lastListing=0,catalogRows=[];
+let lastListing=0,catalogRows=[],catalogKeepaliveBusy=false;
 try{
   const config=JSON.parse(localStorage.getItem(catalogKey)??'{"issuer":"https://auth.agent-os.lingmiaoai.com/realms/agent-os","console":"https://console.agent-os.lingmiaoai.com"}');
   $('catalog-issuer').value=typeof config.issuer==='string'?config.issuer:'';
@@ -921,6 +921,19 @@ async function restoreCatalog(){
     catalogPhase='recovery';catalogFeedback(error?.message||String(error),true);catalogControls();
   }
 }
+async function keepCatalogAlive(){
+  if(!employee||catalogPhase!=='idle'||catalogKeepaliveBusy||busy||listing)return;
+  const epoch=catalogEpoch;
+  catalogKeepaliveBusy=true;
+  try{
+    const result=await invoke('catalog_keepalive');
+    if(epoch!==catalogEpoch||!employee||catalogPhase!=='idle')return;
+    if(result==='expired')await leaveCatalog(false,true);
+  }catch{
+    // Transport, vault or profile verification failure is not proof of expiry.
+    // Keep the UI intact and retry; APIs continue to enforce live permissions.
+  }finally{catalogKeepaliveBusy=false;}
+}
 async function leaveCatalog(switching,expired=false){
   if((busy&&!expired)||!['idle','recovery'].includes(catalogPhase))return;
   ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();clearDelivery();catalogControls();
@@ -946,6 +959,10 @@ $('catalog-switch').onclick=()=>leaveCatalog(true);
 $('catalog-logout').onclick=$('catalog-forget').onclick=()=>leaveCatalog(false);
 $('catalog-retry').onclick=restoreCatalog;
 void restoreCatalog();
+setInterval(keepCatalogAlive,60000);
+window.addEventListener('online',()=>void keepCatalogAlive());
+window.addEventListener('focus',()=>void keepCatalogAlive());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void keepCatalogAlive();});
 $('discover').onclick=()=>run(()=>local('discover'));
 $('start').onclick=()=>run(()=>local('start_local'));
 $('new').onclick=()=>edit(null);

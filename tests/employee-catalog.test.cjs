@@ -59,4 +59,8 @@ test('native renewal sends only a scoped instance ticket and honors explicit ins
   assert.match(main,/native_handoff\(&target,verifier,&ticket,resume_marker\.as_deref\(\)\)/);
   assert.match(main,/native_logout\(&view,&workspace\.url\)/);
   assert.match(ui,/invoke\('catalog_maintain',\{url:current\.url\}\)/);
+  assert.match(rust,/async fn keepalive/);
+  assert.match(main,/account\.keepalive\(\)\.await/);
+  assert.match(ui,/setInterval\(keepCatalogAlive,60000\)/);
+  assert.match(ui,/if\(result==='expired'\)await leaveCatalog\(false,true\)/);
 });

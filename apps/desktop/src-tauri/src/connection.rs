@@ -281,7 +281,18 @@ pub(crate) async fn native_session(view:&tauri::Webview, target:&Url) -> Result<
         .header(reqwest::header::COOKIE,format!("{SESSION_COOKIE}={session}"))
         .send().await.map_err(|_| "实例会话暂不可达")?;
     match response.status().as_u16() {
-        200=>Ok(NativeSession::Ready),
+        200=>{
+            let body:serde_json::Value=read_json(response).await?;
+            let actor=body.get("actor").ok_or("实例会话响应无效")?;
+            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_|"系统时间无效")?.as_millis();
+            if !["issuer","subject","instanceId","sessionId"].iter().all(|key|
+                actor.get(*key).and_then(|v|v.as_str()).is_some_and(|v|!v.is_empty())) ||
+                !body.get("expiresAt").and_then(|v|v.as_u64()).is_some_and(|v|(v as u128)>now) {
+                return Err("实例会话响应无效，请稍后重试。".into());
+            }
+            Ok(NativeSession::Ready)
+        },
         401=>Ok(NativeSession::Expired(marker)),
         _=>Err("实例会话核验暂不可用，请稍后重试。".into()),
     }

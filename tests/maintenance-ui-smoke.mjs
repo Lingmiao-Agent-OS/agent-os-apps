@@ -45,6 +45,9 @@ try{
           case 'connect':case 'panel':case 'switcher':return;
           case 'health':return running.health;
           case 'catalog_maintain':return window.__flags.nativeState||'ready';
+          case 'catalog_keepalive':
+            if(window.__flags.iamOffline)throw Error('网络不可用');
+            return window.__flags.iamState||'ready';
           case 'workspace_theme':return null;
           case 'catalog_restore':
             if(fixture.offline&&!window.__flags.online)throw Error('网络不可用');
@@ -414,6 +417,10 @@ try{
   {
     const {page,context,errors}=await open({mode:'local',restored:true},{width:800,height:600});
     await hidden(page,'#panel');await includes(page,'#catalog-instances','授权团队 A');
+    await page.evaluate(()=>{window.__flags.iamOffline=true;window.dispatchEvent(new Event('online'));});
+    await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='catalog_keepalive'));
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='catalog_logout')),false);
+    await page.evaluate(()=>{window.__flags.iamOffline=false;});
     const enterprise=page.locator('#quick-connections [data-quick-id="catalog:team-a"]');
     await page.locator('#current').click();await visible(page,'#quick-switcher');
     await includes(page,'#quick-connections','企业授权实例 · lisa');

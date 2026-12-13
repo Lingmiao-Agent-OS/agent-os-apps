@@ -244,19 +244,20 @@ async fn connect_workspace(
     if let Some(script) = script {
         builder = builder.initialization_script(script);
     }
+    // Revoke an explicitly replaced lease before creating its successor view;
+    // some WebView implementations share an ephemeral cookie store.
+    if from_catalog && !recover_only {
+        if let Some(old)=replaced_view.as_ref(){let _=connection::native_logout(old,&target).await;}
+    }
     let view = window.add_child(builder, LogicalPosition::new(0.0, BAR),
         LogicalSize::new(size.width.max(1.0), (size.height-BAR).max(1.0))).map_err(error)?;
-    if from_catalog {
-        // Explicit selection starts a new lease; dispose only the old one.
-        // A silent recovery deliberately keeps the same revocable lineage.
-        if !recover_only {
-            if let Some(old)=replaced_view.as_ref(){let _=connection::native_logout(old,&target).await;}
-        }
-    } else if let Some((start, _, _)) = enterprise.as_ref() {
+    if !from_catalog {
+      if let Some((start, _, _)) = enterprise.as_ref() {
         if let Err(err) = open_https_browser(start) {
             let _ = view.close();
             return Err(err);
         }
+      }
     }
     if let Err(err) = activate_workspace(&window, &app, target, &view) {
         let _ = view.close();
@@ -693,6 +694,12 @@ async fn catalog_restore(webview: Webview, app: AppHandle) -> Result<Option<cata
 }
 
 #[tauri::command]
+async fn catalog_keepalive(webview: Webview, app: AppHandle) -> Result<&'static str,String> {
+    trusted(&webview)?;
+    app.state::<Host>().catalog.lock().await.keepalive().await
+}
+
+#[tauri::command]
 async fn catalog_instances(webview: Webview, app: AppHandle) -> Result<Option<catalog::Listing>,String> {
     trusted(&webview)?;
     app.state::<Host>().catalog.lock().await.listing().await
@@ -904,7 +911,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
@@ -917,6 +924,18 @@ fn main() {
                     ((url.scheme() == "http" || url.scheme() == "https") && url.host_str() == Some("tauri.localhost")))
                 .on_new_window(|_, _| NewWindowResponse::Deny);
             window.add_child(builder, LogicalPosition::new(0.0, 0.0), size)?;
+            // The tray may hide the shell and throttle JS timers. Keep IAM
+            // refresh native, while the trusted shell handles visible expiry.
+            let employee_host = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let state=employee_host.state::<Host>();
+                    if let Ok(mut account)=state.catalog.try_lock() {
+                        let _=account.keepalive().await;
+                    };
+                }
+            });
             let handle = app.handle().clone();
             let w = window.clone();
             window.on_window_event(move |event| match event {
