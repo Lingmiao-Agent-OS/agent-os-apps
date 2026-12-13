@@ -1,9 +1,9 @@
 {
-  "version": "1.2.6",
+  "version": "1.2.7",
   "channel": "stable",
-  "source": "7a23823b25280a81002d6d827eb554970b7fc03a",
-  "macRun": "49095357030",
-  "windowsRun": "49095356940",
+  "source": "8eba24a3beb6d8500c95487d6b409a41ffe6d3fb",
+  "macRun": "49119392798",
+  "windowsRun": "49119392188",
   "pruneOlderStableReleases": true,
-  "releaseNotes": "- 企业身份统一登录、牛马机免登与会话自动续期。\n- 企业工作区按授权实例绑定，撤权后清理会话，个人连接与企业连接保持隔离。\n- 改善工作区快速切换及企业授权恢复。\n- 校验 CloudCLI 正式发行 Ed25519 公钥指纹，并保持正式版与试点发行签名隔离。"
+  "releaseNotes": "修复 CloudCLI 安装和更新时 npm 反复联网导致的十分钟安装超时（PR #22）。优先使用本地 npm 缓存，缺失依赖仍可联网，限制单次请求耗时及重试次数。保留原有 600 秒总上限、签名校验、文件校验、健康检查和切换逻辑，不修改全局 npm 配置。"
 }
