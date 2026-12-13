@@ -44,3 +44,19 @@ test('quick switch reuses the employee directory without persisting enterprise r
   assert.ok(authorize>=0&&reuse>authorize);
   assert.match(main,/builder.incognito\(true\)/);
 });
+
+
+test('native renewal sends only a scoped instance ticket and honors explicit instance logout',()=>{
+  const rust=read('apps/desktop/src-tauri/src/catalog/account.rs');
+  const conn=read('apps/desktop/src-tauri/src/connection.rs');
+  const main=read('apps/desktop/src-tauri/src/main.rs');
+  const ui=read('apps/desktop/ui/main.js');
+  assert.match(rust,/instance-session/);
+  assert.match(rust,/scoped_ticket\(&t\.access_token/);
+  assert.match(conn,/desktop\/native/);
+  assert.match(conn,/__Host-agent_os_cloudcli_native/);
+  assert.match(main,/let Some\(marker\)=marker else \{return Ok\("signedOut"\)\}/);
+  assert.match(main,/native_handoff\(&target,verifier,&ticket,resume_marker\.as_deref\(\)\)/);
+  assert.match(main,/native_logout\(&view,&workspace\.url\)/);
+  assert.match(ui,/invoke\('catalog_maintain',\{url:current\.url\}\)/);
+});

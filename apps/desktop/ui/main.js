@@ -253,16 +253,29 @@ async function connect(item, saveConnection=false, credentials=null, reload=fals
     notice('');startPoll();requestThemeSync();
   }catch(e){status(active?'旧工作区保留':'连接失败');if(!expanded && !switcherOpen)await showPanel(panelMode);throw e;}
 }
+let healthBusy=false;
 async function refreshActiveHealth(){
   const current=active;
-  if(!current || busy)return;
+  if(!current || busy || healthBusy)return;
+  healthBusy=true;
   try{
     await invoke('health',{url:current.url});
+    if(active!==current||busy)return;
+    if(current.catalog&&!expanded&&!switcherOpen){
+      const result=await invoke('catalog_maintain',{url:current.url});
+      if(active!==current||busy)return;
+      if(result==='signedOut'){status('实例已退出 · 可重新连接');return;}
+      if(result==='waiting'||result==='restored'){status('正在恢复企业会话');return;}
+      if(result==='inactive')return;
+    }
     if(active===current && !busy)status('服务可达',true);
-  }catch{
-    if(active===current && !busy)status('连接异常 · 可重试');
-  }
+  }catch(error){
+    if(active===current && !busy)status(current.catalog?'企业会话异常 · 自动重试':'连接异常 · 可重试');
+  }finally{healthBusy=false;}
 }
+window.addEventListener('online',()=>void refreshActiveHealth());
+window.addEventListener('focus',()=>void refreshActiveHealth());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshActiveHealth();});
 function startPoll(){
   clearInterval(poll);
   setTimeout(refreshActiveHealth,0);
@@ -818,7 +831,7 @@ function renderCatalog(rows,epoch){
   catalogRows=rows;
   const root=$('catalog-instances');
   $('catalog-count').textContent=String(rows.length);
-  $('catalog-result').textContent=rows.length?'选择实例后，在浏览器确认工作区登录。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
+  $('catalog-result').textContent=rows.length?'选择实例后，自动使用当前企业身份连接。':'尚未分配可用实例，请联系管理员在「实例管理」中授权。';
   for(const item of rows){
     const row=document.createElement('div');row.className='instance';
     const details=document.createElement('div');details.className='details';

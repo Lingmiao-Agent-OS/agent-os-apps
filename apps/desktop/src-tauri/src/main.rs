@@ -113,12 +113,34 @@ async fn connect(
     catalog_instance: Option<bool>,
 ) -> Result<(), String> {
     trusted(&webview)?;
+    connect_workspace(app,url,credentials,reload,enterprise_verifier,local_auth,catalog_instance,false).await.map(|_|())
+}
+
+async fn connect_workspace(
+    app: AppHandle,
+    url: String,
+    credentials: Option<connection::Credentials>,
+    reload: Option<bool>,
+    enterprise_verifier: Option<String>,
+    local_auth: Option<String>,
+    catalog_instance: Option<bool>,
+    recover_only: bool,
+) -> Result<&'static str, String> {
     let state = app.state::<Host>();
-    let _gate = state.gate.lock().await;
+    let _gate = if recover_only {
+        match state.gate.try_lock(){Ok(g)=>g,Err(_)=>return Ok("inactive")}
+    } else {state.gate.lock().await};
     let target = normalize(&url)?;
     let window = app.get_window("main").ok_or("窗口不存在")?;
     let from_catalog = catalog_instance.unwrap_or(false);
-    if from_catalog {
+    if recover_only {
+        let layout=state.layout.lock().map_err(error)?;
+        if layout.panel || layout.switcher || !layout.workspaces.iter().any(|w|
+            Some(&w.label)==layout.active.as_ref() && w.url==target && w.label.starts_with("workspace-catalog-")) {
+            return Ok("inactive");
+        }
+    }
+    if from_catalog && !recover_only {
         if enterprise_verifier.is_none() || credentials.is_some() || local_auth.is_some() {
             return Err("请通过企业账号连接已授权实例。".into());
         }
@@ -130,23 +152,50 @@ async fn connect(
     if credentials.is_some() && enterprise_verifier.is_some() {
         return Err("个人密码与企业登录不能同时提交".into());
     }
-    // The current catalog account and instance authorization were verified above.
-    // Reuse only an isolated catalog view from the same login lifecycle; logout closes all such views.
-    // A forced reload/enterprise login still performs the browser handoff.
-    if credentials.is_none() && !reload.unwrap_or(false) && (from_catalog || enterprise_verifier.is_none()) {
+    // Never reopen a valid session or interrupt work merely to refresh IAM.
+    // Automatic recovery requires an existing marker, cleared by explicit logout.
+    let mut resume_marker=None;
+    let mut replaced_view=None;
+    if credentials.is_none() && (from_catalog || !reload.unwrap_or(false) && enterprise_verifier.is_none()) {
         let cached = state.layout.lock().map_err(error)?.workspaces.iter()
             .find(|workspace| workspace.url == target && workspace.label.starts_with("workspace-catalog-") == from_catalog)
             .map(|workspace| workspace.label.clone());
         if let Some(view) = cached.and_then(|label| app.get_webview(&label)) {
-            return activate_workspace(&window, &app, target, &view);
-        }
+            if from_catalog {
+                match connection::native_session(&view,&target).await? {
+                    connection::NativeSession::Ready if !reload.unwrap_or(false) => {
+                        if !recover_only {activate_workspace(&window,&app,target,&view)?;}
+                        return Ok("ready");
+                    }
+                    connection::NativeSession::Waiting if !reload.unwrap_or(false) => {
+                        if !recover_only {activate_workspace(&window,&app,target,&view)?;}
+                        return Ok("waiting");
+                    }
+                    connection::NativeSession::Expired(marker) if recover_only => {
+                        let Some(marker)=marker else {return Ok("signedOut")};
+                        resume_marker=Some(marker);
+                    }
+                    _ if recover_only=>return Ok("inactive"),
+                    _=>{}
+                }
+                replaced_view=Some(view);
+            } else {
+                activate_workspace(&window,&app,target,&view)?;
+                return Ok("ready");
+            }
+        } else if recover_only {return Ok("inactive");}
     }
     let enterprise = if let Some(verifier) = enterprise_verifier.as_deref() {
         let check = connection::check(&target).await?;
         if !check.supports_enterprise() {
             return Err("目标 CloudCLI 尚未启用企业认证或未初始化 Owner".into());
         }
-        Some(connection::enterprise_handoff(&target, verifier)?)
+        if from_catalog {
+            let ticket=state.catalog.lock().await.instance_ticket(&target).await?;
+            Some(connection::native_handoff(&target,verifier,&ticket,resume_marker.as_deref()).await?)
+        } else {
+            Some(connection::enterprise_handoff(&target, verifier)?)
+        }
     } else {
         probe(&target).await?;
         None
@@ -197,7 +246,13 @@ async fn connect(
     }
     let view = window.add_child(builder, LogicalPosition::new(0.0, BAR),
         LogicalSize::new(size.width.max(1.0), (size.height-BAR).max(1.0))).map_err(error)?;
-    if let Some((start, _, _)) = enterprise.as_ref() {
+    if from_catalog {
+        // Explicit selection starts a new lease; dispose only the old one.
+        // A silent recovery deliberately keeps the same revocable lineage.
+        if !recover_only {
+            if let Some(old)=replaced_view.as_ref(){let _=connection::native_logout(old,&target).await;}
+        }
+    } else if let Some((start, _, _)) = enterprise.as_ref() {
         if let Err(err) = open_https_browser(start) {
             let _ = view.close();
             return Err(err);
@@ -207,7 +262,16 @@ async fn connect(
         let _ = view.close();
         return Err(err);
     }
-    Ok(())
+    Ok(if recover_only {"restored"} else {"ready"})
+}
+
+#[tauri::command]
+async fn catalog_maintain(webview:Webview,app:AppHandle,url:String)->Result<&'static str,String>{
+    trusted(&webview)?;
+    let mut bytes=[0u8;32];
+    getrandom::fill(&mut bytes).map_err(|_| "无法生成企业会话交接凭据")?;
+    let verifier=bytes.iter().map(|b|format!("{b:02x}")).collect();
+    connect_workspace(app,url,None,Some(false),Some(verifier),None,Some(true),true).await
 }
 
 fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview) -> Result<(), String> {
@@ -639,11 +703,15 @@ async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
     trusted(&webview)?;
     let state=app.state::<Host>();
     let _gate=state.gate.lock().await;
-    let labels: Vec<_>=state.layout.lock().map_err(error)?.workspaces.iter()
+    let workspaces: Vec<_>=state.layout.lock().map_err(error)?.workspaces.iter()
         .filter(|w| w.label.starts_with("workspace-catalog-"))
-        .map(|w| w.label.clone()).collect();
-    for label in &labels {
-        if let Some(view)=app.get_webview(label) { view.close().map_err(error)?; }
+        .cloned().collect();
+    let labels:Vec<_>=workspaces.iter().map(|w|w.label.clone()).collect();
+    for workspace in &workspaces {
+        if let Some(view)=app.get_webview(&workspace.label) {
+            let _=connection::native_logout(&view,&workspace.url).await;
+            view.close().map_err(error)?;
+        }
     }
     {
         let mut display=state.layout.lock().map_err(error)?;
@@ -836,7 +904,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

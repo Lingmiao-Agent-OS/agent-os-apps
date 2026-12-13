@@ -44,6 +44,7 @@ try{
           case 'plugin:app|version':return '1.0.0';
           case 'connect':case 'panel':case 'switcher':return;
           case 'health':return running.health;
+          case 'catalog_maintain':return window.__flags.nativeState||'ready';
           case 'workspace_theme':return null;
           case 'catalog_restore':
             if(fixture.offline&&!window.__flags.online)throw Error('网络不可用');
@@ -418,6 +419,11 @@ try{
     await includes(page,'#quick-connections','企业授权实例 · lisa');
     assert.equal(await page.locator('#quick-connections [data-quick-id="saved:local"]').getAttribute('aria-current'),'true');
     await enterprise.click();await includes(page,'#currentName','授权团队 A');
+    await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='catalog_maintain'));
+    await page.evaluate(()=>{window.__flags.nativeState='restored';window.dispatchEvent(new Event('online'));});
+    await includes(page,'#status','正在恢复企业会话');
+    await page.evaluate(()=>{window.__flags.nativeState='ready';window.dispatchEvent(new Event('online'));});
+    await includes(page,'#status','服务可达');
     await page.locator('#current').click();await page.locator('#quick-connections [data-quick-id="saved:local"]').click();
     await includes(page,'#currentName','本地 CloudCLI');
     await page.locator('#current').click();await enterprise.click();await includes(page,'#currentName','授权团队 A');
