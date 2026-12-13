@@ -5,3 +5,18 @@ test('workspace uses full CloudCLI, not old embedded presentation',()=>{const ru
 test('only approved mini-app routes are present',()=>{const app=json('apps/dingtalk/app.json');assert.deepEqual(app.pages,['pages/connections/index','pages/workspace/index']);for(const p of app.pages){for(const ext of ['js','json','axml','acss'])assert.ok(fs.existsSync(path.join(root,'apps/dingtalk',p+'.'+ext)));}assert.deepEqual(require('../apps/dingtalk/config').connections,[]);});
 
 test('enterprise login stays within the selected workspace origin',()=>{const rust=read('apps/desktop/src-tauri/src/main.rs');assert.match(rust,/connection::enterprise_handoff/);assert.match(rust,/on_navigation\(move \|url\| url\.origin\(\) == origin\)/);assert.match(rust,/open_https_browser\(start\)/);assert.match(rust,/trusted\(&webview\)\?/);});
+
+test('native instance switcher uses a transparent local child without changing the workspace layout',()=>{
+  const rust=read('apps/desktop/src-tauri/src/main.rs');
+  assert.doesNotMatch(rust,/SWITCHER_HEIGHT/);
+  assert.match(rust,/let shell_height = shell_height\(size.height, expanded\)/);
+  assert.match(rust,/WebviewUrl::App\("switcher.html".into\(\)\)/);
+  assert.match(rust,/\.transparent\(true\)/);
+  assert.match(rust,/webview.label\(\) != SWITCHER/);
+  assert.match(rust,/revision != current.switcher_revision/);
+  assert.match(rust,/i < current.switcher_count/);
+  const shell=read('apps/desktop/ui/main.js');
+  assert.match(shell,/rows:nativeSwitcherRows.map\(\(\{name,address,selected,group\}\)=>\(\{name,address,selected,group\}\)\)/);
+  assert.match(shell,/b.dataset.quickId===selected.id/);
+  assert.match(read('apps/desktop/ui/switcher.js'),/name.textContent=row.name;address.textContent=row.address/);
+});

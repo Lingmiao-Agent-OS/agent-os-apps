@@ -12,7 +12,7 @@ const modulePath=process.env.LINGMIAO_PLAYWRIGHT_MODULE;
 if(!modulePath)throw Error('Missing LINGMIAO_PLAYWRIGHT_MODULE');
 const {chromium}=await import(pathToFileURL(modulePath).href);
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8'};
-const assets=new Set(['index.html','main.js','maintenance-policy.js','style.css']);
+const assets=new Set(['index.html','main.js','maintenance-policy.js','style.css','switcher.html','switcher.css','switcher.js']);
 const server=createServer(async(req,res)=>{
   const name=req.url==='/'?'index.html':req.url.slice(1);
   if(!assets.has(name)){res.writeHead(404);res.end();return;}
@@ -111,6 +111,17 @@ try{
     return {page,context,errors};
   }
   const visible=async(page,selector)=>{await page.locator(selector).waitFor({state:'visible',timeout:10000});};
+  const nativePopup=async page=>{
+    await page.waitForFunction(()=>document.getElementById('current').getAttribute('aria-expanded')==='true'
+      &&window.__calls.some(c=>c.cmd==='switcher'&&c.args.open&&c.args.popup));
+    return page.evaluate(()=>window.__calls.filter(c=>c.cmd==='switcher'&&c.args.open&&c.args.popup).at(-1).args.popup);
+  };
+  const chooseNative=async(page,name)=>{
+    const popup=await nativePopup(page);
+    const index=popup.rows.findIndex(row=>row.name===name);
+    assert.ok(index>=0,'Requested instance must be in the native snapshot');
+    await page.evaluate(index=>window.__lingmiaoSwitcherAction({action:'select',index}),index);
+  };
   const hidden=async(page,selector)=>{await page.locator(selector).waitFor({state:'hidden',timeout:10000});};
   const includes=async(page,selector,content)=>{await page.waitForFunction(({selector,content})=>document.querySelector(selector)?.textContent.includes(content),{selector,content});};
   {
@@ -366,8 +377,11 @@ try{
     assert.equal(call.args.localAuth,null);
     assert.deepEqual(Object.keys(call.args).sort(),['catalogInstance','catalogInstanceId','credentials','enterpriseVerifier','localAuth','reload','url']);
     assert.equal(call.args.reload,false);
-    await page.locator('#current').click();await visible(page,'#quick-switcher');
-    assert.equal(await page.locator('#quick-connections [data-quick-id="catalog:team-a"]').getAttribute('aria-current'),'true');
+    await page.locator('#current').click();
+    const selectedPopup=await nativePopup(page);
+    assert.equal(selectedPopup.rows.find(row=>row.name==='授权团队 A').selected,true);
+    assert.equal(selectedPopup.rows.find(row=>row.name==='授权团队 A').group,'企业授权实例 · xiaoming');
+    await hidden(page,'#quick-switcher');
     await page.locator('#current').click();await hidden(page,'#quick-switcher');
     assert.equal(await page.evaluate(()=>/team-a|xiaoming|王小明|TEST-1234/.test(JSON.stringify(localStorage))),false);
     await page.locator('#settings').click();await page.locator('#tab-connections').click();
@@ -429,18 +443,42 @@ try{
     assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='catalog_logout')),false);
     await page.evaluate(()=>{window.__flags.iamOffline=false;});
     const enterprise=page.locator('#quick-connections [data-quick-id="catalog:team-a"]');
-    await page.locator('#current').click();await visible(page,'#quick-switcher');
-    await includes(page,'#quick-connections','企业授权实例 · lisa');
-    assert.equal(await page.locator('#quick-connections [data-quick-id="saved:local"]').getAttribute('aria-current'),'true');
-    await enterprise.click();await includes(page,'#currentName','授权团队 A');
+    await page.locator('#current').click();
+    const popup=await nativePopup(page);
+    assert.equal(popup.rows.find(row=>row.name==='授权团队 A').group,'企业授权实例 · lisa');
+    assert.equal(popup.rows.find(row=>row.name==='本地 CloudCLI').selected,true);
+    assert.ok(popup.rows.every(row=>Object.keys(row).sort().join(',')==='address,group,name,selected'));
+    await hidden(page,'#quick-switcher');
+    const overlay=await context.newPage();
+    await overlay.addInitScript(popup=>{
+      window.__lingmiaoSwitcher={revision:7,popup};
+      window.__calls=[];
+      window.__TAURI__={core:{invoke:async(cmd,args)=>{window.__calls.push({cmd,args});}}};
+    },popup);
+    await overlay.goto(base+'/switcher.html');
+    await visible(overlay,'.switcher-popover');
+    assert.equal(await overlay.locator('html').evaluate(el=>getComputedStyle(el).backgroundColor),'rgba(0, 0, 0, 0)');
+    await includes(overlay,'#rows','企业授权实例 · lisa');
+    await overlay.screenshot({path:path.join(out,'floating-instance-switcher.png')});
+    await overlay.keyboard.press('ArrowDown');
+    await overlay.keyboard.press('Escape');
+    assert.deepEqual(await overlay.evaluate(()=>window.__calls),[{cmd:'switcher_action',args:{revision:7,action:'dismiss',index:null}}]);
+    await overlay.reload();await overlay.getByRole('button',{name:/授权团队 A/}).click();
+    const selected=await overlay.evaluate(()=>window.__calls[0].args);
+    assert.equal(selected.action,'select');
+    assert.equal(popup.rows[selected.index].name,'授权团队 A');
+    await overlay.reload();await overlay.mouse.click(5,500);
+    assert.equal(await overlay.evaluate(()=>window.__calls[0].args.action),'dismiss');
+    await overlay.close();
+    await chooseNative(page,'授权团队 A');await includes(page,'#currentName','授权团队 A');
     await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='catalog_maintain'));
     await page.evaluate(()=>{window.__flags.nativeState='restored';window.dispatchEvent(new Event('online'));});
     await includes(page,'#status','正在恢复企业会话');
     await page.evaluate(()=>{window.__flags.nativeState='ready';window.dispatchEvent(new Event('online'));});
     await includes(page,'#status','服务可达');
-    await page.locator('#current').click();await page.locator('#quick-connections [data-quick-id="saved:local"]').click();
+    await page.locator('#current').click();await chooseNative(page,'本地 CloudCLI');
     await includes(page,'#currentName','本地 CloudCLI');
-    await page.locator('#current').click();await enterprise.click();await includes(page,'#currentName','授权团队 A');
+    await page.locator('#current').click();await chooseNative(page,'授权团队 A');await includes(page,'#currentName','授权团队 A');
     const calls=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='connect'&&c.args.catalogInstance));
     assert.equal(calls.length,2);assert.ok(calls.every(c=>c.args.reload===false&&c.args.enterpriseVerifier));
     await page.locator('#settings').click();await page.locator('#tab-connections').click();
