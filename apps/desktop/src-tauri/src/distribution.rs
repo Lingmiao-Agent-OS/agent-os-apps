@@ -175,7 +175,10 @@ fn verify(
             .split('.')
             .any(|v| v.len() > 9 || v.len() > 1 && v.starts_with('0'))
         || release::version_parts(&item.version).is_none()
-        || channel == "stable" && (item.version.contains('-') || item.key_id.starts_with("pilot-"))
+        || channel == "stable"
+            && (item.version.contains('-')
+                || item.key_id != format!("stable-{}", &hex(&Sha256::digest(key.as_bytes()))[..16])
+                || keys.values().filter(|v| *v == key).count() != 1)
     {
         return Err(INVALID.into());
     }
@@ -459,14 +462,16 @@ mod tests {
         data["version"] = json!("1.37.12.8");
         data["channel"] = json!("stable");
         let key = Ed25519KeyPair::from_seed_unchecked(&[23;32]).unwrap();
-        for id in ["pilot-test", "stable-test"] {
+        let public = hex(key.public_key().as_ref());
+        let stable = format!("stable-{}", &hex(&Sha256::digest(public.as_bytes()))[..16]);
+        for id in ["pilot-test", "stable-test", "other", stable.as_str()] {
             data["keyId"] = json!(id);
             let payload = serde_json::to_string(&data).unwrap();
             let env = Envelope {
                 key_id: id.into(), signature: hex(key.sign(payload.as_bytes()).as_ref()), payload,
             };
-            let keys = HashMap::from([(id.into(),hex(key.public_key().as_ref()))]);
-            assert_eq!(verify(env, &keys, "demo", "stable").is_ok(), id == "stable-test");
+            let keys = HashMap::from([(id.into(), public.clone())]);
+            assert_eq!(verify(env, &keys, "demo", "stable").is_ok(), id == stable.as_str());
         }
     }
 
