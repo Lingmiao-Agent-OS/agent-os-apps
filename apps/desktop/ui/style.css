@@ -256,3 +256,16 @@ h2 { font-size: 15px; line-height: 1.45; }
 #catalog-count { color:var(--muted); font-size:12px; font-weight:400; }
 #catalog-instances strong { overflow-wrap:anywhere; }
 #catalog-result[data-error="true"], #catalog-feedback[data-error="true"] { color:var(--danger); }
+
+/* Separate local service lifecycle, workbench releases, and app releases. */
+.settings-tabs button { display:inline-flex; align-items:center; gap:6px; }
+.tab-update-dot { width:7px; height:7px; border-radius:50%; background:#ef4444; flex:none; }
+.tab-update-dot[hidden] { display:none; }
+#workbench-status[data-running=true] { color:var(--accent); background:var(--wash); }
+.workbench-release { margin-top:14px; padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:var(--canvas); }
+.workbench-release #releaseInfo { margin-top:0; overflow-wrap:anywhere; }
+.workbench-release .actions { flex-wrap:wrap; }
+.delivery.workbench-authorization { border:0; background:transparent; margin:0; padding:0; }
+.workbench-authorization .card-heading { flex-wrap:wrap; }
+.workbench-authorization h2 { margin-right:auto; }
+#workbench-service-card .card-heading, #workbench-update-card .card-heading { flex-wrap:wrap; }
