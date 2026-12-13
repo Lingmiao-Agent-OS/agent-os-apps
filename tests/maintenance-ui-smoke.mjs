@@ -111,6 +111,7 @@ try{
   {
     const {page,context,errors}=await open({mode:'local',rollback:true},{width:880,height:790});
     await hidden(page,'#panel');await page.locator('#settings').click();
+    await page.locator('#tab-maintenance').click();await visible(page,'#app-update-card');await hidden(page,'#workbench-update-card');
     const select=page.locator('#app-channel');
     await includes(page,'#app-release','低于当前预览版');
     assert.equal(await select.inputValue(),'stable');
@@ -129,6 +130,7 @@ try{
     await page.screenshot({path:path.join(out,'preview-channel.png')});
     assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('lingmiao.shell.connections.v1')).appChannel),'preview');
     await page.reload();await hidden(page,'#panel');await page.locator('#settings').click();
+    await page.locator('#tab-maintenance').click();
     await includes(page,'#app-release','1.2.4-rc.10');
     assert.equal(await select.inputValue(),'preview');
     await select.selectOption('stable');await page.locator('#update-accept').click();
@@ -139,6 +141,7 @@ try{
       {version:'1.2.3',channel:'stable',downgradeFrom:'1.2.4-rc.1',sha256:'a'.repeat(64)});
     assert.equal(await select.isDisabled(),true);
     await page.evaluate(()=>window.__gates.download());
+    await page.locator('#tab-workbench').click();await visible(page,'#workbench-update-card');await hidden(page,'#app-update-card');
     await page.locator('#delivery-login').click();await page.locator('#delivery-serial').fill('synthetic-serial');
     await page.locator('#delivery-activate').click();
     await includes(page,'#releaseInfo','低于当前安装版本');
@@ -171,9 +174,14 @@ try{
     assert.equal(await page.locator('[data-settings-tab="agents"]').isDisabled(),true);
     await page.locator('#tab-connections').click();await visible(page,'#new');
     await hidden(page,'#runtime-card');
-    await page.locator('#tab-maintenance').click();await visible(page,'#runtime-card');
+    await page.locator('#tab-workbench').click();await visible(page,'#runtime-card');
+    await visible(page,'#workbench-update-card');await visible(page,'#installRelease');await hidden(page,'#app-update-card');
     assert.equal(await page.locator('#installRelease').isDisabled(),true);
+    assert.equal(await page.locator('#delivery-channel').isDisabled(),true);
+    await page.locator('#checkRelease').click();await includes(page,'#releaseInfo','请先验证企业授权');
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='cloudcli_latest'||x.cmd==='cloudcli_install')),false);
     await page.screenshot({path:path.join(out,'first-launch.png'),fullPage:true});
+    await page.locator('#tab-maintenance').click();await visible(page,'#app-update-card');await hidden(page,'#workbench-service-card');
     await page.locator('#app-channel').selectOption('preview');await page.locator('#update-accept').click();
     await includes(page,'#app-release','暂无预览版');await hidden(page,'#app-download');await hidden(page,'#app-metadata');
     assert.deepEqual(errors,[]);
@@ -185,8 +193,9 @@ try{
     await hidden(page,'#panel');await includes(page,'#currentName','远程团队');
     await page.waitForFunction(()=>typeof window.__gates.check==='function');
     await page.evaluate(()=>window.__gates.check());
-    await page.locator('#settings').click();await visible(page,'#instance-dependencies');
+    await page.locator('#settings').click();await page.locator('#tab-maintenance').click();await visible(page,'#app-update-card');
     await includes(page,'#app-release','检查失败');
+    await page.locator('#tab-instance-tools').click();await visible(page,'#instance-dependencies');await hidden(page,'#workbench-service-card');
     await includes(page,'#instance-scope','远程实例');
     await page.locator('[data-settings-tab="agents"]').click();
     await includes(page,'#navigation-feedback','不支持快捷导航');
@@ -196,7 +205,7 @@ try{
     await page.screenshot({path:path.join(out,'remote-scope.png'),fullPage:true});
     await page.evaluate(()=>{window.__flags.acceptNavigation=true;});
     for(const tab of ['harness','agents','browser']){
-      if(tab!=='harness')await page.locator('#settings').click();
+      if(tab!=='harness'){await page.locator('#settings').click();await page.locator('#tab-instance-tools').click();}
       await page.locator('[data-settings-tab="'+tab+'"]').click();await hidden(page,'#panel');
       assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='workspace_settings').at(-1).args.tab),tab);
     }
@@ -208,11 +217,13 @@ try{
   {
     const {page,context,errors}=await open({mode:'local'});
     await hidden(page,'#panel');await page.locator('#settings').click();
-    await hidden(page,'#installRelease');
+    await visible(page,'#workbench-update-card');await visible(page,'#installRelease');await hidden(page,'#app-update-card');
+    assert.equal(await page.locator('#installRelease').isDisabled(),true);
     await page.locator('#delivery-login').click();
     await page.locator('#delivery-serial').fill('synthetic-serial');
     await page.locator('#delivery-activate').click();
-    await visible(page,'#installRelease');await includes(page,'#installedVersion','1.37.9.1');
+    await includes(page,'#releaseInfo','1.37.12.1');await includes(page,'#installedVersion','1.37.9.1');
+    await visible(page,'#workbench-update-dot');assert.equal(await page.locator('#installRelease').isDisabled(),false);
     assert.equal(await page.locator('#delivery-serial').inputValue(),'');
     assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-serial')),false);
     await visible(page,'#restart-service');
@@ -222,12 +233,13 @@ try{
     await page.waitForFunction(()=>typeof window.__gates.install==='function');
     await visible(page,'#install-progress');
     await page.locator('#tab-general').click();await visible(page,'#preferences');
-    await page.locator('#tab-maintenance').click();await visible(page,'#install-progress');
+    await page.locator('#tab-workbench').click();await visible(page,'#install-progress');
     await page.locator('#back').click();await hidden(page,'#panel');
     await page.locator('#settings').click();await visible(page,'#install-progress');
     await page.evaluate(()=>window.__gates.install());
     await includes(page,'#installedVersion','1.37.12.1');
-    await includes(page,'#activation-info','后台仍运行旧版');
+    await includes(page,'#activation-info','后台仍运行旧版');await visible(page,'#workbench-update-dot');
+    await page.locator('#tab-maintenance').click();await visible(page,'#app-update-dot');await hidden(page,'#install-progress');
     await visible(page,'#app-download');await page.locator('#app-download').click();
     await page.waitForFunction(()=>typeof window.__gates.download==='function');
     await page.locator('#tab-connections').click();await visible(page,'#new');
@@ -236,8 +248,10 @@ try{
     await includes(page,'#app-download-result','安装包校验完成');
     await visible(page,'#app-downloads');
     await page.screenshot({path:path.join(out,'maintenance-ready.png'),fullPage:true});
+    await page.locator('#tab-workbench').click();await visible(page,'#workbench-service-card');
+    await page.screenshot({path:path.join(out,'workbench-ready.png'),fullPage:true});
     await page.locator('#restart-service').click();await page.locator('#agent-accept').click();
-    await includes(page,'#runningVersion','1.37.12.1');
+    await includes(page,'#runningVersion','1.37.12.1');await hidden(page,'#workbench-update-dot');
     assert.deepEqual(await page.evaluate(()=>window.__calls.find(x=>x.cmd==='control_local').args),{restart:true,version:'1.37.9.1',serviceId:'managed-fixture'});
     await page.locator('#settings').click();
     await page.locator('#stop-service').click();await page.locator('#agent-accept').click();
