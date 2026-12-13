@@ -380,6 +380,18 @@ async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
+// Apply only to this installation. Cached metadata avoids repeated registry
+// checks, while missing dependencies can still be downloaded.
+fn configure_registry_fetch(npm: &mut Command) {
+    npm.args([
+        "--prefer-offline",
+        "--fetch-timeout=60000",
+        "--fetch-retries=2",
+        "--fetch-retry-mintimeout=2000",
+        "--fetch-retry-maxtimeout=10000",
+    ]);
+}
+
 pub(super) fn npm_command(node: &Path, home: &Path) -> Result<Command, String> {
     let mut node_command = command_for_node(node)?;
     if cfg!(windows) {
@@ -767,6 +779,7 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
         .prefix("package-")
         .tempdir_in(root)
         .map_err(crate::error)?;
+    configure_registry_fetch(&mut npm);
     npm.args(["install", "--global", "--prefix"])
         .arg(stage.path())
         .args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"])
@@ -827,6 +840,19 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn registry_fetch_is_cache_first_with_bounded_retries() {
+        let mut npm = super::Command::new("npm");
+        super::configure_registry_fetch(&mut npm);
+        let args: Vec<_> = npm.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.contains(&"--prefer-offline"));
+        assert!(!args.contains(&"--offline"));
+        assert!(args.contains(&"--fetch-timeout=60000"));
+        assert!(args.contains(&"--fetch-retries=2"));
+        assert!(!args.iter().any(|a| a.starts_with("--registry")));
+        assert_eq!(npm.get_envs().count(), 0);
+    }
+
     #[test]
     fn progress_is_bounded_and_never_contains_subprocess_text() {
         let reporter = super::InstallReporter::default();
