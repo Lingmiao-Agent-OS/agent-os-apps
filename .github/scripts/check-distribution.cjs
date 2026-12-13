@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto')
 const { readFileSync } = require('node:fs')
 const approved = new Map([
+  ['stable-57a7eb5187800579', '57a7eb5187800579d7d91d376d88bf024fa9d48c934cf7894344f8f8b26c992b'],
   ['pilot-4076eac1f5b9', '4076eac1f5b96c71d729def5bd515ae6dbf681ee77880937dc7cee8696fd9e18'],
 ])
 
