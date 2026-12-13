@@ -175,7 +175,7 @@ fn verify(
             .split('.')
             .any(|v| v.len() > 9 || v.len() > 1 && v.starts_with('0'))
         || release::version_parts(&item.version).is_none()
-        || channel == "stable" && item.version.contains('-')
+        || channel == "stable" && (item.version.contains('-') || item.key_id.starts_with("pilot-"))
     {
         return Err(INVALID.into());
     }
@@ -451,6 +451,23 @@ mod tests {
         let (mut bad, _) = fixture();
         bad.payload = bad.payload.replace("rc.1", "rc.2");
         assert!(verify(bad, &keys, "demo", "preview").is_err());
+    }
+
+    #[test]
+    fn pilot_cannot_sign_a_stable_version() {
+        let mut data: Value = serde_json::from_str(&fixture().0.payload).unwrap();
+        data["version"] = json!("1.37.12.8");
+        data["channel"] = json!("stable");
+        let key = Ed25519KeyPair::from_seed_unchecked(&[23;32]).unwrap();
+        for id in ["pilot-test", "stable-test"] {
+            data["keyId"] = json!(id);
+            let payload = serde_json::to_string(&data).unwrap();
+            let env = Envelope {
+                key_id: id.into(), signature: hex(key.sign(payload.as_bytes()).as_ref()), payload,
+            };
+            let keys = HashMap::from([(id.into(),hex(key.public_key().as_ref()))]);
+            assert_eq!(verify(env, &keys, "demo", "stable").is_ok(), id == "stable-test");
+        }
     }
 
     #[test]
