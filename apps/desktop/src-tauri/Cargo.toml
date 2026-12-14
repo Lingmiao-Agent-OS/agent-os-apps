@@ -1,6 +1,6 @@
 [package]
 name = "lingmiao"
-version = "1.2.13"
+version = "1.2.14"
 description = "Thin desktop client for CloudCLI"
 edition = "2021"
 
