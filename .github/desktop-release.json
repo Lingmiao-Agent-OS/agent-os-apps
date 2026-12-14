@@ -1,9 +1,9 @@
 {
-  "version": "1.2.10",
+  "version": "1.2.11",
   "channel": "stable",
-  "source": "653cbf49c31deed227c78798f9ba483bade69be4",
-  "macRun": "49241681732",
-  "windowsRun": "49241681738",
+  "source": "5244acf7088cc3f0828e096d470df5152a8ba221",
+  "macRun": "49254247604",
+  "windowsRun": "49254247522",
   "pruneOlderStableReleases": false,
-  "releaseNotes": "新增首次启动环境准备向导：区分本机与远程工作方式，自动检测并安装缺少的 Node.js/npm、Windows Git/Git Bash 及所选 Agent，衔接 CloudCLI 和 Harness 设置；保留企业免登、发行授权及独立更新入口。全新机器真实依赖安装与企业联调仍需验收。"
+  "releaseNotes": "支持统一产品版本发行，企业更新资格独立按合同授权核验；兼容旧发行服务，保留首次启动向导与自动依赖准备。生产统一发行切换以管理服务部署和授权配置为准。"
 }
