@@ -244,6 +244,20 @@ fn executable_paths(name: &str, home: &Path) -> Vec<PathBuf> {
             dirs.extend(versions.into_iter().map(|(_, path)| path));
         }
     }
+    if name == "node" {
+        // Verified, user-scoped installs are usable even when the GUI inherited
+        // an outdated PATH. Never write a global PATH or override other tools.
+        let mut managed: Vec<_> = fs::read_dir(runtime_root(home)).into_iter()
+            .flatten().flatten().filter_map(|entry| {
+                let name = entry.file_name();
+                let version = name.to_str()?.strip_prefix("node-v")?.split('-').next()?;
+                let version = version_parts(version)?;
+                Some((version, entry.path()))
+            }).collect();
+        managed.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let managed = managed.into_iter().map(|(_, path)| if cfg!(windows) { path } else { path.join("bin") });
+        dirs.splice(0..0, managed);
+    }
     let name = if cfg!(windows) && name == "node" {
         "node.exe"
     } else {
@@ -338,7 +352,7 @@ fn command_for_node(node: &Path) -> Result<Command, String> {
 }
 
 pub async fn node_command(home: &Path) -> Result<Command, String> {
-    let (node, _) = detected_node(home)
+    let (node, _, _) = installation_runtime(home)
         .await
         .map_err(RuntimeStatus::into_error)?;
     let mut command = command_for_node(&node)?;
@@ -346,6 +360,15 @@ pub async fn node_command(home: &Path) -> Result<Command, String> {
     // paths first and extend only the service environment, never npm installs.
     let mut dirs = vec![node.parent().ok_or("Node.js 路径无效")?.to_owned()];
     dirs.insert(0, crate::agents::bin(home));
+    // The detached workbench and native agents inherit the same portable Git.
+    // No machine-wide PATH or Git settings are written.
+    #[cfg(windows)]
+    if let Some((git, bash)) = windows_git_candidates(home).into_iter().next() {
+        if let Some(parent) = git.parent() { dirs.push(parent.to_owned()); }
+        if env::var_os("CLAUDE_CODE_GIT_BASH_PATH").is_none() {
+            command.env("CLAUDE_CODE_GIT_BASH_PATH", bash);
+        }
+    }
     dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()));
     #[cfg(unix)]
     dirs.extend([home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
@@ -392,7 +415,7 @@ fn configure_registry_fetch(npm: &mut Command) {
     ]);
 }
 
-pub(super) fn npm_command(node: &Path, home: &Path) -> Result<Command, String> {
+pub(super) fn npm_command(node: &Path, _home: &Path) -> Result<Command, String> {
     let mut node_command = command_for_node(node)?;
     if cfg!(windows) {
         let cli = node
@@ -404,13 +427,10 @@ pub(super) fn npm_command(node: &Path, home: &Path) -> Result<Command, String> {
         node_command.arg(cli);
         return Ok(node_command);
     }
-    let sibling = node.with_file_name("npm");
-    let npm = if sibling.is_file() {
-        Some(sibling)
-    } else {
-        executable("npm", home)
+    let npm = node.with_file_name("npm");
+    if !npm.is_file() {
+        return Err("未检测到与当前 Node.js 配套的 npm。".into());
     }
-    .ok_or("未检测到 npm。")?;
     let mut command = Command::new(npm);
     command.envs(
         node_command
@@ -428,14 +448,243 @@ async fn installation_runtime_from(
     home: &Path,
     paths: Vec<PathBuf>,
 ) -> Result<(PathBuf, String, String), RuntimeStatus> {
-    let (node, version) = detected_node_from(paths).await?;
-    let mut npm = npm_command(&node, home)
-        .map_err(|message| RuntimeStatus::problem(Some(version.clone()), message))?;
-    npm.arg("--version");
-    let npm_version = run(npm, Duration::from_secs(4), "检测 npm").await
-        .ok().filter(|v| version_parts(v.trim_start_matches('v')).is_some())
-        .ok_or_else(|| RuntimeStatus::problem(Some(version.clone()), "检测到 npm，但无法运行或版本无效。"))?;
-    Ok((node, version, npm_version))
+    let mut failure = RuntimeStatus::problem(None, "未检测到 Node.js。");
+    let mut compatible = false;
+    for path in paths {
+        let (node, version) = match detected_node_from(vec![path]).await {
+            Ok(result) => result,
+            Err(status) => {
+                if !compatible && (failure.node_version.is_none() || status.node_version.is_some()) {
+                    failure = status;
+                }
+                continue;
+            }
+        };
+        compatible = true;
+        let mut npm = match npm_command(&node, home) {
+            Ok(command) => command,
+            Err(message) => {
+                failure = RuntimeStatus::problem(Some(version), message);
+                continue;
+            }
+        };
+        npm.arg("--version");
+        if let Some(npm_version) = run(npm, Duration::from_secs(4), "检测 npm").await
+            .ok().filter(|v| version_parts(v.trim_start_matches('v')).is_some()) {
+            return Ok((node, version, npm_version));
+        }
+        failure = RuntimeStatus::problem(Some(version), "检测到 npm，但无法运行或版本无效。");
+    }
+    Err(failure)
+}
+
+
+// Pinned release and hashes from the official 2026-12-09 Node.js 22 LTS release:
+// https://nodejs.org/en/blog/release/v22.24.0
+// Updating this allowlist requires code review. No remote manifest may override it.
+const RUNTIME_VERSION: &str = "v22.24.0";
+
+fn runtime_root(home: &Path) -> PathBuf {
+    home.join(".lingmiao/runtime/node")
+}
+
+fn runtime_asset() -> Option<(&'static str, &'static str)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some(("win-x64.zip", "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366")),
+        ("windows", "aarch64") => Some(("win-arm64.zip", "05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61")),
+        ("macos", "aarch64") => Some(("darwin-arm64.tar.gz", "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b")),
+        ("macos", "x86_64") => Some(("darwin-x64.tar.gz", "c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741")),
+        _ => None,
+    }
+}
+
+fn archive_stem(asset: &str) -> &str {
+    asset.strip_suffix(".zip").or_else(|| asset.strip_suffix(".tar.gz")).unwrap_or(asset)
+}
+
+fn runtime_node(directory: &Path) -> PathBuf {
+    if cfg!(windows) { directory.join("node.exe") } else { directory.join("bin/node") }
+}
+
+fn native_tar() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let tar = env::var_os("SystemRoot").map(PathBuf::from)
+        .filter(|path| path.is_absolute()).ok_or("无法定位 Windows 系统目录")?
+        .join("System32/tar.exe");
+    #[cfg(not(windows))]
+    let tar = PathBuf::from("/usr/bin/tar");
+    if !tar.is_file() { return Err("系统缺少解压工具，请联系管理员修复系统组件。".into()); }
+    Ok(tar)
+}
+
+/// Only called in response to a local, explicitly requested installation.
+/// Compatible external installs are reused. A verified archive is extracted
+/// in a staging directory, probed, and atomically renamed before discovery.
+pub(super) async fn ensure_runtime(home: &Path, reporter: Option<&InstallReporter>) -> Result<(PathBuf, String, String), String> {
+    if let Ok(ready) = installation_runtime(home).await { return Ok(ready); }
+    let (asset, expected) = runtime_asset().ok_or("当前系统架构暂不支持自动准备 Node.js，请联系管理员。")?;
+    let root = runtime_root(home);
+    fs::create_dir_all(&root).map_err(crate::error)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(root.join("install.lock")).map_err(crate::error)?;
+    lock.try_lock().map_err(|_| "另一个安装任务正在准备 Node.js，请稍后重试")?;
+    if let Ok(ready) = installation_runtime(home).await { return Ok(ready); }
+    let tar = native_tar()?;
+    let stem = format!("node-{RUNTIME_VERSION}-{}", archive_stem(asset));
+    let file_name = format!("node-{RUNTIME_VERSION}-{asset}");
+    let url = format!("https://nodejs.org/dist/{RUNTIME_VERSION}/{file_name}");
+    let stage = tempfile::Builder::new().prefix(".stage-").tempdir_in(&root).map_err(crate::error)?;
+    let archive = stage.path().join(&file_name);
+    if let Some(reporter) = reporter {
+        reporter.phase("runtime");
+        reporter.download(0, None);
+    }
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(300))
+        .build().map_err(crate::error)?;
+    let mut response = client.get(url).send().await
+        .map_err(|_| "无法连接 Node.js 官方下载源，请检查网络后重试")?
+        .error_for_status().map_err(|_| "Node.js 官方下载源返回错误，请重试")?;
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let total = response.content_length();
+    if total.is_some_and(|n| n == 0 || n > LIMIT) { return Err("Node.js 安装包大小异常".into()); }
+    let mut file = fs::File::create(&archive).map_err(crate::error)?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Node.js 下载中断，请重试")? {
+        size += chunk.len() as u64;
+        if size > LIMIT { return Err("Node.js 安装包超过大小上限".into()); }
+        hash.update(&chunk);
+        file.write_all(&chunk).map_err(crate::error)?;
+        if let Some(reporter) = reporter { reporter.download(size, total); }
+    }
+    file.sync_all().map_err(crate::error)?;
+    drop(file);
+    if let Some(reporter) = reporter { reporter.phase("runtime-verifying"); }
+    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if size == 0 || actual != expected {
+        return Err("Node.js 安装包 SHA-256 校验失败，未执行安装，请重试。".into());
+    }
+    let mut extract = Command::new(tar);
+    extract.arg("-xf").arg(&archive).arg("-C").arg(stage.path());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        extract.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    run(extract, Duration::from_secs(180), "解压 Node.js").await?;
+    let unpacked = stage.path().join(&stem);
+    let (_, version, npm) = installation_runtime_from(home, vec![runtime_node(&unpacked)])
+        .await.map_err(RuntimeStatus::into_error)?;
+    if version != RUNTIME_VERSION { return Err("Node.js 安装包版本与固定版本不符".into()); }
+    // Keep a unique verified directory. Existing installations remain intact,
+    // including any runtime still used by a detached CloudCLI process.
+    let suffix = stage.path().file_name().and_then(|n| n.to_str()).ok_or("安装目录无效")?;
+    let target = root.join(format!("{stem}-{suffix}"));
+    fs::rename(&unpacked, &target).map_err(crate::error)?;
+    Ok((runtime_node(&target), version, npm))
+}
+
+
+// Git for Windows full portable archive, including Git Bash, verified using
+// GitHub's asset SHA-256 from v2.56.1.windows.2. No registry/global PATH edits.
+#[cfg(windows)]
+fn windows_git_root(home: &Path) -> PathBuf { home.join(".lingmiao/runtime/git") }
+
+#[cfg(windows)]
+fn windows_git_candidates(home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut roots: Vec<PathBuf> = fs::read_dir(windows_git_root(home)).into_iter()
+        .flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("git-"))
+        .map(|entry| entry.path()).collect();
+    roots.sort_by(|a,b| b.cmp(a));
+    for name in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(value) = env::var_os(name) {
+            let base = PathBuf::from(value);
+            if base.is_absolute() { roots.push(base.join("Git")); roots.push(base.join("Programs/Git")); }
+        }
+    }
+    roots.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .filter_map(|p| p.parent().map(Path::to_owned)));
+    roots.into_iter().filter_map(|root| {
+        let git = root.join("cmd/git.exe");
+        let bash = root.join("bin/bash.exe");
+        (git.is_file() && bash.is_file()).then_some((git,bash))
+    }).collect()
+}
+
+#[cfg(windows)]
+async fn verified_git(home: &Path) -> Option<String> {
+    for (git,bash) in windows_git_candidates(home) {
+        let mut cmd = Command::new(git); cmd.arg("--version");
+        let mut shell = Command::new(bash); shell.arg("--version");
+        if let Ok(version) = run(cmd, Duration::from_secs(5), "检测 Git").await {
+            if version.starts_with("git version ") && run(shell, Duration::from_secs(5), "检测 Git Bash").await.is_ok() {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
+    if let Some(version) = verified_git(home).await { return Ok(version); }
+    let (asset,expected) = match std::env::consts::ARCH {
+        "x86_64" => ("PortableGit-2.56.1.2-64-bit.7z.exe","61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"),
+        "aarch64" => ("PortableGit-2.56.1.2-arm64.7z.exe","6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e"),
+        _ => return Err("当前 Windows 架构没有受支持的 Git 安装包".into()),
+    };
+    let root = windows_git_root(home);
+    fs::create_dir_all(&root).map_err(crate::error)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(root.join("install.lock")).map_err(crate::error)?;
+    lock.try_lock().map_err(|_| "Git 正在准备，请稍后重试")?;
+    if let Some(version) = verified_git(home).await { return Ok(version); }
+    let stage = tempfile::Builder::new().prefix(".stage-").tempdir_in(&root).map_err(crate::error)?;
+    let archive = stage.path().join(asset);
+    let target = stage.path().join("git");
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() < 5 && attempt.url().scheme() == "https"
+            && matches!(attempt.url().host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")) {
+            attempt.follow()
+        } else { attempt.error("untrusted Git download redirect") }
+    })).connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(300)).build().map_err(crate::error)?;
+    let mut response = client.get(format!("https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/{asset}")).send().await
+        .map_err(|_| "无法连接 Git 官方下载源，请检查网络后重试")?.error_for_status().map_err(|_| "Git 官方下载源返回错误")?;
+    const LIMIT:u64=128*1024*1024;
+    if response.content_length().is_some_and(|n| n==0||n>LIMIT) { return Err("Git 安装包大小异常".into()); }
+    let mut file=fs::File::create(&archive).map_err(crate::error)?;
+    let mut hash=Sha256::new(); let mut size=0u64;
+    while let Some(chunk)=response.chunk().await.map_err(|_|"Git 下载中断，请重试")? {
+        size+=chunk.len() as u64;
+        if size>LIMIT { return Err("Git 安装包超过大小上限".into()); }
+        hash.update(&chunk); file.write_all(&chunk).map_err(crate::error)?;
+    }
+    file.sync_all().map_err(crate::error)?; drop(file);
+    let actual:String=hash.finalize().iter().map(|b|format!("{b:02x}")).collect();
+    if size==0 || actual!=expected { return Err("Git 安装包 SHA-256 校验失败，未执行安装".into()); }
+    // The official portable SFX unpacks into a private staging directory.
+    let mut extract=Command::new(&archive);
+    extract.arg("-y").arg(format!("-o{}",target.display()));
+    use std::os::windows::process::CommandExt;
+    extract.creation_flags(0x08000000);
+    run(extract,Duration::from_secs(180),"解压 Git").await?;
+    let mut git=Command::new(target.join("cmd/git.exe")); git.arg("--version");
+    let version=run(git,Duration::from_secs(10),"检测 Git").await?;
+    if !version.starts_with("git version 2.56.1") { return Err("Git 版本验证失败".into()); }
+    let mut bash=Command::new(target.join("bin/bash.exe")); bash.arg("--version");
+    run(bash,Duration::from_secs(10),"检测 Git Bash").await?;
+    let suffix=stage.path().file_name().and_then(|n|n.to_str()).ok_or("安装目录无效")?;
+    fs::rename(&target,root.join(format!("git-2.56.1.2-{suffix}"))).map_err(crate::error)?;
+    Ok(version)
+}
+
+#[cfg(not(windows))]
+pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
+    let git=executable("git",home).ok_or("当前系统没有 Git；请允许系统安装 Git 或联系管理员")?;
+    let mut cmd=Command::new(git); cmd.arg("--version");
+    run(cmd,Duration::from_secs(10),"检测 Git").await
 }
 
 pub async fn runtime_status(home: &Path) -> RuntimeStatus {
@@ -765,16 +1014,14 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
     if !should_install(active.as_ref().map(|a|a.version.as_str()), &release.version, confirmed_from)? {
         return active.ok_or_else(|| "本机版本已变化，请重新检查".into());
     }
-    let (node, _, _) = installation_runtime(home)
-        .await
-        .map_err(RuntimeStatus::into_error)?;
-    let mut npm = npm_command(&node, home)?;
     let mut archive = tempfile::Builder::new()
         .suffix(".tgz")
         .tempfile_in(root)
         .map_err(crate::error)?;
     reporter.phase("downloading");
     download(response,&release, archive.as_file_mut(), reporter).await?;
+    let (node, _, _) = ensure_runtime(home, Some(reporter)).await?;
+    let mut npm = npm_command(&node, home)?;
     let stage = tempfile::Builder::new()
         .prefix("package-")
         .tempdir_in(root)
@@ -909,6 +1156,15 @@ mod tests {
                 .problem
                 .unwrap()
                 .contains("检测到 npm，但无法运行"));
+
+            // A compatible but broken external npm must not mask another
+            // healthy Node/npm installation (including a managed runtime).
+            let healthy = root.join("healthy");
+            fs::create_dir_all(&healthy).unwrap();
+            let alternative = fixture(&healthy, "node", "echo v22.24.0");
+            fixture(&healthy, "npm", "echo 10.9.0");
+            let (node, _, _) = installation_runtime_from(root, vec![current.clone(), alternative.clone()]).await.unwrap();
+            assert_eq!(node, alternative);
 
             fixture(root, "npm", "echo 10.9.0");
             let (node, version, npm_version) = installation_runtime_from(root, vec![old, current.clone()])

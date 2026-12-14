@@ -44,6 +44,8 @@ try{
           case 'plugin:app|version':return '1.0.0';
           case 'connect':case 'panel':case 'switcher':return;
           case 'health':return running.health;
+          case 'start_local':return running;
+          case 'prepare_local_git':return 'git version 2.56.1.windows.2';
           case 'catalog_maintain':return window.__flags.nativeState||'ready';
           case 'catalog_keepalive':
             if(window.__flags.iamOffline)throw Error('网络不可用');
@@ -75,9 +77,13 @@ try{
             const mode=window.__flags.mode||'official';
             return {mode,customEndpoint:'https://example.test/v1',customKey:true,version:'2.1.345',revision:'fixture',executable:'/fixture/bin/'+args.agent,managed:false,backup:true,model:args.edit?.model||'demo',endpoint:mode==='custom'?'https://example.test/v1':'',auth:mode==='official'?'官方 OpenAI · ChatGPT 已登录':'自定义供应商 lingmiao · API Key 已配置',path:'/fixture/config',result:'HTTP 401'};
           case 'workspace_settings':return window.__flags.acceptNavigation;
+          case 'install_node_runtime':
+            if(window.__flags.runtimeFailure)throw Error('模拟下载校验失败');
+            window.__flags.runtimeReady=true;
+            return {nodeVersion:'v22.24.0',npmVersion:'10.9.0',problem:null};
           case 'cloudcli_status':return fixture.mode==='local'
             ?{installedVersion:fixture.rollback?'1.37.12.6-rc.1':window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
-            :{installedVersion:null,externalDetected:false,externalVersion:null,running:null,runtime:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
+            :{installedVersion:window.__flags.installed?'1.37.12.1':null,externalDetected:false,externalVersion:null,running:null,runtime:window.__flags.runtimeReady?{nodeVersion:'v22.24.0',npmVersion:'10.9.0',problem:null}:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
           case 'distribution_account':
             if(!['me','activate'].includes(args.action))throw Error('重复认证不应发生');
             if(args.action==='activate')window.__flags.deliveryActivated=true;
@@ -98,7 +104,7 @@ try{
           case 'cloudcli_install_progress':return window.__flags.installing
             ?{version:'1.37.12.1',phase:'downloading',running:true,startedAt:Date.now()-1000,updatedAt:Date.now(),receivedBytes:20,totalBytes:100,activity:[]}:null;
           case 'cloudcli_install':
-            window.__flags.installing=true;await gate('install');window.__flags.installing=false;window.__flags.installed=true;return '1.37.12.1';
+            window.__flags.installing=true;await gate('install');window.__flags.installing=false;window.__flags.installed=true;window.__flags.runtimeReady=true;return '1.37.12.1';
           case 'desktop_update_progress':return window.__flags.downloading
             ?{version:'1.1.0',phase:'downloading',running:true,receivedBytes:1048576,totalBytes:6291456}:null;
           case 'desktop_update_download':
@@ -201,7 +207,89 @@ try{
     await page.locator('#app-channel').selectOption('preview');await page.locator('#update-accept').click();
     await includes(page,'#app-release','暂无预览版');await hidden(page,'#app-download');await hidden(page,'#app-metadata');
     assert.deepEqual(errors,[]);
-    report.push('fresh startup, missing local runtime and connection tab');
+    await page.locator('#tab-workbench').click();
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='install_node_runtime')),false);
+    await page.evaluate(()=>{window.__flags.runtimeFailure=true;});
+    await page.locator('#get-node').click();
+    await includes(page,'#runtime-result','环境准备失败');
+    await page.evaluate(()=>{window.__flags.runtimeFailure=false;});
+    await page.locator('#get-node').click();
+    await includes(page,'#runtime-result','环境已准备就绪');
+    await includes(page,'#runtime-status','v22.24.0');
+    await hidden(page,'#get-node');
+    assert.deepEqual(errors,[]);
+    report.push('fresh startup, explicit runtime preparation, failure/retry and connection tab');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'fresh',restored:true});
+    await includes(page,'#runtime-status','未检测到');
+    await visible(page,'#delivery-form');
+    await page.locator('#delivery-serial').fill('synthetic-serial');
+    await page.locator('#delivery-activate').click();
+    await includes(page,'#installRelease','自动准备 Node.js');
+    assert.equal(await page.locator('#installRelease').isDisabled(),false);
+    await page.locator('#installRelease').click();
+    await page.waitForFunction(()=>typeof window.__gates.install==='function');
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='install_node_runtime')),false);
+    await page.evaluate(()=>window.__gates.install());
+    await includes(page,'#installedVersion','1.37.12.1');
+    await includes(page,'#runtime-status','v22.24.0');
+    assert.deepEqual(errors,[]);
+    report.push('authorized first CloudCLI install does not require separate runtime setup');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'fresh'});
+    await visible(page,'#onboarding');
+    await page.locator('#onboard-remote').click();
+    await visible(page,'#employee-catalog');
+    await hidden(page,'#runtime-card');
+    await page.reload();
+    await visible(page,'#onboard-remote-steps');
+    await visible(page,'#employee-catalog');
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>['cloudcli_install','install_node_runtime','local_agent'].includes(x.cmd))),false);
+    await page.locator('#onboard-later').click();
+    await hidden(page,'#onboarding');
+    await page.reload();await hidden(page,'#onboarding');
+    await page.locator('#onboard-reopen').click();await visible(page,'#onboarding');
+    assert.deepEqual(errors,[]);
+    report.push('first-run remote mode, persistence, defer and reopen without native downloads');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'fresh'});
+    await page.locator('#onboard-local').click();
+    await visible(page,'#onboard-local-steps');
+    await includes(page,'#onboard-runtime','缺失');
+    await page.locator('#onboard-codex').uncheck();
+    await page.locator('#onboard-prepare').click();
+    await includes(page,'#onboard-result','企业授权');
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='cloudcli_install')),false);
+    await page.locator('#delivery-login').click();
+    await page.locator('#catalog-username').fill('lisa');
+    await page.locator('#catalog-discover').click();
+    await includes(page,'#catalog-user-code','TEST-1234');
+    await page.evaluate(()=>{window.__flags.catalogReady=true;});
+    await includes(page,'#catalog-name','王小明');
+    await page.locator('#tab-workbench').click();
+    await visible(page,'#delivery-form');
+    await page.locator('#delivery-serial').fill('synthetic-serial');
+    await page.locator('#delivery-activate').click();
+    await includes(page,'#onboard-auth','已获发行授权');
+    await includes(page,'#installRelease','自动准备 Node.js');
+    await page.locator('#onboard-prepare').click();
+    await page.waitForFunction(()=>typeof window.__gates.install==='function');
+    await page.evaluate(()=>window.__gates.install());
+    await hidden(page,'#panel');
+    await page.waitForFunction(()=>JSON.parse(localStorage.getItem('lingmiao.shell.onboarding.v1')).done===true);
+    const calls=await page.evaluate(()=>window.__calls);
+    assert.equal(calls.filter(x=>x.cmd==='cloudcli_install').length,1);
+    assert.equal(calls.some(x=>x.cmd==='start_local'),true);
+    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='codex'),false);
+    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='claude'),true);
+    assert.deepEqual(errors,[]);
+    report.push('first-run authorized local setup, selected tools and workspace handoff');
     await context.close();
   }
   {
