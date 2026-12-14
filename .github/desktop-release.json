@@ -1,9 +1,9 @@
 {
-  "version": "1.2.14",
+  "version": "1.2.16",
   "channel": "stable",
-  "source": "ba50dfa753b1bb17732c0f057f79caf81ed3d766",
-  "macRun": "49343881249",
-  "windowsRun": "49343881226",
-  "pruneOlderStableReleases": false,
-  "releaseNotes": "公共标题栏新增 CloudCLI / ChatGPT 工作空间切换。ChatGPT 使用独立 WebView，个人账号自行登录，不与 CloudCLI 同步会话或任务。保留系统浏览器打开入口。"
+  "source": "d403aec1eb216575f96be2132080561413122ab9",
+  "macRun": "49351277045",
+  "windowsRun": "49351277258",
+  "pruneOlderStableReleases": true,
+  "releaseNotes": "修复 ChatGPT WebView 外部 HTTPS 链接跳转与新窗口处理，浏览器打开保留当前会话地址；包含环境初始化中心、逐项检测及修复、标题栏布局优化和手动刷新。"
 }
