@@ -290,3 +290,6 @@ h2 { font-size: 15px; line-height: 1.45; }
 .onboarding-options input{width:auto}
 #onboard-result{overflow-wrap:anywhere}
 @media(max-width:600px){.onboarding-modes{grid-template-columns:1fr}}
+
+.product-controls { display:flex; align-items:center; gap:8px; min-width:0; }
+#product { flex-shrink:0; }

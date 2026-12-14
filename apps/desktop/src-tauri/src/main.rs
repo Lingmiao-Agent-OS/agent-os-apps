@@ -20,12 +20,14 @@ const BAR: f64 = 40.0;
 const SWITCHER: &str = "instance-switcher";
 const WORKSPACE_LIMIT: usize = 4;
 const SHELL: &str = "shell";
+const CHATGPT: &str = "chatgpt-workspace";
 #[derive(Clone)]
 struct Workspace { url: Url, label: String, catalog_id: Option<String> }
 
 #[derive(Clone, Default)]
 struct Layout {
     active: Option<String>,
+    last_cloudcli: Option<String>,
     panel: bool,
     switcher: bool,
     switcher_revision: u64,
@@ -319,6 +321,7 @@ fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview
     let retired = {
         let mut state = state.layout.lock().map_err(error)?;
         state.active = Some(label.clone());
+        state.last_cloudcli = Some(label.clone());
         state.panel = false;
         state.switcher = false;
         state.remember(url, label, catalog_id)
@@ -338,6 +341,70 @@ fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview
     }
     let _ = view.set_focus();
     Ok(())
+}
+
+// Separate product view: not part of the CloudCLI connection cache.
+fn chatgpt_navigation(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(|host|
+        matches!(host, "chatgpt.com" | "auth.openai.com" | "auth0.openai.com" |
+            "accounts.google.com" | "appleid.apple.com" | "login.microsoftonline.com" |
+            "login.live.com" | "chat.openai.com"))
+}
+
+#[tauri::command]
+async fn select_product(webview: Webview, app: AppHandle, product: String) -> Result<bool, String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    let window = app.get_window("main").ok_or("窗口不存在")?;
+    let previous = state.layout.lock().map_err(error)?.clone();
+    let target = match product.as_str() {
+        "cloudcli" => previous.last_cloudcli.clone().filter(|label| app.get_webview(label).is_some()),
+        "chatgpt" => {
+            if app.get_webview(CHATGPT).is_none() {
+                let size = dimensions(&window).map_err(error)?;
+                let builder = WebviewBuilder::new(CHATGPT, WebviewUrl::External(
+                    Url::parse("https://chatgpt.com/").map_err(error)?))
+                    .data_directory(app.path().app_data_dir().map_err(error)?.join("chatgpt-profile"))
+                    .on_navigation(chatgpt_navigation)
+                    .on_new_window(|url, _| {
+                        if url.scheme() == "https" { let _ = open_https_browser(&url); }
+                        NewWindowResponse::Deny
+                    })
+                    .disable_drag_drop_handler()
+                    .enable_clipboard_access();
+                let view = window.add_child(builder, LogicalPosition::new(0.0, BAR),
+                    LogicalSize::new(size.width.max(1.0), (size.height-BAR).max(1.0))).map_err(error)?;
+                view.hide().map_err(error)?;
+            }
+            Some(CHATGPT.to_owned())
+        },
+        _ => return Err("未知工作空间".into()),
+    };
+    if let Some(old) = previous.active.as_ref().filter(|label| Some(*label) != target.as_ref())
+        .and_then(|label| app.get_webview(label)) {
+        old.hide().map_err(error)?;
+    }
+    {
+        let mut display = state.layout.lock().map_err(error)?;
+        display.active = target.clone();
+        display.panel = target.is_none();
+        display.switcher = false;
+    }
+    if let Err(err) = layout(&window, &app) {
+        if let Some(view) = target.as_ref().and_then(|label| app.get_webview(label)) { let _ = view.hide(); }
+        *state.layout.lock().map_err(error)? = previous;
+        let _ = layout(&window, &app);
+        return Err(error(err));
+    }
+    if let Some(view) = target.as_ref().and_then(|label| app.get_webview(label)) { let _ = view.set_focus(); }
+    Ok(target.is_some())
+}
+
+#[tauri::command]
+fn open_chatgpt_browser(webview: Webview) -> Result<(), String> {
+    trusted(&webview)?;
+    open_https_browser(&Url::parse("https://chatgpt.com/").map_err(error)?)
 }
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
@@ -426,6 +493,8 @@ struct SwitcherRow {
 #[derive(serde::Deserialize, Serialize)]
 struct SwitcherPopup {
     dark: bool,
+    #[serde(default)]
+    product: bool,
     rows: Vec<SwitcherRow>,
     notice: Option<String>,
 }
@@ -865,13 +934,15 @@ async fn retire_catalog_views(app: &AppHandle, allowed: &[catalog::Instance]) ->
     let closed = {
         let mut display = state.layout.lock().map_err(error)?;
         display.workspaces.retain(|w| !labels.contains(&w.label));
+        let last_closed = display.last_cloudcli.as_ref().is_some_and(|label| labels.contains(label));
+        if last_closed { display.last_cloudcli = None; }
         let closed = display.active.as_ref().is_some_and(|label| labels.contains(label));
         if closed {
             display.active = None;
             display.panel = true;
             display.switcher = false;
         }
-        closed
+        closed || last_closed
     };
     let window = app.get_window("main").ok_or("窗口不存在")?;
     layout(&window, app).map_err(error)?;
@@ -1074,7 +1145,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![select_product, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
@@ -1190,6 +1261,13 @@ mod tests {
         assert_eq!(layout.revoked_catalog_labels(&allowed), ["changed-id", "changed-url"]);
         assert_eq!(layout.revoked_catalog_labels(&[]), ["kept", "changed-id", "changed-url"]);
     }
+    #[test]
+    fn chatgpt_navigation_excludes_local_and_unrelated_origins() {
+        assert!(chatgpt_navigation(&Url::parse("https://chatgpt.com/").unwrap()));
+        assert!(!chatgpt_navigation(&Url::parse("https://chatgpt.com.evil.test/").unwrap()));
+        assert!(!chatgpt_navigation(&Url::parse("http://127.0.0.1:3001/").unwrap()));
+    }
+
     #[test]
     fn workspace_height_is_independent_of_the_switcher() {
         for height in [450.0, 800.0, 1440.0] {

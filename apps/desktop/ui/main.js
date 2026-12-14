@@ -29,6 +29,7 @@ function saveOnboarding(){try{localStorage.setItem(ONBOARD_KEY,JSON.stringify(on
 
 let active=null, editing=null, busy=false, poll=null, expanded=true, panelMode='connect';
 let cloudcli=null, candidate=null, switcherOpen=false, nativeSwitcherRows=[];
+let product='cloudcli', switcherKind='environment';
 let installSnapshot=null, installPollBusy=false, installRequested=false;
 let pane='workbench',localCheckPromise=null,checkingCloudcli=false,checkingApp=false,checkingAll=false;
 let appStatus=null,appCandidate=null,appDownloading=false,appBrowserOpening=false,appProgress=null,downloadedVersion=null,appPollBusy=false;
@@ -141,8 +142,14 @@ function render(){
   }
   if(!state.items.length){const p=document.createElement('p');p.className='muted';p.textContent='还没有保存的连接。';root.append(p);}
   $('local-resume').hidden=!state.items.some(isOwnerTarget);
-  $('back').hidden=!active;
-  $('enterprise-login').hidden=!active?.enterprise;
+  $('back').hidden=!active&&product!=='chatgpt';
+  $('productName').textContent=product==='chatgpt'?'ChatGPT':'CloudCLI';
+  $('product').disabled=busy;
+  $('product').setAttribute('aria-expanded',String(switcherOpen&&switcherKind==='product'));
+  $('current').hidden=product==='chatgpt';
+  $('connection-status').hidden=product==='chatgpt';
+  $('chatgpt-browser').hidden=product!=='chatgpt';
+  $('enterprise-login').hidden=product==='chatgpt'||!active?.enterprise;
   $('enterprise-login').disabled=busy;
   $('current').setAttribute('aria-expanded',String(switcherOpen));
   $('settings').setAttribute('aria-expanded',String(expanded && panelMode==='settings'));
@@ -176,7 +183,7 @@ async function showPanel(mode){
   if(mode==='settings')void refreshCloudcli().catch(e=>{$('runtime-status').textContent=e?.message||String(e);});
 }
 async function closePanel(){
-  if(!active)return;
+  if(!active&&product!=='chatgpt')return;
   await invoke('panel',{open:false});
   expanded=false;
   $('agent-key').value='';
@@ -185,6 +192,8 @@ async function closePanel(){
   render();
 }
 function hideQuickSwitcher(){
+  $('product').setAttribute('aria-expanded','false');
+  $('manage-connections').hidden=false;
   switcherOpen=false;
   nativeSwitcherRows=[];
   $('current').setAttribute('aria-expanded','false');
@@ -242,11 +251,25 @@ function renderQuickConnections(){
   if(saved.length){quickGroup(list,'手动连接');for(const item of saved)addSaved(item);}
   if(focused){const row=Array.from(list.querySelectorAll('button')).find(b=>b.dataset.quickId===focused);row?.focus();}
 }
-async function toggleSwitcher(){
+async function toggleSwitcher(kind='environment'){
   if(switcherOpen){
     await invoke('switcher',{open:false});
     hideQuickSwitcher();
-    $('current').focus();
+    if(switcherKind===kind){$(kind==='product'?'product':'current').focus();return;}
+  }
+  switcherKind=kind;
+  if(kind==='product'){
+    const rows=[{id:'cloudcli',name:'CloudCLI',address:'AI 编程工作空间'},{id:'chatgpt',name:'ChatGPT',address:'chatgpt.com 官方网页'}].map(row=>({...row,selected:product===row.id}));
+    switcherOpen=true;
+    nativeSwitcherRows=rows;
+    try{
+      if(!expanded){await invoke('switcher',{open:true,popup:{product:true,dark:document.documentElement.dataset.theme==='dark',rows:rows.map(({name,address,selected})=>({name,address,selected}))}});}
+      else{
+        const list=$('quick-connections');list.replaceChildren();
+        for(const row of rows){const button=document.createElement('button');button.className='quick-row';button.type='button';button.textContent=row.name;if(row.selected)button.setAttribute('aria-current','true');button.onclick=()=>run(()=>selectProduct(row.id));list.append(button);}
+        $('manage-connections').hidden=true;await invoke('switcher',{open:true});$('quick-switcher').hidden=false;list.querySelector('button')?.focus();
+      }
+    }catch(error){hideQuickSwitcher();throw error;}
     return;
   }
   // Retain the current catalog grouping and all existing connection callbacks.
@@ -283,6 +306,7 @@ async function toggleSwitcher(){
 window.__lingmiaoSwitcherAction=({action,index})=>{
   if(!switcherOpen||expanded)return;
   const selected=Number.isInteger(index)?nativeSwitcherRows[index]:null;
+  if(switcherKind==='product'){hideQuickSwitcher();if(action==='select'&&selected)void run(()=>selectProduct(selected.id));else $('product').focus();return;}
   hideQuickSwitcher();
   renderQuickConnections();
   render();
@@ -296,11 +320,19 @@ window.__lingmiaoSwitcherAction=({action,index})=>{
   $('current').focus();
 };
 document.addEventListener('pointerdown',event=>{
-  if(switcherOpen&&!busy&&!$('quick-switcher').contains(event.target)&&!$('current').contains(event.target)){
+  if(switcherOpen&&!busy&&!$('quick-switcher').contains(event.target)&&!$('current').contains(event.target)&&!$('product').contains(event.target)){
     hideQuickSwitcher();render();
     void invoke('switcher',{open:false}).catch(error=>notice(error?.message||String(error),true));
   }
 });
+async function selectProduct(next){
+  const opened=await invoke('select_product',{product:next});
+  product=next;expanded=!opened;hideQuickSwitcher();$('panel').hidden=opened;
+  if(next==='cloudcli'&&!opened){active=null;$('currentName').textContent='选择工作环境';status('未连接');await showPanel('connect');}
+  render();
+}
+$('product').onclick=()=>run(()=>toggleSwitcher('product'));
+$('chatgpt-browser').onclick=()=>run(()=>invoke('open_chatgpt_browser'));
 async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false, auth=null){
   const url=normalize(item.url);
   status('切换中');
@@ -310,7 +342,7 @@ async function connect(item, saveConnection=false, credentials=null, reload=fals
     const enterpriseVerifier=enterpriseLogin?Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join(''):null;
     const localAuth=isOwnerTarget(item)?(auth||(!credentials?'auto':null)):null;
     await invoke('connect',{url,credentials,reload,enterpriseVerifier,localAuth,catalogInstance:!!item.catalog,catalogInstanceId:item.catalog?item.instanceId:null});
-    active={...item,url};
+    product='cloudcli';active={...item,url};
     if(saveConnection){
       const index=state.items.findIndex(saved=>saved.id===item.id);
       if(index===-1)state.items.push(active);
@@ -336,7 +368,7 @@ async function refreshActiveHealth(){
   try{
     await invoke('health',{url:current.url});
     if(active!==current||busy)return;
-    if(current.catalog&&!expanded&&!switcherOpen){
+    if(product==='cloudcli'&&current.catalog&&!expanded&&!switcherOpen){
       const result=await invoke('catalog_maintain',{url:current.url});
       if(active!==current||busy)return;
       if(result==='signedOut'){status('实例已退出 · 可重新连接');return;}
@@ -858,8 +890,8 @@ document.addEventListener('keydown',event=>{
   if(event.key!=='Escape' || connectionDialog.open || updateDialog.open || $('agent-confirm').open || busy)return;
   if(switcherOpen){
     event.preventDefault();
-    run(toggleSwitcher);
-  }else if(expanded && active){
+    run(()=>toggleSwitcher(switcherKind));
+  }else if(expanded && (active||product==='chatgpt')){
     event.preventDefault();
     run(closePanel);
   }
@@ -1070,6 +1102,7 @@ async function keepCatalogAlive(){
 }
 function clearCatalogWorkspace(){
   if(!active?.catalog)return;
+  if(product==='chatgpt'){active=null;clearInterval(poll);$('currentName').textContent='选择工作环境';return;}
   expanded=true;hideQuickSwitcher();$('panel').hidden=false;
   active=null;clearInterval(poll);status('未连接');$('currentName').textContent='选择工作环境';
 }
