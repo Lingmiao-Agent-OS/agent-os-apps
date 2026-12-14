@@ -435,7 +435,7 @@ $('resume-owner').onclick=()=>run(async()=>{
   catch(error){$('resume-feedback').textContent=error?.message||String(error);}
 });
 function selectPane(next){
-  if(!['general','maintenance','workbench','instance-tools','connections','claude','codex'].includes(next))return;
+  if(!['initialize','general','maintenance','workbench','instance-tools','connections','claude','codex'].includes(next))return;
   $('local-agent').hidden=!['claude','codex'].includes(next);
   $('agent-key').value='';
   pane=next;
@@ -447,6 +447,8 @@ function selectPane(next){
   renderMaintenanceControls();
   if(pane==='connections'&&employee&&Date.now()-lastListing>30000)void refreshCatalog();
   if(!$('local-agent').hidden)void agentAction('inspect');
+  renderOnboarding();
+  if(next==='initialize'&&!environmentStarted&&!environmentBusy)void checkEnvironment();
 }
 function renderMaintenanceControls(){
   const scope=maintenance.workspaceScope(active);
@@ -666,7 +668,7 @@ $('delivery-activate').onclick=async()=>{
 };
 
 
-async function checkRelease(refresh=true){
+async function checkRelease(refresh=true,reinstall=false){
   if(checkingCloudcli||installRequested)return;
   checkingCloudcli=true;candidate=null;releaseDetails('workbench',null);showCloudcli();renderMaintenanceControls();
   const row=deliveryRow(), channel=$('delivery-channel').value, revision=deliveryRevision;
@@ -681,7 +683,7 @@ async function checkRelease(refresh=true){
     const info=await invoke('cloudcli_latest',{tenant:row.tenant,channel});
     if(revision!==deliveryRevision)return;
     const action=maintenance.workbenchAction(cloudcli,info.version,channel);
-    candidate=action?{...action,tenant:row.tenant,channel,releaseId:info.releaseId}:null;
+    candidate=action?{...action,tenant:row.tenant,channel,releaseId:info.releaseId}:reinstall&&cloudcli.installedVersion===info.version?{version:info.version,tenant:row.tenant,channel,releaseId:info.releaseId}:null;
     releaseDetails('workbench',info);
     const label=(info.version.includes('-')?'预览版 ':'正式版 ')+info.version;
     $('releaseInfo').textContent=candidate?.downgradeFrom?label+' 低于当前安装版本，可手动回退。'
@@ -854,7 +856,7 @@ async function pollInstallProgress(){
 }
 setInterval(()=>{void pollInstallProgress();},1000);
 void pollInstallProgress();
-async function installWorkbench(fromWizard=false){
+async function installWorkbench(fromWizard=false,reinstall=false){
   if((busy&&!fromWizard)||checkingCloudcli||installRequested||installSnapshot?.running||!candidate)return false;
   const selection=candidate, requested=selection.version;
   if(selection.downgradeFrom&&!await confirmReturn('本机灵妙工作台',selection.downgradeFrom,requested,'当前服务继续运行，下次从托管目录启动时切换。'))return;
@@ -865,7 +867,7 @@ async function installWorkbench(fromWizard=false){
   $('install-phase').textContent='检查环境与版本';
   $('install-bar').removeAttribute('value');showCloudcli();renderMaintenanceControls();
   try{
-    const version=await invoke('cloudcli_install',{selection});
+    const version=await invoke('cloudcli_install',reinstall?{selection,reinstall:true}:{selection});
     candidate=null;
     cloudcli={...cloudcli,installedVersion:version};
     $('releaseInfo').textContent='已安装 '+version+'。新版本将在下次从灵妙安装目录启动时使用；不会自动停止旧服务。';
@@ -1191,9 +1193,9 @@ for(const theme of themes) theme.onchange=()=>{
 $('reconnect').onclick=()=>run(async()=>{if(!active)throw Error('请先选择连接');await connect(active,false,null,true,!!active.catalog);});
 $('enterprise-login').onclick=()=>run(async()=>{if(!active?.enterprise)throw Error('请先选择企业实例');await connect(active,false,null,true,true);});
 function renderOnboarding(){
-  const visible=!onboarding.dismissed&&!onboarding.done;
+  const visible=pane==='initialize'&&!onboarding.dismissed&&!onboarding.done;
   $('onboarding').hidden=!visible;
-  $('onboard-reopen-row').hidden=visible;
+  $('onboard-reopen-row').hidden=pane!=='initialize'||visible;
   $('onboard-local-steps').hidden=onboarding.mode!=='local';
   $('onboard-remote-steps').hidden=onboarding.mode!=='remote';
   for(const mode of ['local','remote']){
@@ -1215,7 +1217,7 @@ function renderOnboarding(){
 function chooseOnboarding(mode){
   onboarding.mode=mode;onboarding.done=false;onboarding.dismissed=false;
   saveOnboarding();$('onboard-result').textContent='';
-  selectPane(mode==='remote'?'connections':'workbench');
+  selectPane(mode==='remote'?'connections':'initialize');
   renderOnboarding();
 }
 $('onboard-local').onclick=()=>chooseOnboarding('local');
@@ -1273,6 +1275,92 @@ $('onboard-prepare').onclick=async()=>{
     }finally{preparing=false;renderOnboarding();}
   });
 };
+
+// The permanent initialization center performs read-only probes in sequence.
+const environmentItems=[
+  ['auth','企业授权'],['node','Node.js / npm'],['git','Git / Git Bash'],
+  ['cloudcli','CloudCLI'],['claude','Claude Code'],['codex','Codex'],['harness','Agent-OS Harness']
+];
+const environmentState=new Map(environmentItems.map(([id])=>[id,{status:'pending',detail:'等待检查'}]));
+let environmentBusy=false,environmentStarted=false;
+function setEnvironment(id,status,detail){environmentState.set(id,{status,detail});renderEnvironment();}
+function renderEnvironment(){
+  const root=$('environment-rows');root.replaceChildren();
+  const labels={pending:'未检查',checking:'检查中',ok:'通过',missing:'待安装',error:'异常',stopped:'未运行',manual:'需核验',repairing:'修复中'};
+  for(const [id,name] of environmentItems){
+    const item=environmentState.get(id),row=document.createElement('div');row.className='environment-row';
+    const info=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('p');
+    title.textContent=name;detail.className='detail';detail.textContent=item.detail;info.append(title,detail);
+    const status=document.createElement('span');status.className='environment-status';status.dataset.state=item.status;status.textContent=labels[item.status];
+    const check=document.createElement('button');check.type='button';check.textContent='检查';check.disabled=environmentBusy;check.onclick=()=>void checkEnvironment([id]);
+    const action=document.createElement('button');action.type='button';action.textContent=id==='auth'?'授权管理':id==='harness'?'打开诊断':id==='git'&&!navigator.platform.startsWith('Win')?'修复指引':item.status==='ok'?'重装':item.status==='stopped'?'启动':item.status==='missing'?'安装':'修复';
+    action.disabled=environmentBusy||['pending','checking','repairing'].includes(item.status);
+    action.onclick=()=>void repairEnvironment([id],true);
+    row.append(info,status,check,action);root.append(row);
+  }
+  const values=[...environmentState.values()],done=values.filter(x=>!['pending','checking','repairing'].includes(x.status)).length;
+  $('environment-progress').value=done;
+  $('environment-summary').textContent=values.filter(x=>x.status==='ok').length+' 项通过 · '+done+'/'+values.length+' 项已检查';
+  $('environment-check').disabled=environmentBusy;$('environment-repair').disabled=environmentBusy||!values.some(x=>['missing','error','stopped'].includes(x.status));$('environment-enter').disabled=environmentBusy;
+}
+async function probeEnvironment(id){
+  setEnvironment(id,'checking','正在检测…');
+  try{
+    if(id==='auth'){
+      if(employee)await refreshDelivery(false);
+      const row=deliveryRow();
+      setEnvironment(id,row?.device&&row.status==='active'?'ok':'manual',row?.device&&row.status==='active'?'企业发行授权及本机激活有效':'未核验有效发行授权；已有工作台仍可使用');
+    }else if(id==='node'){
+      const data=await refreshCloudcli(),rt=data.runtime;
+      setEnvironment(id,rt.problem?'error':'ok',rt.problem||('Node.js '+rt.nodeVersion+' · npm '+rt.npmVersion));
+    }else if(id==='git'){
+      setEnvironment(id,'ok',await invoke('check_local_git'));
+    }else if(id==='cloudcli'){
+      const data=await refreshCloudcli(),version=data.installedVersion||data.externalVersion;
+      setEnvironment(id,data.running?'ok':version?'stopped':data.externalDetected?'error':'missing',data.running?'健康接口正常 · '+data.running.health.version:version?'已安装 '+version+'，未运行':data.externalDetected?'发现外部安装，但版本检测失败':'未发现本机工作台');
+    }else if(id==='harness'){
+      setEnvironment(id,'manual','由本机 CloudCLI 的 Harness 页面检测组件完整性；此处不将未验证状态标记为通过');
+    }else{
+      const data=await invoke('local_agent',{agent:id,action:'inspect',edit:null});
+      const valid=data.executable&&/^\d+\.\d+/.test(data.version||'');
+      setEnvironment(id,valid?'ok':data.executable?'error':'missing',valid?data.version+' · '+data.executable:data.executable?'命令版本检测失败':'未发现可执行文件');
+    }
+  }catch(e){setEnvironment(id,'error',e?.message||String(e));}
+}
+async function checkEnvironment(ids=environmentItems.map(([id])=>id)){
+  if(environmentBusy)return;environmentStarted=true;environmentBusy=true;
+  for(const id of ids)await probeEnvironment(id);
+  environmentBusy=false;renderEnvironment();
+}
+async function repairEnvironment(ids,individual=false){
+  if(environmentBusy||busy||installRequested||installSnapshot?.running)return;
+  if(!await confirmUpdate('本机环境修复',individual?'按所选组件执行安装或重装，保留配置和已有项目。':'只修复检测异常或未安装的组件，正常组件不会重复安装。','确认执行'))return;
+  environmentBusy=true;renderEnvironment();
+  try{
+    for(const id of ids){
+      const before=environmentState.get(id).status;
+      if(!individual&&!['missing','error','stopped'].includes(before))continue;
+      if(id==='auth'){selectPane('workbench');$('delivery-login').focus();continue;}
+      if(id==='harness'){if(!isOwnerTarget(active))await local('start_local');await invoke('workspace_settings',{url:active.url,tab:'harness'});continue;}
+      if(id==='git'&&!navigator.platform.startsWith('Win')){$('environment-result').textContent='macOS/Linux Git 由系统管理，请使用系统软件包管理器修复。';continue;}
+      setEnvironment(id,'repairing','正在执行，保留原有配置…');
+      try{
+        if(id==='node')await invoke('repair_node_runtime',{reinstall:before==='ok'});
+        else if(id==='git')await invoke('repair_local_git',{reinstall:before==='ok'});
+        else if(id==='cloudcli'){
+          if(before==='stopped'){await invoke('start_local');}
+          else{await checkRelease(true,true);if(!candidate)throw Error('未取得授权安装包；请先核验工作台授权及发行渠道。');if(!await installWorkbench(true,true))throw Error('安装未完成');}
+        }else await invoke('local_agent',{agent:id,action:before==='missing'?'install':'repair',edit:null});
+        await probeEnvironment(id);
+      }catch(e){setEnvironment(id,'error',e?.message||String(e));}
+    }
+  }finally{environmentBusy=false;renderEnvironment();}
+}
+$('environment-check').onclick=()=>void checkEnvironment();
+$('environment-repair').onclick=()=>void repairEnvironment(environmentItems.map(([id])=>id));
+$('environment-enter').onclick=()=>run(()=>local('start_local'));
+renderEnvironment();
+
 appearance();render();
 if(!onboarding.dismissed&&!onboarding.done&&onboarding.mode==='remote')selectPane('connections');
 setInterval(syncWorkspaceTheme,500);
@@ -1283,7 +1371,7 @@ invoke('plugin:app|version').then(version=>{
   $('app-version').textContent='灵妙 '+version;
   if(!appStatus)$('app-current').textContent='当前 '+version;
 }).catch(()=>{$('app-current').textContent='无法读取当前客户端版本';});
-selectPane(!onboarding.dismissed&&!onboarding.done&&onboarding.mode==='remote'?'connections':'workbench');
+selectPane(!onboarding.dismissed&&!onboarding.done?(onboarding.mode==='remote'?'connections':'initialize'):'workbench');
 const last=state.items.find(x=>x.id===state.last);
 function startMaintenanceChecks(){
   if(state.autoCheck){void checkAllUpdates();return;}
