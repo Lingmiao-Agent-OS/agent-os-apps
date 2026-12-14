@@ -275,3 +275,18 @@ h2 { font-size: 15px; line-height: 1.45; }
 .quick-group { margin:6px 8px 3px; color:var(--muted); font-size:11px; font-weight:600; overflow-wrap:anywhere; }
 .quick-group:not(:first-child) { border-top:1px solid var(--line); padding-top:8px; }
 .quick-empty { margin:4px 8px 8px; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+
+/* First-run guidance, with all credential entry and installer controls reused. */
+.onboarding-card{margin-bottom:16px}
+.onboarding-modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0}
+.onboarding-modes button{display:flex;flex-direction:column;align-items:flex-start;text-align:left;gap:5px;padding:12px;white-space:normal;min-width:0}
+.onboarding-modes button[aria-pressed="true"]{outline:2px solid #4488da;outline-offset:-2px}
+.onboarding-modes span{font-size:12px;opacity:.8;line-height:1.5}
+.onboarding-steps{padding-left:24px;margin:12px 0}
+.onboarding-steps li{padding:7px 0}
+.onboarding-steps li span{display:block;font-size:12px;opacity:.85;margin-top:3px}
+.onboarding-options{display:flex;flex-wrap:wrap;gap:16px;margin:10px 0}
+.onboarding-options label{display:flex;align-items:center;gap:6px}
+.onboarding-options input{width:auto}
+#onboard-result{overflow-wrap:anywhere}
+@media(max-width:600px){.onboarding-modes{grid-template-columns:1fr}}

@@ -458,9 +458,13 @@ async fn package(agent: Agent, home: &Path, action: &str) -> Result<(), String> 
     if !managed && action != "install" {
         return Err("请先安装".into());
     }
-    let node = release::node_command(home).await?;
-    let mut npm = release::npm_command(Path::new(node.get_program()), home)?;
     let remove = action == "remove";
+    let node = if remove {
+        PathBuf::from(release::node_command(home).await?.get_program())
+    } else {
+        release::ensure_runtime(home, None).await?.0
+    };
+    let mut npm = release::npm_command(&node, home)?;
     npm.args([
         if remove { "uninstall" } else { "install" },
         "--global",

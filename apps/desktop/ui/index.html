@@ -30,6 +30,31 @@
       <button id="back" hidden>返回工作区</button>
     </div>
     <div id="notice" role="status"></div>
+    <section class="card onboarding-card" id="onboarding" aria-labelledby="onboarding-title" hidden>
+      <div class="row card-heading"><div><h2 id="onboarding-title">欢迎使用灵妙 · 工作环境准备</h2><p class="detail">首次使用只需选择工作方式，缺失的本机运行环境由灵妙准备。</p></div><button type="button" id="onboard-later">稍后设置</button></div>
+      <div class="onboarding-modes" role="group" aria-label="选择工作方式">
+        <button type="button" id="onboard-local"><strong>本机工作</strong><span>在这台电脑运行工作台，自动安装必需环境</span></button>
+        <button type="button" id="onboard-remote"><strong>远程工作</strong><span>使用企业开发机，不下载本机开发工具</span></button>
+      </div>
+      <div id="onboard-local-steps" hidden>
+        <ol class="onboarding-steps">
+          <li><strong>工作台授权</strong><span id="onboard-auth">等待检查</span></li>
+          <li><strong>基础环境 · Node.js / npm</strong><span id="onboard-runtime">等待检查</span></li>
+          <li><strong>Git / Git Bash</strong><span id="onboard-git">安装时自动检查</span></li>
+          <li><strong>本机工作台 · CloudCLI</strong><span id="onboard-workbench">等待检查</span></li>
+          <li><strong>AI 编程工具（按需）</strong><span id="onboard-agent-state">可选择</span></li>
+        </ol>
+        <div class="onboarding-options">
+          <label><input id="onboard-claude" type="checkbox"> Claude Code</label>
+          <label><input id="onboard-codex" type="checkbox"> Codex</label>
+        </div>
+        <p class="detail">只安装缺失的已选工具。进入工作台后，可在 Harness 页面一键准备所需组件并完成个人 AI 服务认证。</p>
+        <button class="primary" id="onboard-prepare" type="button">一键准备并进入工作台</button>
+      </div>
+      <div id="onboard-remote-steps" hidden><p class="detail">请在下方登录企业账号并选择已授权实例，也可以添加已有个人连接。不会下载本机开发环境。</p><button type="button" id="onboard-login">登录企业账号 / 选择实例</button></div>
+      <p id="onboard-result" class="detail" role="status" aria-live="polite"></p>
+    </section>
+    <div class="row actions" id="onboard-reopen-row" hidden><button type="button" id="onboard-reopen">工作环境初始化向导</button></div>
     <nav class="settings-tabs" aria-label="设置分类">
       <button type="button" id="tab-general" data-tab="general">常规设置</button>
       <button type="button" id="tab-connections" data-tab="connections">连接管理</button>
@@ -168,7 +193,9 @@
       <div class="row card-heading"><h2>Node.js / npm</h2><button id="recheck-runtime">重新检测</button></div>
       <p id="runtime-status" class="detail" role="status">正在检查本地环境</p>
       <div id="runtime-guide" class="runtime-guide" hidden><strong>本地 CloudCLI 安装要求 Node.js 22+ 及 npm</strong><p id="runtime-problem" class="detail" role="status"></p></div>
-      <div class="row actions"><button id="get-node">官方安装 / 更新 Node.js</button></div>
+      <div class="row actions"><button id="get-node" class="primary">自动安装 / 修复 Node.js</button></div>
+      <p id="runtime-result" class="detail" role="status" aria-live="polite"></p>
+      <p class="detail">自动选择兼容的 Node.js 22 LTS 及配套 npm，校验安装包后安装到当前用户目录，无需管理员权限。不会修改系统 PATH。</p>
       <p class="detail">仅连接远程实例时，不要求安装本地 Node.js。</p>
     </section>
     <section class="card" data-pane="instance-tools" id="instance-dependencies" hidden>

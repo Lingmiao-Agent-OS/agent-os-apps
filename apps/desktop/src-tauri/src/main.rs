@@ -883,9 +883,18 @@ async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
 }
 
 #[tauri::command]
-fn open_node_download(webview: Webview) -> Result<(), String> {
+async fn prepare_local_git(webview: Webview, app: AppHandle) -> Result<String, String> {
     trusted(&webview)?;
-    open_https_browser(&Url::parse("https://nodejs.org/en/download").map_err(error)?)
+    let home=app.path().home_dir().map_err(error)?;
+    release::ensure_git(&home).await
+}
+
+#[tauri::command]
+async fn install_node_runtime(webview: Webview, app: AppHandle) -> Result<release::RuntimeStatus, String> {
+    trusted(&webview)?;
+    let home = app.path().home_dir().map_err(error)?;
+    release::ensure_runtime(&home, None).await?;
+    Ok(release::runtime_status(&home).await)
 }
 
 #[tauri::command]
@@ -1058,7 +1067,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, open_node_download, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
