@@ -1,9 +1,9 @@
 {
-  "version": "1.2.9",
+  "version": "1.2.10",
   "channel": "stable",
-  "source": "f85225f6b4417229c70e459200d966bbdb3a62c2",
-  "macRun": "49205005030",
-  "windowsRun": "49205005048",
+  "source": "653cbf49c31deed227c78798f9ba483bade69be4",
+  "macRun": "49241681732",
+  "windowsRun": "49241681738",
   "pruneOlderStableReleases": false,
-  "releaseNotes": "企业登录支持重启后恢复，网络中断后自动重试。区分企业登录状态与工作台发行权限。支持离线登录的企业需由管理员启用桌面端离线授权，升级后重新登录一次。已有工作台可继续使用。"
+  "releaseNotes": "新增首次启动环境准备向导：区分本机与远程工作方式，自动检测并安装缺少的 Node.js/npm、Windows Git/Git Bash 及所选 Agent，衔接 CloudCLI 和 Harness 设置；保留企业免登、发行授权及独立更新入口。全新机器真实依赖安装与企业联调仍需验收。"
 }
