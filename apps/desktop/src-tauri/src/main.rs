@@ -401,6 +401,21 @@ async fn select_product(webview: Webview, app: AppHandle, product: String) -> Re
     Ok(target.is_some())
 }
 
+// Reload only the active content view; never recreate its profile or restart services.
+#[tauri::command]
+async fn refresh_workspace(webview: Webview, app: AppHandle) -> Result<(), String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    let active = {
+        let display = state.layout.lock().map_err(error)?;
+        if display.panel { return Err("请先返回工作空间".into()); }
+        display.active.clone().ok_or("没有打开的工作空间")?
+    };
+    let view = app.get_webview(&active).ok_or("工作空间不存在")?;
+    view.reload().map_err(error)
+}
+
 #[tauri::command]
 fn open_chatgpt_browser(webview: Webview) -> Result<(), String> {
     trusted(&webview)?;
@@ -1148,7 +1163,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![select_product, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
