@@ -485,6 +485,8 @@ let deliveryRows=[], deliveryEpoch=0, deliveryRevision=0, deliveryQuery=null, de
 const deliveryRow=()=>deliveryRows.find(r=>r.tenant===$('delivery-tenant').value);
 function workbenchGateMessage(row=deliveryRow(),channel=$('delivery-channel').value){
   if(!row){
+    if(!employee&&catalogPhase==='restore')return '正在恢复企业登录，稍后核验发行授权。';
+    if(!employee&&catalogPhase==='recovery')return '暂时无法恢复企业登录，发行授权尚未核验。已有工作台仍可使用。';
     if(!employee)return '安装或更新前，请先登录企业账号。已有工作台仍可使用。';
     if(deliveryStatus==='loading')return '正在检查当前企业账号的工作台授权…';
     if(deliveryStatus==='error')return '暂时无法核验工作台授权，请查看下方详情并刷新。';
@@ -510,7 +512,7 @@ function displayGrant(autoCheck=true){
   $('delivery-form').hidden=!row || Boolean(row.device) || row.status!=='active';
   $('delivery-fields').hidden=!row;
   if(!row){
-    $('delivery-channel').replaceChildren(new Option('尚未获取发行授权',''));
+    $('delivery-channel').replaceChildren(new Option(!employee?'登录后核验发行渠道':deliveryStatus==='ready'?'无可用发行渠道':'发行渠道待核验',''));
     chosenChannel='';
     $('releaseInfo').textContent=workbenchGateMessage();
     renderMaintenanceControls();return;
@@ -576,6 +578,7 @@ async function refreshDelivery(autoCheck=true){
 }
 $('delivery-login').onclick=()=>{
   if(employee){void refreshDelivery();return;}
+  if(catalogPhase==='recovery'){void restoreCatalog();return;}
   selectPane('connections');
   $('catalog-username').focus();
 };
@@ -841,6 +844,11 @@ function catalogFeedback(message,error=false){
 }
 function catalogControls(){
   const signed=!!employee, running=catalogPhase==='login';
+  if(!signed){
+    $('delivery-login').textContent=({restore:'恢复中…',recovery:'重试恢复',login:'等待验证'})[catalogPhase]||'登录企业账号';
+    $('delivery-login').disabled=busy||installRequested||!['idle','recovery'].includes(catalogPhase);
+    $('releaseInfo').textContent=workbenchGateMessage();
+  }
   $('catalog-login').hidden=signed||catalogPhase!=='idle';
   $('catalog-challenge').hidden=!running;
   $('catalog-recovery').hidden=catalogPhase!=='recovery';
@@ -973,7 +981,11 @@ $('catalog-cancel').onclick=async()=>{
   catch{catalogPhase='recovery';catalogFeedback('取消未确认，请重试或退出企业账号。',true);}
   catalogControls();
 };
+// Only failed startup restores are retried. Never undo an explicit sign-out or cancellation.
+let retryRestore=false;
 async function restoreCatalog(){
+  if(employee||!['idle','recovery'].includes(catalogPhase))return;
+  retryRestore=false;
   const epoch=++catalogEpoch;
   catalogPhase='restore';catalogControls();catalogFeedback('');
   try{
@@ -983,10 +995,11 @@ async function restoreCatalog(){
     catalogPhase='idle';catalogControls();
   }catch(error){
     if(epoch!==catalogEpoch)return;
-    catalogPhase='recovery';catalogFeedback(error?.message||String(error),true);catalogControls();
+    retryRestore=true;catalogPhase='recovery';catalogFeedback(error?.message||String(error),true);catalogControls();
   }
 }
 async function keepCatalogAlive(){
+  if(retryRestore&&catalogPhase==='recovery'&&!employee&&!busy)return restoreCatalog();
   if(!employee||catalogPhase!=='idle'||catalogKeepaliveBusy||busy||listing)return;
   const epoch=catalogEpoch;
   catalogKeepaliveBusy=true;
@@ -994,6 +1007,7 @@ async function keepCatalogAlive(){
     const result=await invoke('catalog_keepalive');
     if(epoch!==catalogEpoch||!employee||catalogPhase!=='idle')return;
     if(result==='expired')await leaveCatalog(false,true);
+    else if(result==='ready'&&deliveryStatus==='error')void refreshDelivery(false);
   }catch{
     // Transport, vault or profile verification failure is not proof of expiry.
     // Keep the UI intact and retry; APIs continue to enforce live permissions.
@@ -1006,6 +1020,7 @@ function clearCatalogWorkspace(){
 }
 async function leaveCatalog(switching,expired=false){
   if((busy&&!expired)||!['idle','recovery'].includes(catalogPhase))return;
+  retryRestore=false;
   ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();clearDelivery();catalogControls();
   catalogFeedback('正在退出企业账号…');
   try{

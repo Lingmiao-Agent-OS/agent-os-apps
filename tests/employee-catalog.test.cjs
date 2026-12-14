@@ -64,3 +64,52 @@ test('native renewal sends only a scoped instance ticket and honors explicit ins
   assert.match(ui,/setInterval\(keepCatalogAlive,60000\)/);
   assert.match(ui,/if\(result==='expired'\)await leaveCatalog\(false,true\)/);
 });
+
+test('startup retries a failed restore once online, never after an explicit sign-out',async()=>{
+  const vm=require('node:vm');
+  const ui=read('apps/desktop/ui/main.js');
+  const code=ui.slice(ui.indexOf('let retryRestore='),ui.indexOf("$('catalog-refresh').onclick"));
+  const calls=[];
+  let offline=true;
+  const ctx=vm.createContext({
+    catalogEpoch:0,catalogPhase:'idle',employee:null,catalogKeepaliveBusy:false,
+    busy:false,listing:false,active:null,deliveryStatus:'idle',
+    catalogControls(){},catalogFeedback(){},clearRows(){},clearDelivery(){},render(){},$:()=>({}),
+    showAccount(data){ctx.employee=data.employee;ctx.catalogPhase='idle';},
+    async invoke(cmd){
+      calls.push(cmd);
+      if(cmd==='catalog_restore'){
+        if(offline)throw Error('offline');
+        return {employee:{username:'fixture'}};
+      }
+      return 'ready';
+    },
+  });
+  vm.runInContext(code,ctx);
+  await ctx.restoreCatalog();
+  assert.equal(ctx.catalogPhase,'recovery');
+  offline=false;
+  await Promise.all([ctx.keepCatalogAlive(),ctx.keepCatalogAlive()]);
+  assert.equal(ctx.employee.username,'fixture');
+  await ctx.leaveCatalog(false);
+  await ctx.keepCatalogAlive();
+  assert.equal(ctx.employee,null);
+  assert.deepEqual(calls,['catalog_restore','catalog_restore','catalog_logout']);
+  offline=true;
+  await ctx.restoreCatalog();
+  await ctx.leaveCatalog(false);
+  offline=false;
+  await ctx.keepCatalogAlive();
+  assert.equal(ctx.employee,null);
+  assert.equal(calls.at(-1),'catalog_logout');
+});
+
+test('unverified desktop login and confirmed lack of download permission have distinct messages',()=>{
+  const ui=read('apps/desktop/ui/main.js');
+  const gate=require('node:vm').runInNewContext('('+ui.slice(ui.indexOf('function workbenchGateMessage'),ui.indexOf('function resetCandidate'))+')',
+    {employee:null,catalogPhase:'recovery'});
+  assert.match(gate(null,''),/尚未核验/);
+  const checked=require('node:vm').runInNewContext('('+ui.slice(ui.indexOf('function workbenchGateMessage'),ui.indexOf('function resetCandidate'))+')',
+    {employee:{},catalogPhase:'idle',deliveryStatus:'ready'});
+  assert.match(checked(null,''),/没有工作台下载权限/);
+});

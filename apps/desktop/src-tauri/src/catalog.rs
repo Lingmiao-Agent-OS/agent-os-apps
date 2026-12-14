@@ -135,14 +135,27 @@ pub async fn start(issuer: &str, console: &str) -> Result<(Pending, Started, Url
     start_for(issuer,console,CLIENT).await
 }
 
+fn device_scope(client_id: &str) -> &'static str {
+    if client_id == CLIENT { "openid offline_access" } else { "openid" }
+}
+
 pub(crate) async fn start_for(issuer:&str, console:&str, client_id:&'static str) -> Result<(Pending,Started,Url),String> {
     let issuer=exact_https(issuer, REALM)?;
     let console=exact_https(console, "/")?;
     if issuer.origin()==console.origin() { return Err("IAM 与 Console 须使用独立 HTTPS origin".into()); }
     let client=http_client()?;
     let endpoint=format!("{}/protocol/openid-connect/auth/device", issuer.as_str());
-    let response=client.post(endpoint).form(&[("client_id",client_id),("scope","openid")])
-        .send().await.map_err(|_| "无法访问企业 IAM")?;
+    let send = |scope: &'static str| client.post(&endpoint)
+        .form(&[("client_id",client_id),("scope",scope)]).send();
+    let mut response = send(device_scope(client_id)).await.map_err(|_| "无法访问企业 IAM")?;
+    // Older realms may reject the optional scope before issuing any device code.
+    if client_id == CLIENT && response.status() == reqwest::StatusCode::BAD_REQUEST {
+        let error: DeviceToken = json(response).await?;
+        if error.error.as_deref() != Some("invalid_scope") {
+            return Err("企业 IAM 拒绝了设备授权请求，请联系管理员".into());
+        }
+        response = send("openid").await.map_err(|_| "无法访问企业 IAM")?;
+    }
     if !response.status().is_success() { return Err("企业 IAM 未启用目录设备授权，请联系管理员".into()); }
     let device:DeviceResponse=json(response).await?;
     let browser=Url::parse(&device.verification_uri).map_err(|_| "企业认证地址无效")?;
@@ -205,6 +218,11 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_employee_devices_request_offline_access() {
+        assert_eq!(device_scope(CLIENT), "openid offline_access");
+        assert_eq!(device_scope("other-client"), "openid");
+    }
     #[test]
     fn exact_issuer_and_console_policy() {
         assert!(exact_https("https://iam.example.test/realms/agent-os",REALM).is_ok());
