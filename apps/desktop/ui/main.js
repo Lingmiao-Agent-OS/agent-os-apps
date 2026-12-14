@@ -151,7 +151,7 @@ function render(){
   $('chatgpt-browser').hidden=product!=='chatgpt';
   $('enterprise-login').hidden=product==='chatgpt'||!active?.enterprise;
   $('enterprise-login').disabled=busy;
-  $('current').setAttribute('aria-expanded',String(switcherOpen));
+  $('current').setAttribute('aria-expanded',String(switcherOpen&&switcherKind==='environment'));
   $('settings').setAttribute('aria-expanded',String(expanded && panelMode==='settings'));
   for(const id of ['discover','start','test','new','reconnect','back','current','settings','cancel','checkRelease','get-node','recheck-runtime'])$(id).disabled=busy;
   if(cloudcli && !cloudcli.installedVersion && !cloudcli.externalDetected && !cloudcli.running) $('start').disabled=true;
@@ -193,6 +193,7 @@ async function closePanel(){
 }
 function hideQuickSwitcher(){
   $('product').setAttribute('aria-expanded','false');
+  delete $('quick-switcher').dataset.product;
   $('manage-connections').hidden=false;
   switcherOpen=false;
   nativeSwitcherRows=[];
@@ -259,11 +260,13 @@ async function toggleSwitcher(kind='environment'){
   }
   switcherKind=kind;
   if(kind==='product'){
+    const anchorX=$('product').getBoundingClientRect().left;
+    const popup=$('quick-switcher');popup.dataset.product='true';popup.style.setProperty('--product-anchor',`${anchorX}px`);
     const rows=[{id:'cloudcli',name:'CloudCLI',address:'AI 编程工作空间'},{id:'chatgpt',name:'ChatGPT',address:'chatgpt.com 官方网页'}].map(row=>({...row,selected:product===row.id}));
     switcherOpen=true;
     nativeSwitcherRows=rows;
     try{
-      if(!expanded){await invoke('switcher',{open:true,popup:{product:true,dark:document.documentElement.dataset.theme==='dark',rows:rows.map(({name,address,selected})=>({name,address,selected}))}});}
+      if(!expanded){await invoke('switcher',{open:true,popup:{product:true,anchorX,dark:document.documentElement.dataset.theme==='dark',rows:rows.map(({name,address,selected})=>({name,address,selected}))}});}
       else{
         const list=$('quick-connections');list.replaceChildren();
         for(const row of rows){const button=document.createElement('button');button.className='quick-row';button.type='button';button.textContent=row.name;if(row.selected)button.setAttribute('aria-current','true');button.onclick=()=>run(()=>selectProduct(row.id));list.append(button);}
@@ -946,7 +949,7 @@ function catalogControls(){
   for(const id of ['catalog-refresh','catalog-logout','catalog-switch']){
     $(id).disabled=catalogPhase!=='idle'||busy||(id==='catalog-refresh'&&listing);
   }
-  if(switcherOpen)renderQuickConnections();
+  if(switcherOpen&&switcherKind==='environment')renderQuickConnections();
 }
 function stopChallenge(){
   clearTimeout(catalogTimer);
