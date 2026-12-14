@@ -190,4 +190,7 @@ jobs:
           gh release view "$win_tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets
 
       - name: Mandatory cleanup and verification of old desktop Releases
-        run: python3 .github/scripts/prune-desktop-releases.py
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test-prune-desktop-releases.py
+          python3 .github/scripts/prune-desktop-releases.py
