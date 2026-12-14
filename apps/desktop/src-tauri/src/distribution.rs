@@ -38,6 +38,27 @@ fn config() -> Result<Config, String> {
     Ok(profile)
 }
 
+fn direct_url(ticket: &Value, channel: &str, digest: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(ticket["url"].as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
+    if url.scheme() != "https" || url.host_str() != Some("cloud-cli.oss-cn-beijing.aliyuncs.com")
+        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+        || url.fragment().is_some() || url.query().unwrap_or_default().is_empty()
+        || url.path() != format!("/workbench/v1/product-cloudcli/{channel}/objects/{digest}")
+        || ticket["sha256"].as_str() != Some(digest) || ticket["expiresIn"].as_u64() != Some(300)
+    { return Err(INVALID.into()); }
+    Ok(url)
+}
+
+#[test]
+fn direct_ticket_binds_host_channel_and_digest() {
+    let mut t = json!({"url":"https://cloud-cli.oss-cn-beijing.aliyuncs.com/workbench/v1/product-cloudcli/stable/objects/abc?sig=test","sha256":"abc","expiresIn":300});
+    assert!(direct_url(&t,"stable","abc").is_ok());
+    assert!(direct_url(&t,"preview","abc").is_err());
+    assert!(direct_url(&t,"stable","def").is_err());
+    t["url"] = json!("https://example.org/workbench/v1/product-cloudcli/stable/objects/abc?sig=test");
+    assert!(direct_url(&t,"stable","abc").is_err());
+}
+
 fn package_keys(profile: &Config) -> Result<&HashMap<String, String>, String> {
     if profile.keys.is_empty() {
         return Err("此版本未配置工作台验签公钥，已停止下载。企业登录、设备激活和已有工作台不受影响。".into());
@@ -343,6 +364,9 @@ impl Session {
             .header("X-Distribution-Key", hex(key.public_key().as_ref()))
             .header("X-Distribution-Proof", hex(signature.as_ref()))
             .header("Content-Type", "application/json");
+        let req = if path.contains("/package?tenant=") {
+            req.header("X-Distribution-Delivery", "oss-v1")
+        } else { req };
         accepted(
             req.body(body)
                 .send()
@@ -409,6 +433,21 @@ impl Session {
                 vec![],
             )
             .await?;
+        let response = if current.tenant == PRODUCT_SCOPE
+            && response.headers().get("content-type").and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next()) == Some("application/json")
+        {
+            let ticket: Value = catalog::json(response).await?;
+            let url = direct_url(&ticket, &current.channel, &current.sha256)?;
+            let reply = reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(180))
+                .build().map_err(|_| CONFIG)?
+                .get(url).send().await.map_err(|_| "下载失败，请重新检查更新。")?;
+            if reply.status().as_u16() != 200 { return Err(INVALID.into()); }
+            reply
+        } else { response };
         Ok((
             release::Release {
                 version: current.version,
