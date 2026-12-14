@@ -153,7 +153,6 @@ jobs:
           if [[ "$existing" != 0 ]]; then
             test "$existing" = 2
             test "$prerelease" = false
-            jq -e '.pruneOlderStableReleases == true' .github/desktop-release.json >/dev/null
             verify_existing() {
               local tag="$1" dir="$2" installer="$3" metadata
               metadata="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
@@ -190,43 +189,5 @@ jobs:
           gh release view "$mac_tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets
           gh release view "$win_tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets
 
-      - name: Retain only the three most recent stable desktop versions
-        run: |
-          set -euo pipefail
-          if [[ "$VERSION" == *-* ]]; then
-            echo 'Preview publication does not prune stable rollback versions.'
-            exit 0
-          fi
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          verify_release() {
-            gh release view "$1" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets |
-              jq -e --arg tag "$1" --arg installer "$2" '
-                .tagName == $tag and (.isDraft | not) and (.isPrerelease | not)
-                and ((.assets | map(.name) | sort) ==
-                     ([$installer, "SHA256SUMS.txt", "INSTALL-zh-CN.txt", "build-info.txt"] | sort))
-                and all(.assets[]; .size > 0)
-              ' >/dev/null
-          }
-          verify_release "v$VERSION-macos-arm64" "lingmiao_${VERSION}_aarch64_${MAC_SOURCE:0:12}.dmg"
-          verify_release "v$VERSION-windows-x64" "lingmiao_${VERSION}_x64-setup.exe"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > release-inventory.json
-          # Retain three stable product versions, including both platform assets.
-          # Keep Git tags, drafts, previews and unrelated releases intact.
-          jq -r --arg version "$VERSION" '
-            ($version | split(".") | map(tonumber)) as $current
-            | map(select((.draft | not) and (.prerelease | not))
-                | . as $release
-                | (.tag_name | capture("^v(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?<patch>[0-9]+)-(?<platform>macos-arm64|windows-x64)$")) as $match
-                | {tag: $release.tag_name,
-                   version: ([$match.major, $match.minor, $match.patch] | map(tonumber))}
-                | select(.version <= $current))
-            | group_by(.version)
-            | sort_by(.[0].version)
-            | .[0:-3][][].tag
-          ' release-inventory.json > obsolete-release-tags.txt
-          cat obsolete-release-tags.txt
-          while IFS= read -r tag; do
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-(macos-arm64|windows-x64)$ ]]
-            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
-          done < obsolete-release-tags.txt
-          echo 'Older stable releases pruned; latest three versions and Git tags retained.'
+      - name: Mandatory cleanup and verification of old desktop Releases
+        run: python3 .github/scripts/prune-desktop-releases.py
