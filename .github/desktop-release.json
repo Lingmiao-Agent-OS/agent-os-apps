@@ -1,11 +1,9 @@
 {
-  "version": "1.2.13",
+  "version": "1.2.14",
   "channel": "stable",
-  "source": "adde2b6322e8dcbb603292c221488395a68c5ac5",
-  "macRun": "49330408503",
-  "windowsRun": "49332750608",
+  "source": "ba50dfa753b1bb17732c0f057f79caf81ed3d766",
+  "macRun": "49343881249",
+  "windowsRun": "49343881226",
   "pruneOlderStableReleases": false,
-  "releaseNotes": "更新 CloudCLI 时，企业授权通过后可直接从私有 OSS 下载安装包，减少管理中心中转。保留签名验证、安装包摘要校验与历史发行服务兼容。",
-  "macSource": "7be41c035bbaae9a5b78945157ed2f4e0a5f6a11",
-  "macHead": "867ba039614a9101b1d30d27008bc991527f7576"
+  "releaseNotes": "公共标题栏新增 CloudCLI / ChatGPT 工作空间切换。ChatGPT 使用独立 WebView，个人账号自行登录，不与 CloudCLI 同步会话或任务。保留系统浏览器打开入口。"
 }
