@@ -537,7 +537,7 @@ function displayGrant(autoCheck=true){
     $('releaseInfo').textContent=workbenchGateMessage();
     renderMaintenanceControls();return;
   }
-  const state=({active:'有效',expired:'授权已到期',revoked:'授权已撤销',paused:'授权已暂停'})[row.status];
+  const state=({active:'有效',expired:'授权已到期',revoked:'授权已撤销',paused:'授权已暂停',unavailable:'合同核验暂不可用'})[row.status];
   $('delivery-channel').replaceChildren(...['stable','preview'].filter(k=>row.channels.includes(k)).map(k=>new Option(channelName(k),k)));
   if(!row.channels.includes('stable'))$('delivery-channel').prepend(new Option('请选择渠道','',true,true));
   if(previousChannel && row.channels.includes(previousChannel))$('delivery-channel').value=previousChannel;
