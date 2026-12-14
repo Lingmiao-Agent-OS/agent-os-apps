@@ -1,8 +1,8 @@
 {
-  "version": "1.2.17",
+  "version": "1.2.18",
   "channel": "stable",
-  "source": "29c1351c91b669196ff12f73f52f167f1dbadcf2",
-  "macRun": "49359479030",
-  "windowsRun": "49359479005",
-  "releaseNotes": "修复 ChatGPT 后台 Runner 导航自动弹出系统浏览器的问题；主动点击外部链接时才转交系统浏览器。正式发行后自动保留最近三个稳定版本。"
+  "source": "840d30f4e866183bfebb40025506abcb81eb7bc7",
+  "macRun": "49363848961",
+  "windowsRun": "49363849156",
+  "releaseNotes": "修复企业 IAM 设备授权期间临时网络异常导致登录中断；包含 ChatGPT Runner 自动弹窗修复。正式发行后自动保留最近三个稳定版本。"
 }
