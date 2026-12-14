@@ -362,12 +362,26 @@ fn chatgpt_external_link(url: &Url) -> bool {
         && !url.host_str().is_some_and(|host| host.ends_with(".localhost"))
 }
 
-fn route_chatgpt_navigation(url: &Url) -> bool {
-    if chatgpt_navigation(url) { return true; }
-    if chatgpt_external_link(url) {
-        if let Err(err) = open_https_browser(url) { eprintln!("External browser open failed: {err}"); }
+// Only the explicit link bridge requests an external browser. Navigation
+// callbacks themselves carry no reliable user gesture or frame information.
+fn chatgpt_link_intent(url: &Url) -> Option<Url> {
+    if url.scheme() != "lingmiao-external" || url.host_str() != Some("open") || url.path() != "/" { return None; }
+    let mut pairs = url.query_pairs();
+    let (key, value) = pairs.next()?;
+    if key != "url" || pairs.next().is_some() { return None; }
+    let target = Url::parse(&value).ok()?;
+    chatgpt_external_link(&target).then_some(target)
+}
+
+fn chatgpt_content_navigation(url: &Url) -> bool {
+    if let Some(target) = chatgpt_link_intent(url) {
+        if let Err(err) = open_https_browser(&target) { eprintln!("External browser open failed: {err}"); }
+        return false;
     }
-    false
+    chatgpt_navigation(url) || url.as_str() == "about:blank" || url.as_str() == "about:srcdoc"
+        || (url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+            && url.host_str().is_some_and(|host| host == "oaiusercontent.com" || host.ends_with(".oaiusercontent.com")
+                || host == "web-sandbox.oaiusercontent.com" || host == "oaistatic.com" || host.ends_with(".oaistatic.com")))
 }
 
 #[tauri::command]
@@ -385,10 +399,12 @@ async fn select_product(webview: Webview, app: AppHandle, product: String) -> Re
                 let builder = WebviewBuilder::new(CHATGPT, WebviewUrl::External(
                     Url::parse("https://chatgpt.com/").map_err(error)?))
                     .data_directory(app.path().app_data_dir().map_err(error)?.join("chatgpt-profile"))
-                    .on_navigation(route_chatgpt_navigation)
+                    .initialization_script(include_str!("chatgpt_links.js"))
+                    .on_navigation(chatgpt_content_navigation)
                     .on_new_window(|url, _| {
-                        if chatgpt_external_link(&url) || chatgpt_navigation(&url) {
-                            if let Err(err) = open_https_browser(&url) { eprintln!("Popup browser open failed: {err}"); }
+                        // Background popup requests must not launch the system browser.
+                        if let Some(target) = chatgpt_link_intent(&url) {
+                            if let Err(err) = open_https_browser(&target) { eprintln!("External browser open failed: {err}"); }
                         }
                         NewWindowResponse::Deny
                     })
@@ -1339,6 +1355,25 @@ mod tests {
         }
         for link in ["javascript:alert(1)", "file:///tmp/test", "tauri://localhost/", "https://tauri.localhost/", "https://user:secret@example.org/", "http://example.org/", "https://chatgpt.com/c/example"] {
             assert!(!chatgpt_external_link(&Url::parse(link).unwrap()));
+        }
+    }
+
+    #[test]
+    fn chatgpt_runner_navigation_stays_internal_and_external_intent_is_explicit() {
+        for address in ["https://web-sandbox.oaiusercontent.com/runner", "https://cdn.oaistatic.com/assets", "about:blank", "about:srcdoc"] {
+            let url = Url::parse(address).unwrap();
+            assert!(chatgpt_content_navigation(&url));
+            assert!(chatgpt_link_intent(&url).is_none());
+        }
+        let external = Url::parse("https://github.com/example/repo").unwrap();
+        assert!(!chatgpt_content_navigation(&external));
+        let mut intent = Url::parse("lingmiao-external://open/").unwrap();
+        intent.query_pairs_mut().append_pair("url", external.as_str());
+        assert_eq!(chatgpt_link_intent(&intent), Some(external));
+        for target in ["file:///tmp/a", "https://tauri.localhost/", "https://chatgpt.com/", "https://user:pass@example.com/"] {
+            let mut intent = Url::parse("lingmiao-external://open/").unwrap();
+            intent.query_pairs_mut().append_pair("url", target);
+            assert!(chatgpt_link_intent(&intent).is_none());
         }
     }
 
