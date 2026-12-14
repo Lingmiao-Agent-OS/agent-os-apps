@@ -495,6 +495,8 @@ struct SwitcherPopup {
     dark: bool,
     #[serde(default)]
     product: bool,
+    #[serde(default, rename = "anchorX")]
+    anchor_x: Option<f64>,
     rows: Vec<SwitcherRow>,
     notice: Option<String>,
 }
@@ -526,7 +528,8 @@ async fn switcher(webview: Webview, app: AppHandle, open: bool, popup: Option<Sw
         let popup = popup.ok_or("缺少实例列表")?;
         if popup.rows.is_empty() || popup.rows.len() > 512 || popup.rows.iter().any(|row|
             row.name.len() > 1024 || row.address.len() > 4096 || row.group.as_ref().is_some_and(|v| v.len() > 1024))
-            || popup.notice.as_ref().is_some_and(|v| v.len() > 2048) {
+            || popup.notice.as_ref().is_some_and(|v| v.len() > 2048)
+            || popup.anchor_x.is_some_and(|x| !x.is_finite() || x < 0.0 || x > 32768.0) {
             return Err("实例列表超出允许范围".into());
         }
         state.layout.lock().map_err(error)?.switcher_count = popup.rows.len();
