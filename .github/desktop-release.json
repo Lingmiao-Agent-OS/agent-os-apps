@@ -2,8 +2,10 @@
   "version": "1.2.12",
   "channel": "stable",
   "source": "460a6ba778cb8a88d12b7a62f406f23148abaf83",
-  "macRun": "49297902132",
+  "macRun": "49295147528",
   "windowsRun": "49297902157",
   "pruneOlderStableReleases": true,
-  "releaseNotes": "Windows 应用图标与 macOS 统一为透明圆角设计，保留原有渐变色和 Logo。修复 APP 下载新版时长时间无反馈的问题，增加连接及读取超时、自动重试、分阶段进度与经版本核验的浏览器下载入口。保留安装包 SHA-256 校验及系统安全标记。"
+  "releaseNotes": "Windows 应用图标与 macOS 统一为透明圆角设计，保留原有渐变色和 Logo。修复 APP 下载新版时长时间无反馈的问题，增加连接及读取超时、自动重试、分阶段进度与经版本核验的浏览器下载入口。保留安装包 SHA-256 校验及系统安全标记。",
+  "macSource": "5a6330f69899b00602ba70a127fa6d7d3a83bad0",
+  "macHead": "7583b7898224353118e25bf7a32fb4b902d5fbd7"
 }
