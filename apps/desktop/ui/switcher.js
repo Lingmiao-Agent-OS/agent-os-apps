@@ -12,7 +12,12 @@ async function choose(action,index=null){
 }
 if(data&&Array.isArray(data.popup?.rows)){
   document.documentElement.dataset.theme=data.popup.dark?'dark':'light';
-  if(data.popup.product){document.querySelector('.switcher-heading strong').textContent='工作空间';document.getElementById('manage').hidden=true;}
+  if(data.popup.product){
+    document.body.dataset.product='true';
+    const anchor=Number(data.popup.anchorX);
+    if(Number.isFinite(anchor)&&anchor>=0)document.body.style.setProperty('--product-anchor',`${anchor}px`);
+    document.querySelector('.switcher-heading strong').textContent='工作空间';document.getElementById('manage').hidden=true;
+  }
   let group=null;
   data.popup.rows.forEach((row,index)=>{
     if(row.group&&row.group!==group){
