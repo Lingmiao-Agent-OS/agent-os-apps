@@ -9,6 +9,7 @@ use std::{collections::HashMap, fs, path::Path, time::Duration};
 use tauri::{AppHandle, Manager, Webview};
 
 const BASE: &str = "/api/distribution/v1";
+const PRODUCT_SCOPE: &str = "product-cloudcli";
 const AUTH: &str = "请先登录企业账号并检查工作台授权。已安装的工作台和灵妙 APP 可继续使用。";
 const CONFIG: &str = "此客户端未配置发行服务，请联系管理员。仍可连接已有工作台。";
 const INVALID: &str = "工作台签名或发行范围不匹配，已停止安装。";
@@ -126,14 +127,20 @@ pub(crate) struct Selection {
     pub downgrade_from: Option<String>,
 }
 impl Selection {
+    #[cfg(test)]
     fn matches(&self, item: &Item) -> bool {
-        self.tenant == item.tenant && self.channel == item.channel
+        self.matches_scope(item, &item.tenant)
+    }
+    fn matches_scope(&self, item: &Item, tenant: &str) -> bool {
+        self.tenant == tenant && self.channel == item.channel
+            && (item.tenant == tenant || item.tenant == PRODUCT_SCOPE)
             && self.version == item.version && self.release_id == item.release_id
             && (self.downgrade_from.is_none() || self.channel == "stable")
     }
 }
 fn scope(tenant: &str, channel: &str) -> Result<(), String> {
     if tenant.is_empty()
+        || tenant == PRODUCT_SCOPE
         || tenant.starts_with('-')
         || tenant.len() > 48
         || !tenant
@@ -145,11 +152,41 @@ fn scope(tenant: &str, channel: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn verify(
+#[cfg(test)]
+fn verify(env: Envelope, keys: &HashMap<String, String>, tenant: &str, channel: &str) -> Result<Item, String> {
+    verify_scope(env, keys, tenant, channel, false)
+}
+
+fn product_sequence(item: &Item) -> Result<u64, String> {
+    let (base, suffix) = item.version.split_once('-').map_or((item.version.as_str(), None), |(base, suffix)| (base, Some(suffix)));
+    let mut value = 0u64;
+    let parts: Vec<_> = base.split('.').collect();
+    if parts.len() != 4 { return Err(INVALID.into()); }
+    for part in parts {
+        let number: u64 = part.parse().map_err(|_| INVALID)?;
+        if number > 999 || part != number.to_string() { return Err(INVALID.into()); }
+        value = value * 1000 + number;
+    }
+    let rank = if let Some(suffix) = suffix {
+        let (kind, n) = suffix.split_once('.').ok_or(INVALID)?;
+        let number: u64 = n.parse().map_err(|_| INVALID)?;
+        if item.channel != "preview" || number == 0 || number > 999 || n != number.to_string() {
+            return Err(INVALID.into());
+        }
+        match kind { "beta" => number, "rc" => 1000 + number, _ => return Err(INVALID.into()) }
+    } else {
+        if item.channel != "stable" { return Err(INVALID.into()); }
+        2000
+    };
+    Ok(value * 3000 + rank)
+}
+
+fn verify_scope(
     env: Envelope,
     keys: &HashMap<String, String>,
     tenant: &str,
     channel: &str,
+    product: bool,
 ) -> Result<Item, String> {
     scope(tenant, channel)?;
     let key = keys.get(&env.key_id).ok_or(INVALID)?;
@@ -160,7 +197,7 @@ fn verify(
     let base = item.version.split('-').next().ok_or(INVALID)?;
     if item.package != "@cloudcli-ai/cloudcli"
         || item.key_id != env.key_id
-        || item.tenant != tenant
+        || (item.tenant != tenant && !(product && item.tenant == PRODUCT_SCOPE))
         || item.channel != channel
         || !valid(&item.sha256, 64)
         || !valid(&item.source_sha256, 64)
@@ -182,10 +219,26 @@ fn verify(
     {
         return Err(INVALID.into());
     }
+    if item.tenant == PRODUCT_SCOPE {
+        let suffix = format!(",\"releaseId\":\"{}\"}}", item.release_id);
+        let fields = env.payload.strip_suffix(&suffix).ok_or(INVALID)?;
+        let canonical = format!("{fields}}}");
+        if item.key_id != format!("stable-{}", &hex(&Sha256::digest(key.as_bytes()))[..16])
+            || keys.values().filter(|v| *v == key).count() != 1
+            || product_sequence(&item)? != item.sequence
+            || hex(&Sha256::digest(canonical.as_bytes())) != item.release_id {
+            return Err(INVALID.into());
+        }
+    }
     Ok(item)
 }
 
+#[cfg(test)]
 fn remember(root: &Path, item: &Item) -> Result<(), String> {
+    remember_scope(root, item, &item.tenant)
+}
+
+fn remember_scope(root: &Path, item: &Item, tenant: &str) -> Result<(), String> {
     fs::create_dir_all(root).map_err(error)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -196,7 +249,26 @@ fn remember(root: &Path, item: &Item) -> Result<(), String> {
     lock.try_lock().map_err(|_| "正在检查工作台版本")?;
     // On Unix a simultaneous child launch can inherit this file description until exec.
     // Explicitly release the lock even for an idempotent check or refused rollback.
-    let result = update_record(root, item);
+    let result = (|| {
+        // The new product sequence is independent of legacy per-tenant
+        // counters, but must never roll back the already observed version.
+        let other = if item.tenant == PRODUCT_SCOPE { tenant } else { PRODUCT_SCOPE };
+        let path = root.join(format!("delivery-{other}-{}.json", item.channel));
+        match fs::read(path) {
+            Ok(data) => {
+                let last: Item = serde_json::from_slice(&data).map_err(|_| INVALID)?;
+                let current_version = release::version_parts(&item.version).ok_or(INVALID)?;
+                let last_version = release::version_parts(&last.version).ok_or(INVALID)?;
+                if current_version < last_version || (current_version == last_version
+                    && (item.sha256 != last.sha256 || item.source_sha256 != last.source_sha256)) {
+                    return Err("拒绝切换到较旧或内容不同的发行版本。".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(error(e)),
+        }
+        update_record(root, item)
+    })();
     lock.unlock().map_err(error)?;
     result
 }
@@ -228,6 +300,7 @@ fn update_record(root: &Path, item: &Item) -> Result<(), String> {
 #[derive(Default)]
 pub(crate) struct Session {
     selected: Option<Item>,
+    selected_tenant: Option<String>,
 }
 fn accepted(response: Response) -> Result<Response, String> {
     match response.status().as_u16() {
@@ -282,9 +355,12 @@ impl Session {
         scope(tenant, channel)?;
         let profile = config()?;
         let keys = package_keys(&profile)?;
-        let path = format!("{BASE}/releases?tenant={tenant}&channel={channel}");
+        let account: Value = catalog::json(self.signed(token, Method::GET, &format!("{BASE}/me"), vec![]).await?).await?;
+        let product = account["productTenants"].as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row.as_str() == Some(tenant)));
+        let path = format!("{BASE}/releases?tenant={tenant}&channel={channel}{}", if product { "&scope=product" } else { "" });
         let env = catalog::json(self.signed(token, Method::GET, &path, vec![]).await?).await?;
-        verify(env, keys, tenant, channel)
+        verify_scope(env, keys, tenant, channel, product)
     }
 
     pub(crate) async fn latest(
@@ -296,13 +372,14 @@ impl Session {
     ) -> Result<Details, String> {
         self.selected = None;
         let item = self.item(token, tenant, channel).await?;
-        remember(root, &item)?;
+        remember_scope(root, &item, tenant)?;
         let release = Details {
             version: item.version.clone(),
             release_id: item.release_id.clone(),
             published_at: item.published_at.clone(),
             release_notes: item.release_notes.clone(),
         };
+        self.selected_tenant = Some(tenant.to_string());
         self.selected = Some(item);
         Ok(release)
     }
@@ -314,19 +391,21 @@ impl Session {
         selection: &Selection,
     ) -> Result<(release::Release, Response), String> {
         let picked = self.selected.as_ref().ok_or(AUTH)?;
-        if !selection.matches(picked) {
+        let tenant = self.selected_tenant.as_deref().ok_or(AUTH)?;
+        if !selection.matches_scope(picked, tenant) {
             return Err("企业、渠道或安装包已变化，请重新检查。".into());
         }
-        let current = self.item(token, &picked.tenant, &picked.channel).await?;
+        let current = self.item(token, tenant, &picked.channel).await?;
         if current != *picked {
             return Err("可安装版本发生变化，请重新检查。".into());
         }
-        remember(root, &current)?;
+        remember_scope(root, &current, tenant)?;
         let response = self
             .signed(
                 token,
                 Method::GET,
-                &format!("{BASE}/releases/{}/package", current.release_id),
+                &format!("{BASE}/releases/{}/package{}", current.release_id,
+                    if current.tenant == PRODUCT_SCOPE { format!("?tenant={tenant}") } else { String::new() }),
                 vec![],
             )
             .await?;
@@ -510,6 +589,34 @@ mod tests {
         selection.tenant = item.tenant.clone();
         selection.release_id = "0".repeat(64);
         assert!(!selection.matches(&item));
+    }
+
+
+    #[test]
+    fn shared_product_requires_explicit_scope_and_real_tenant_selection() {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[17;32]).unwrap();
+        let public = hex(key.public_key().as_ref());
+        let id = format!("stable-{}", &hex(&Sha256::digest(public.as_bytes()))[..16]);
+        let keys = HashMap::from([(id.clone(), public)]);
+        let fields = json!({
+            "keyId":id, "tenant":PRODUCT_SCOPE, "channel":"stable",
+            "sequence":1037012015_u64*3000+2000,
+            "package":"@cloudcli-ai/cloudcli", "version":"1.37.12.15", "commit":"a".repeat(40),
+            "sha256":"b".repeat(64), "sourceSha256":"c".repeat(64)
+        });
+        let raw = serde_json::to_string(&fields).unwrap();
+        let rid = hex(&Sha256::digest(raw.as_bytes()));
+        let payload = format!("{},\"releaseId\":\"{rid}\"}}", raw.trim_end_matches('}'));
+        let make = || Envelope { key_id: id.clone(), payload: payload.clone(),
+            signature: hex(key.sign(payload.as_bytes()).as_ref()) };
+        assert!(verify(make(), &keys, "demo", "stable").is_err());
+        let first = verify_scope(make(), &keys, "demo", "stable", true).unwrap();
+        assert_eq!(first, verify_scope(make(), &keys, "other", "stable", true).unwrap());
+        assert!(verify_scope(make(), &keys, PRODUCT_SCOPE, "stable", true).is_err());
+        let selection = Selection { version:first.version.clone(), tenant:"demo".into(),
+            channel:"stable".into(), release_id:rid, downgrade_from:None };
+        assert!(selection.matches_scope(&first, "demo"));
+        assert!(!selection.matches_scope(&first, "other"));
     }
 
     #[test]
