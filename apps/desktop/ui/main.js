@@ -448,7 +448,7 @@ function selectPane(next){
   if(pane==='connections'&&employee&&Date.now()-lastListing>30000)void refreshCatalog();
   if(!$('local-agent').hidden)void agentAction('inspect');
   renderOnboarding();
-  if(next==='initialize'&&!environmentStarted&&!environmentBusy)void checkEnvironment();
+  if(next==='initialize'&&!environmentStarted&&!environmentBusy)queueMicrotask(()=>void checkEnvironment());
 }
 function renderMaintenanceControls(){
   const scope=maintenance.workspaceScope(active);
@@ -1328,12 +1328,12 @@ async function probeEnvironment(id){
   }catch(e){setEnvironment(id,'error',e?.message||String(e));}
 }
 async function checkEnvironment(ids=environmentItems.map(([id])=>id)){
-  if(environmentBusy)return;environmentStarted=true;environmentBusy=true;
+  if(environmentBusy||busy||preparing||installRequested||installSnapshot?.running)return;environmentStarted=true;environmentBusy=true;renderEnvironment();
   for(const id of ids)await probeEnvironment(id);
   environmentBusy=false;renderEnvironment();
 }
 async function repairEnvironment(ids,individual=false){
-  if(environmentBusy||busy||installRequested||installSnapshot?.running)return;
+  if(environmentBusy||busy||preparing||installRequested||installSnapshot?.running)return;
   if(!await confirmUpdate('本机环境修复',individual?'按所选组件执行安装或重装，保留配置和已有项目。':'只修复检测异常或未安装的组件，正常组件不会重复安装。','确认执行'))return;
   environmentBusy=true;renderEnvironment();
   try{
