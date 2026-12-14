@@ -175,19 +175,42 @@ pub(crate) async fn start_for(issuer:&str, console:&str, client_id:&'static str)
         expires:now+Duration::from_secs(device.expires_in.min(600)), next:now+interval, interval },started,browser))
 }
 
+// Retry only within the original device-code lifetime. No new authorization
+// is started, and a transient network or gateway error is not a denial.
+fn retryable_device_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
 impl Pending {
+    fn retry_transport(&mut self) -> Result<Result<DeviceToken,Duration>,String> {
+        let now=Instant::now();
+        if now>=self.expires { return Err("员工认证已过期，请重新登录企业账号".into()); }
+        let delay=self.interval.max(Duration::from_secs(5)).min(self.expires-now);
+        self.next=now+delay;
+        Ok(Err(delay))
+    }
+
     async fn exchange(&mut self) -> Result<Result<DeviceToken,Duration>,String> {
         let now=Instant::now();
         if now>=self.expires { return Err("员工认证已过期，请重新登录企业账号".into()); }
         if now<self.next { return Ok(Err(self.next-now)); }
         self.next=now+self.interval;
         let endpoint=format!("{}/protocol/openid-connect/token", self.issuer.as_str());
-        let response=self.client.post(endpoint).form(&[
+        let response=match self.client.post(endpoint).form(&[
             ("grant_type","urn:ietf:params:oauth:grant-type:device_code"),
             ("client_id",self.client_id),("device_code",self.device_code.as_str())])
-            .send().await.map_err(|_| "企业 IAM 连接中断，请重新登录企业账号")?;
+            .send().await {
+                Ok(response)=>response,
+                Err(_)=>return self.retry_transport(),
+            };
         let status=response.status();
-        let token:DeviceToken=json(response).await?;
+        if retryable_device_status(status) { return self.retry_transport(); }
+        let token:DeviceToken=match json(response).await {
+            Ok(token)=>token,
+            Err(e) if e=="企业目录响应读取失败"=>return self.retry_transport(),
+            Err(e)=>return Err(e),
+        };
         if Instant::now()>=self.expires { return Err("员工认证已过期，请重新登录企业账号".into()); }
         if !status.is_success() {
             if status==reqwest::StatusCode::BAD_REQUEST {
@@ -218,6 +241,17 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transient_device_status_is_not_a_denial() {
+        use reqwest::StatusCode as S;
+        for code in [S::BAD_GATEWAY,S::SERVICE_UNAVAILABLE,S::GATEWAY_TIMEOUT,S::TOO_MANY_REQUESTS,S::REQUEST_TIMEOUT] {
+            assert!(retryable_device_status(code));
+        }
+        for code in [S::BAD_REQUEST,S::UNAUTHORIZED,S::FORBIDDEN,S::OK] {
+            assert!(!retryable_device_status(code));
+        }
+    }
+
     #[test]
     fn only_employee_devices_request_offline_access() {
         assert_eq!(device_scope(CLIENT), "openid offline_access");
