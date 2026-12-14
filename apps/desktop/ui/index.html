@@ -13,7 +13,7 @@
   <div class="product-controls"><strong class="brand">灵妙</strong><button id="product" class="connection" aria-expanded="false" aria-label="切换工作空间"><span id="productName">CloudCLI</span><span aria-hidden="true">▾</span></button></div>
   <button id="current" class="connection" aria-controls="quick-switcher" aria-expanded="false"><span id="currentName">选择工作环境</span><span aria-hidden="true">▾</span></button>
   <div class="bar-actions">
-    <button id="chatgpt-browser" hidden type="button">浏览器打开</button><span class="connection-status" id="connection-status"><span id="dot"></span><span id="status" role="status">未连接</span></span>
+    <button id="workspace-refresh" type="button" hidden aria-label="刷新当前工作空间">刷新</button><button id="chatgpt-browser" hidden type="button">浏览器打开</button><span class="connection-status" id="connection-status"><span id="dot"></span><span id="status" role="status">未连接</span></span>
     <button id="enterprise-login" type="button" hidden>企业登录</button>
     <button id="settings" aria-label="灵妙设置" aria-controls="panel">设置<span id="update-dot" class="update-dot" hidden aria-label="发现可用更新"></span></button>
   </div>
@@ -30,7 +30,25 @@
       <button id="back" hidden>返回工作区</button>
     </div>
     <div id="notice" role="status"></div>
-    <section class="card onboarding-card" id="onboarding" aria-labelledby="onboarding-title" hidden>
+    <nav class="settings-tabs" aria-label="设置分类">
+      <button type="button" id="tab-initialize" data-tab="initialize">环境初始化</button>
+      <button type="button" id="tab-general" data-tab="general">常规设置</button>
+      <button type="button" id="tab-connections" data-tab="connections">连接管理</button>
+      <button type="button" id="tab-workbench" data-tab="workbench" aria-current="page">本机工作台<span id="workbench-update-dot" class="tab-update-dot" aria-label="工作台有更新或待重启" hidden></span></button>
+      <button type="button" id="tab-maintenance" data-tab="maintenance">APP 更新<span id="app-update-dot" class="tab-update-dot" aria-label="APP 有更新" hidden></span></button>
+      <button type="button" id="tab-instance-tools" data-tab="instance-tools">实例工具</button>
+      <button type="button" data-tab="claude">Claude Code</button>
+      <button type="button" data-tab="codex">Codex</button>
+    </nav>
+    <section class="card" id="environment-center" data-pane="initialize" hidden>
+      <div class="row card-heading"><div><h2>本机环境初始化与修复</h2><p class="detail">逐项检测，正常组件直接通过。安装和修复保留用户配置。</p></div><button id="environment-check" class="primary" type="button">全部检查</button></div>
+      <p id="environment-summary" role="status" class="detail">尚未检查</p><progress id="environment-progress" max="7" value="0" aria-label="环境检查进度"></progress>
+      <div id="environment-rows"></div>
+      <div class="row actions"><button id="environment-repair" type="button">修复异常项</button><button id="environment-enter" type="button">进入本机工作台</button></div>
+      <p class="detail" id="environment-result" role="status"></p>
+      <p class="detail">远程工作无需安装本机开发环境，可直接进入连接管理。Harness 由本机 CloudCLI 管理。</p>
+    </section>
+    <section class="card onboarding-card" id="onboarding" data-pane="initialize" aria-labelledby="onboarding-title" hidden>
       <div class="row card-heading"><div><h2 id="onboarding-title">欢迎使用灵妙 · 工作环境准备</h2><p class="detail">首次使用只需选择工作方式，缺失的本机运行环境由灵妙准备。</p></div><button type="button" id="onboard-later">稍后设置</button></div>
       <div class="onboarding-modes" role="group" aria-label="选择工作方式">
         <button type="button" id="onboard-local"><strong>本机工作</strong><span>在这台电脑运行工作台，自动安装必需环境</span></button>
@@ -54,16 +72,8 @@
       <div id="onboard-remote-steps" hidden><p class="detail">请在下方登录企业账号并选择已授权实例，也可以添加已有个人连接。不会下载本机开发环境。</p><button type="button" id="onboard-login">登录企业账号 / 选择实例</button></div>
       <p id="onboard-result" class="detail" role="status" aria-live="polite"></p>
     </section>
-    <div class="row actions" id="onboard-reopen-row" hidden><button type="button" id="onboard-reopen">工作环境初始化向导</button></div>
-    <nav class="settings-tabs" aria-label="设置分类">
-      <button type="button" id="tab-general" data-tab="general">常规设置</button>
-      <button type="button" id="tab-connections" data-tab="connections">连接管理</button>
-      <button type="button" id="tab-workbench" data-tab="workbench" aria-current="page">本机工作台<span id="workbench-update-dot" class="tab-update-dot" aria-label="工作台有更新或待重启" hidden></span></button>
-      <button type="button" id="tab-maintenance" data-tab="maintenance">APP 更新<span id="app-update-dot" class="tab-update-dot" aria-label="APP 有更新" hidden></span></button>
-      <button type="button" id="tab-instance-tools" data-tab="instance-tools">实例工具</button>
-      <button type="button" data-tab="claude">Claude Code</button>
-      <button type="button" data-tab="codex">Codex</button>
-    </nav>
+    <div class="row actions" id="onboard-reopen-row" data-pane="initialize" hidden><button type="button" id="onboard-reopen">工作环境初始化向导</button></div>
+
     <section class="card" id="local-agent" hidden>
       <div class="row card-heading"><h2 id="agent-name">本机工具</h2><span class="scope-tag">仅本机</span></div>
       <p class="detail">这里的操作只影响这台电脑。当前连接实例的工具请在「实例工具」管理。</p>

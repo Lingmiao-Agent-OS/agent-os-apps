@@ -401,6 +401,21 @@ async fn select_product(webview: Webview, app: AppHandle, product: String) -> Re
     Ok(target.is_some())
 }
 
+// Reload only the active content view; never recreate its profile or restart services.
+#[tauri::command]
+async fn refresh_workspace(webview: Webview, app: AppHandle) -> Result<(), String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _gate = state.gate.lock().await;
+    let active = {
+        let display = state.layout.lock().map_err(error)?;
+        if display.panel { return Err("请先返回工作空间".into()); }
+        display.active.clone().ok_or("没有打开的工作空间")?
+    };
+    let view = app.get_webview(&active).ok_or("工作空间不存在")?;
+    view.reload().map_err(error)
+}
+
 #[tauri::command]
 fn open_chatgpt_browser(webview: Webview) -> Result<(), String> {
     trusted(&webview)?;
@@ -495,6 +510,8 @@ struct SwitcherPopup {
     dark: bool,
     #[serde(default)]
     product: bool,
+    #[serde(default, rename = "anchorX")]
+    anchor_x: Option<f64>,
     rows: Vec<SwitcherRow>,
     notice: Option<String>,
 }
@@ -526,7 +543,8 @@ async fn switcher(webview: Webview, app: AppHandle, open: bool, popup: Option<Sw
         let popup = popup.ok_or("缺少实例列表")?;
         if popup.rows.is_empty() || popup.rows.len() > 512 || popup.rows.iter().any(|row|
             row.name.len() > 1024 || row.address.len() > 4096 || row.group.as_ref().is_some_and(|v| v.len() > 1024))
-            || popup.notice.as_ref().is_some_and(|v| v.len() > 2048) {
+            || popup.notice.as_ref().is_some_and(|v| v.len() > 2048)
+            || popup.anchor_x.is_some_and(|x| !x.is_finite() || x < 0.0 || x > 32768.0) {
             return Err("实例列表超出允许范围".into());
         }
         state.layout.lock().map_err(error)?.switcher_count = popup.rows.len();
@@ -961,6 +979,26 @@ async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
 }
 
 #[tauri::command]
+async fn check_local_git(webview: Webview, app: AppHandle) -> Result<String, String> {
+    trusted(&webview)?;
+    release::check_git(&app.path().home_dir().map_err(error)?).await
+}
+
+#[tauri::command]
+async fn repair_local_git(webview: Webview, app: AppHandle, reinstall: bool) -> Result<String, String> {
+    trusted(&webview)?;
+    release::prepare_git(&app.path().home_dir().map_err(error)?, reinstall).await
+}
+
+#[tauri::command]
+async fn repair_node_runtime(webview: Webview, app: AppHandle, reinstall: bool) -> Result<release::RuntimeStatus, String> {
+    trusted(&webview)?;
+    let home=app.path().home_dir().map_err(error)?;
+    release::prepare_runtime(&home, None, reinstall).await?;
+    Ok(release::runtime_status(&home).await)
+}
+
+#[tauri::command]
 async fn prepare_local_git(webview: Webview, app: AppHandle) -> Result<String, String> {
     trusted(&webview)?;
     let home=app.path().home_dir().map_err(error)?;
@@ -987,7 +1025,7 @@ async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>,
 }
 
 #[tauri::command]
-async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribution::Selection) -> Result<String, String> {
+async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribution::Selection, reinstall: Option<bool>) -> Result<String, String> {
     trusted(&webview)?;
     let version=selection.version.clone();
     let state = app.state::<Host>();
@@ -1005,7 +1043,7 @@ async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribut
             let package=state.delivery.lock().await.package(token,&root,&selection).await?;
             package
         };
-        release::install_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref()).await
+        release::install_or_repair_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref(), reinstall.unwrap_or(false)).await
     }.await;
     state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
     result.map(|active| active.version)
@@ -1145,7 +1183,7 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![select_product, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

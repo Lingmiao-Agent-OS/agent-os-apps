@@ -22,3 +22,5 @@ body.switcher-overlay { min-height: 100dvh; background: transparent; padding: 6p
 
 #rows .quick-group { margin: 6px 5px 3px; font-size: 11px; font-weight: 600; color: var(--muted); }
 #rows .quick-empty { margin: 4px 6px 8px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+
+.switcher-overlay[data-product=true] .switcher-popover { width: min(280px, 100%); margin-left: clamp(0px, calc(var(--product-anchor, 12px) - 12px), calc(100% - min(280px, 100%))); margin-right: 0; }
