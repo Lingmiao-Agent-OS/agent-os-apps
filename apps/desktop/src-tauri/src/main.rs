@@ -345,10 +345,29 @@ fn activate_workspace(window: &Window, app: &AppHandle, url: Url, view: &Webview
 
 // Separate product view: not part of the CloudCLI connection cache.
 fn chatgpt_navigation(url: &Url) -> bool {
-    url.scheme() == "https" && url.host_str().is_some_and(|host|
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        && url.host_str().is_some_and(|host|
         matches!(host, "chatgpt.com" | "auth.openai.com" | "auth0.openai.com" |
             "accounts.google.com" | "appleid.apple.com" | "login.microsoftonline.com" |
             "login.live.com" | "chat.openai.com"))
+}
+
+// Remote content never receives shell capabilities. External HTTPS links
+// leave the content view rather than silently failing or gaining local access.
+fn chatgpt_external_link(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some()
+        && url.username().is_empty() && url.password().is_none()
+        && !chatgpt_navigation(url)
+        && !matches!(url.host_str(), Some("localhost" | "tauri.localhost" | "ipc.localhost" | "asset.localhost" | "app.localhost"))
+        && !url.host_str().is_some_and(|host| host.ends_with(".localhost"))
+}
+
+fn route_chatgpt_navigation(url: &Url) -> bool {
+    if chatgpt_navigation(url) { return true; }
+    if chatgpt_external_link(url) {
+        if let Err(err) = open_https_browser(url) { eprintln!("External browser open failed: {err}"); }
+    }
+    false
 }
 
 #[tauri::command]
@@ -366,9 +385,11 @@ async fn select_product(webview: Webview, app: AppHandle, product: String) -> Re
                 let builder = WebviewBuilder::new(CHATGPT, WebviewUrl::External(
                     Url::parse("https://chatgpt.com/").map_err(error)?))
                     .data_directory(app.path().app_data_dir().map_err(error)?.join("chatgpt-profile"))
-                    .on_navigation(chatgpt_navigation)
+                    .on_navigation(route_chatgpt_navigation)
                     .on_new_window(|url, _| {
-                        if url.scheme() == "https" { let _ = open_https_browser(&url); }
+                        if chatgpt_external_link(&url) || chatgpt_navigation(&url) {
+                            if let Err(err) = open_https_browser(&url) { eprintln!("Popup browser open failed: {err}"); }
+                        }
                         NewWindowResponse::Deny
                     })
                     .disable_drag_drop_handler()
@@ -417,9 +438,12 @@ async fn refresh_workspace(webview: Webview, app: AppHandle) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn open_chatgpt_browser(webview: Webview) -> Result<(), String> {
+fn open_chatgpt_browser(webview: Webview, app: AppHandle) -> Result<(), String> {
     trusted(&webview)?;
-    open_https_browser(&Url::parse("https://chatgpt.com/").map_err(error)?)
+    let url = app.get_webview(CHATGPT).and_then(|view| view.url().ok())
+        .filter(|url| url.scheme() == "https" && url.host_str() == Some("chatgpt.com") && url.username().is_empty() && url.password().is_none())
+        .unwrap_or(Url::parse("https://chatgpt.com/").map_err(error)?);
+    open_https_browser(&url)
 }
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
@@ -1304,6 +1328,18 @@ mod tests {
         assert!(chatgpt_navigation(&Url::parse("https://chatgpt.com/").unwrap()));
         assert!(!chatgpt_navigation(&Url::parse("https://chatgpt.com.evil.test/").unwrap()));
         assert!(!chatgpt_navigation(&Url::parse("http://127.0.0.1:3001/").unwrap()));
+    }
+
+    #[test]
+    fn chatgpt_external_links_are_separate_from_privileged_navigation() {
+        for link in ["https://github.com/example/repo/pull/1", "https://cnb.cool/example/repo", "https://example.org/"] {
+            let url = Url::parse(link).unwrap();
+            assert!(chatgpt_external_link(&url));
+            assert!(!chatgpt_navigation(&url));
+        }
+        for link in ["javascript:alert(1)", "file:///tmp/test", "tauri://localhost/", "https://tauri.localhost/", "https://user:secret@example.org/", "http://example.org/", "https://chatgpt.com/c/example"] {
+            assert!(!chatgpt_external_link(&Url::parse(link).unwrap()));
+        }
     }
 
     #[test]
