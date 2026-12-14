@@ -6,6 +6,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::de::DeserializeOwned;
 
 const STORAGE: &str = "无法访问系统凭据库，请解锁后重试。";
+const ACCESS_REJECTED: &str = "企业服务未接受当前访问凭证，请重试验证。";
 const EXPIRED: &str = "企业登录已失效，请重新登录。";
 const OFFLINE: &str = "无法访问企业服务，请检查网络和企业目录地址后重试。";
 const UPGRADE: &str = "管理中心尚未提供员工身份信息，请联系管理员升级企业目录服务。";
@@ -80,7 +81,7 @@ struct Account {
 }
 
 pub(super) fn credentials(t: DeviceToken) -> Result<(String, Option<String>, Instant), String> {
-    let value = t.access_token.ok_or(EXPIRED)?;
+    let value = t.access_token.ok_or("企业登录凭证格式无效。")?;
     if t.error.is_some()
         || !t
             .token_type
@@ -103,7 +104,7 @@ pub(super) fn credentials(t: DeviceToken) -> Result<(String, Option<String>, Ins
 
 fn rejection(status: StatusCode, profile: bool) -> &'static str {
     match status {
-        StatusCode::UNAUTHORIZED => EXPIRED,
+        StatusCode::UNAUTHORIZED => ACCESS_REJECTED,
         StatusCode::FORBIDDEN if profile => {
             "无法核验员工身份，请确认企业账号已启用，且管理中心已升级。"
         }
@@ -167,6 +168,7 @@ impl Account {
         }
         let response = request.send().await.map_err(|_| OFFLINE)?;
         if !response.status().is_success() {
+            // An API 401 is not proof that the device refresh token was revoked.
             return Err(rejection(response.status(), profile).into());
         }
         if profile {
@@ -349,7 +351,7 @@ impl Session {
         match response.status() {
             StatusCode::OK => {},
             StatusCode::NOT_FOUND => return Err("管理中心尚未启用统一实例免登，请联系管理员升级。".into()),
-            StatusCode::UNAUTHORIZED => return Err(EXPIRED.into()),
+            StatusCode::UNAUTHORIZED => return Err(ACCESS_REJECTED.into()),
             StatusCode::FORBIDDEN => return Err("当前员工没有该实例的访问权限。".into()),
             _ => return Err("企业实例免登服务暂不可用，请稍后重试。".into()),
         }
@@ -365,7 +367,7 @@ impl Session {
     }
 
     // Keep the original employee IAM session fresh independently of any
-    // particular CloudCLI view. Never request offline access or bypass IAM.
+    // particular CloudCLI view. IAM still verifies each refresh and profile.
     pub(crate) async fn keepalive(&mut self) -> Result<&'static str, String> {
         let Some(a)=self.account.as_mut() else {return Ok("inactive")};
         if Instant::now() + Duration::from_secs(45) >= a.renewed_by {
@@ -383,7 +385,13 @@ impl Session {
         if Instant::now() >= a.renewed_by {
             a.renew().await?;
         }
-        let rows: Directory = a.fetch(false).await?;
+        let rows: Directory = match a.fetch(false).await {
+            Err(e) if e == ACCESS_REJECTED => {
+                a.renew().await?;
+                a.fetch(false).await?
+            }
+            result => result?,
+        };
         Ok(Listing {
             instances: validate(rows, &a.issuer, &a.console)?,
             remembered: a.remembered,
@@ -524,7 +532,7 @@ mod tests {
 
     #[test]
     fn error_kinds_are_distinct_and_opaque_credentials_are_checked() {
-        assert_eq!(rejection(StatusCode::UNAUTHORIZED, false), EXPIRED);
+        assert_ne!(rejection(StatusCode::UNAUTHORIZED, false), EXPIRED);
         assert_ne!(
             rejection(StatusCode::FORBIDDEN, true),
             rejection(StatusCode::FORBIDDEN, false)
