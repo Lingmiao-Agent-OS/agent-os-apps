@@ -296,3 +296,13 @@ h2 { font-size: 15px; line-height: 1.45; }
 #product { flex-shrink:0; }
 
 #quick-switcher[data-product=true] { left: clamp(12px, var(--product-anchor, 12px), calc(100% - min(280px, calc(100% - 24px)) - 12px)); transform: none; width: min(280px, calc(100% - 24px)); }
+
+#environment-progress { width:100%; height:6px; margin:8px 0; accent-color:var(--accent); }
+.environment-row { display:grid; grid-template-columns:minmax(0,1fr) 64px 52px 78px; align-items:center; gap:8px; padding:12px 0; border-bottom:1px solid var(--line); }
+.environment-row strong { font-size:13px; }
+.environment-row .detail { overflow-wrap:anywhere; margin-top:3px; font-size:12px; }
+.environment-row button { padding:5px 6px; white-space:nowrap; }
+.environment-status { font-size:12px; color:var(--muted); text-align:center; }
+.environment-status[data-state=ok] { color:#059669; }
+.environment-status[data-state=error], .environment-status[data-state=missing] { color:var(--danger); }
+.environment-status[data-state=checking], .environment-status[data-state=repairing] { color:var(--accent); }
