@@ -125,7 +125,10 @@ fn client(download:bool) -> Result<reqwest::Client,String> {
         })
     } else {reqwest::redirect::Policy::none()};
     reqwest::Client::builder().https_only(true).redirect(policy)
-        .user_agent("Lingmiao-Desktop-Update").timeout(Duration::from_secs(if download {600} else {15}))
+        .user_agent("Lingmiao-Desktop-Update")
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(if download {15} else {10}))
+        .timeout(Duration::from_secs(if download {90} else {15}))
         .build().map_err(|_|"无法初始化版本检查".into())
 }
 fn trusted_redirect(u:&Url)->bool {
@@ -234,31 +237,105 @@ fn verify_payload(received:u64,expected_size:u64,sha:Sha256,expected_hash:&str)-
     Ok(())
 }
 
-pub async fn download(root:&Path,current:&str,selection:&Selection,report:impl Fn(&'static str,u64,Option<u64>))->Result<PathBuf,String>{
+// Distinguish recoverable transport failures from invalid artifacts and local
+// filesystem errors. Never retry a digest, origin or permission violation.
+#[derive(Debug)]
+struct TransferFailure { message: String, retryable: bool }
+impl TransferFailure {
+    fn transient(message: impl Into<String>) -> Self { Self {message:message.into(),retryable:true} }
+    fn fatal(message: impl Into<String>) -> Self { Self {message:message.into(),retryable:false} }
+}
+
+async fn selected_artifact(current:&str,selection:&Selection)->Result<Artifact,String>{
     let platform=Platform::current().ok_or("当前平台暂无桌面安装包")?;
     let a=latest(platform,selection.channel).await?.ok_or("当前渠道未找到安装包")?;
     selection.validate(current,&a)?;
+    Ok(a)
+}
+
+// The browser fallback accepts only the same native-validated release selection,
+// never a URL supplied by the webview. It does not claim a verified local file.
+pub async fn browser_download_url(current:&str,selection:&Selection)->Result<Url,String>{
+    let a=selected_artifact(current,selection).await?;
+    Url::parse(&a.url).map_err(|_|"安装包地址无效".into())
+}
+
+async fn stream_installer(
+    client:&reqwest::Client,a:&Artifact,out:&mut impl Write,
+    report:&impl Fn(&'static str,u64,Option<u64>),
+)->Result<(),TransferFailure>{
+    report("connecting",0,Some(a.size));
+    let request=client.get(&a.url).header("Accept-Encoding","identity").send();
+    let mut response=tokio::time::timeout(Duration::from_secs(25),request).await
+        .map_err(|_|TransferFailure::transient("连接 GitHub 下载服务器超时（25 秒内未收到响应）"))?
+        .map_err(|e| {
+            if e.is_redirect(){TransferFailure::fatal("下载重定向不符合 GitHub 官方 CDN 安全规则")}
+            else if e.is_timeout()||e.is_connect()||e.is_request(){
+                TransferFailure::transient("连接 GitHub 下载服务器失败或超时，请检查网络或代理")
+            } else {TransferFailure::fatal("无法下载安装包")}
+        })?;
+    let status=response.status();
+    if status!=reqwest::StatusCode::OK {
+        let message=format!("安装包下载返回 HTTP {}",status.as_u16());
+        return Err(if status.is_server_error()||status==reqwest::StatusCode::REQUEST_TIMEOUT {
+            TransferFailure::transient(message)
+        } else {TransferFailure::fatal(message)});
+    }
+    if response.content_length().is_some_and(|n|n!=a.size){
+        return Err(TransferFailure::fatal("安装包长度与发布记录不符"));
+    }
+    let mut received=0u64;let mut sha=Sha256::new();
+    report("downloading",0,Some(a.size));
+    while let Some(chunk)=response.chunk().await.map_err(|e|{
+        if e.is_timeout(){TransferFailure::transient("连续 15 秒未收到下载数据，请检查网络或代理")}
+        else {TransferFailure::transient("安装包传输中断")}
+    })? {
+        received=received.checked_add(chunk.len() as u64).filter(|n|*n<=a.size)
+            .ok_or_else(||TransferFailure::fatal("安装包长度超限"))?;
+        sha.update(&chunk);
+        out.write_all(&chunk).map_err(|_|TransferFailure::fatal("写入下载文件失败"))?;
+        report("downloading",received,Some(a.size));
+    }
+    if received<a.size {return Err(TransferFailure::transient("安装包传输提前结束"));}
+    report("verifying",received,Some(a.size));
+    verify_payload(received,a.size,sha,&a.sha256).map_err(TransferFailure::fatal)?;
+    Ok(())
+}
+
+async fn transfer_with_retry(
+    client:&reqwest::Client,root:&Path,a:&Artifact,
+    report:&impl Fn(&'static str,u64,Option<u64>),
+)->Result<tempfile::NamedTempFile,String>{
+    for attempt in 0..2 {
+        let mut temp=tempfile::Builder::new().prefix(".lingmiao-update-").tempfile_in(root)
+            .map_err(|_|"无法创建下载临时文件")?;
+        match stream_installer(client,a,&mut temp,report).await {
+            Ok(())=>return Ok(temp),
+            Err(e) if e.retryable&&attempt==0=>{
+                // Drop the incomplete file before restarting with a fresh hash.
+                drop(temp);
+                report("retrying",0,Some(a.size));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e)=>return Err(e.message),
+        }
+    }
+    Err("下载安装包失败".into())
+}
+
+pub async fn download(root:&Path,current:&str,selection:&Selection,report:impl Fn(&'static str,u64,Option<u64>))->Result<PathBuf,String>{
+    let a=selected_artifact(current,selection).await?;
     if !root.is_dir(){return Err("系统下载目录不可用".into());}
     let target=root.join(&a.name);
     if target.exists(){return Err("下载目录已有同名安装包，请先核对或移走原文件；不会覆盖".into());}
-    let mut temp=tempfile::Builder::new().prefix(".lingmiao-update-").tempfile_in(root).map_err(|_|"无法创建下载临时文件")?;
-    let mut response=client(true)?.get(&a.url).header("Accept-Encoding","identity").send().await.map_err(|_|"无法下载安装包")?;
-    if !response.status().is_success(){return Err(format!("安装包下载返回 HTTP {}",response.status().as_u16()));}
-    if response.content_length().is_some_and(|n|n!=a.size){return Err("安装包长度与发布记录不符".into());}
-    let mut received=0u64;let mut sha=Sha256::new();
-    report("downloading",0,Some(a.size));
-    while let Some(chunk)=response.chunk().await.map_err(|_|"下载中断，请重新尝试")? {
-        received=received.checked_add(chunk.len() as u64).filter(|n|*n<=a.size).ok_or("安装包长度超限")?;
-        sha.update(&chunk);
-        temp.write_all(&chunk).map_err(|_|"写入下载文件失败")?;
-        report("downloading",received,Some(a.size));
-    }
-    report("verifying",received,Some(a.size));
-    verify_payload(received,a.size,sha,&a.sha256)?;
+    let client=client(true)?;
+    // A hard overall deadline also covers the retry, not just a single read.
+    let temp=tokio::time::timeout(Duration::from_secs(120),transfer_with_retry(&client,root,&a,&report))
+        .await.map_err(|_|"下载已达到两分钟上限，请重试或使用浏览器下载")??;
     temp.as_file().sync_all().map_err(|_|"下载文件同步失败")?;
     mark_download(temp.path())?;
     temp.persist_noclobber(&target).map_err(|_|"保存失败或同名文件已存在，未覆盖原文件")?;
-    report("complete",received,Some(a.size));
+    report("complete",a.size,Some(a.size));
     Ok(target)
 }
 
@@ -351,6 +428,69 @@ mod tests {
         assert!(verify_payload(2,3,streamed(),expected).is_err());
         assert!(verify_payload(3,3,streamed(),&"0".repeat(64)).is_err());
         assert!(verify_payload(0,0,Sha256::new(),"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").is_ok());
+    }
+
+    // Loopback-only HTTP fixtures use a separate client; production remains
+    // HTTPS-only and restricts redirects to the official GitHub asset hosts.
+    fn test_server(responses:Vec<Vec<u8>>)->(String,std::thread::JoinHandle<()>){
+        use std::io::Read;
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/installer",listener.local_addr().unwrap());
+        let task=std::thread::spawn(move||{
+            for response in responses {
+                let (mut socket,_)=listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut headers=Vec::new();let mut buf=[0u8;1024];
+                while !headers.ends_with(b"\r\n\r\n"){
+                    let n=socket.read(&mut buf).unwrap();
+                    assert!(n>0&&headers.len()+n<16384);
+                    headers.extend_from_slice(&buf[..n]);
+                    if headers.windows(4).any(|v|v==b"\r\n\r\n"){break;}
+                }
+                socket.write_all(&response).unwrap();
+            }
+        });
+        (url,task)
+    }
+    fn synthetic_artifact(url:String)->Artifact{
+        Artifact{version:"1.2.3".into(),name:"installer".into(),url,
+            sha256:"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            size:3,published_at:None,release_notes:None}
+    }
+    #[test]
+    fn retries_transient_http_failure_and_reports_real_phases(){
+        let (url,task)=test_server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec(),
+        ]);
+        let a=synthetic_artifact(url);let dir=tempfile::tempdir().unwrap();
+        let phases=std::sync::Mutex::new(Vec::new());
+        let temp=tauri::async_runtime::block_on(async{
+            let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+            transfer_with_retry(&client,dir.path(),&a,&|phase,_,_|phases.lock().unwrap().push(phase)).await.unwrap()
+        });
+        task.join().unwrap();
+        assert_eq!(std::fs::read(temp.path()).unwrap(),b"abc");
+        let phases=phases.into_inner().unwrap();
+        assert_eq!(phases.iter().filter(|&&p|p=="connecting").count(),2);
+        assert!(phases.contains(&"retrying")&&phases.contains(&"downloading")&&phases.contains(&"verifying"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),1);
+    }
+    #[test]
+    fn digest_failure_is_not_retried_and_leaves_no_file(){
+        let (url,task)=test_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nxyz".to_vec(),
+        ]);
+        let a=synthetic_artifact(url);let dir=tempfile::tempdir().unwrap();
+        let phases=std::sync::Mutex::new(Vec::new());
+        let result=tauri::async_runtime::block_on(async{
+            let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+            transfer_with_retry(&client,dir.path(),&a,&|phase,_,_|phases.lock().unwrap().push(phase)).await
+        });
+        task.join().unwrap();
+        assert!(result.unwrap_err().contains("SHA-256"));
+        assert!(!phases.into_inner().unwrap().contains(&"retrying"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),0);
     }
     #[test]
     fn restricts_cdn_redirects(){
