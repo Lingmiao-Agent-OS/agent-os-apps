@@ -1,11 +1,11 @@
 {
-  "version": "1.2.12",
+  "version": "1.2.13",
   "channel": "stable",
-  "source": "460a6ba778cb8a88d12b7a62f406f23148abaf83",
-  "macRun": "49295147528",
-  "windowsRun": "49297902157",
-  "pruneOlderStableReleases": true,
-  "releaseNotes": "Windows 应用图标与 macOS 统一为透明圆角设计，保留原有渐变色和 Logo。修复 APP 下载新版时长时间无反馈的问题，增加连接及读取超时、自动重试、分阶段进度与经版本核验的浏览器下载入口。保留安装包 SHA-256 校验及系统安全标记。",
-  "macSource": "5a6330f69899b00602ba70a127fa6d7d3a83bad0",
-  "macHead": "7583b7898224353118e25bf7a32fb4b902d5fbd7"
+  "source": "adde2b6322e8dcbb603292c221488395a68c5ac5",
+  "macRun": "49330408503",
+  "windowsRun": "49332750608",
+  "pruneOlderStableReleases": false,
+  "releaseNotes": "更新 CloudCLI 时，企业授权通过后可直接从私有 OSS 下载安装包，减少管理中心中转。保留签名验证、安装包摘要校验与历史发行服务兼容。",
+  "macSource": "7be41c035bbaae9a5b78945157ed2f4e0a5f6a11",
+  "macHead": "867ba039614a9101b1d30d27008bc991527f7576"
 }
