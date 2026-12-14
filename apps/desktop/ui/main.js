@@ -31,7 +31,7 @@ let active=null, editing=null, busy=false, poll=null, expanded=true, panelMode='
 let cloudcli=null, candidate=null, switcherOpen=false, nativeSwitcherRows=[];
 let installSnapshot=null, installPollBusy=false, installRequested=false;
 let pane='workbench',localCheckPromise=null,checkingCloudcli=false,checkingApp=false,checkingAll=false;
-let appStatus=null,appCandidate=null,appDownloading=false,appProgress=null,downloadedVersion=null,appPollBusy=false;
+let appStatus=null,appCandidate=null,appDownloading=false,appBrowserOpening=false,appProgress=null,downloadedVersion=null,appPollBusy=false;
 const maintenance=window.LingmiaoMaintenance;
 const updateDialog=$('update-confirm');
 $('app-channel').value=state.appChannel;
@@ -422,15 +422,17 @@ function renderMaintenanceControls(){
   for(const button of document.querySelectorAll('[data-settings-tab]'))button.disabled=busy||!active;
   $('auto-check').checked=state.autoCheck;
   $('check-all').disabled=busy||checkingAll||checkingApp||checkingCloudcli||installRequested||appDownloading;
-  $('app-check').disabled=busy||checkingApp||appDownloading;
-  $('app-channel').disabled=busy||checkingApp||appDownloading;
-  $('app-download').textContent=appStatus?.downgrade?'下载正式版并手动回退':'下载安装包';
+  $('app-check').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
+  $('app-channel').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
+  $('app-download').textContent=appDownloading?'下载中…':appStatus?.downgrade?'下载正式版并手动回退':'下载安装包';
   const grant=deliveryRow();
   $('delivery-channel').disabled=!grant?.device||grant.status!=='active'||busy||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
   $('delivery-tenant').disabled=installRequested;
   $('delivery-login').disabled=busy||installRequested||!!deliveryQuery||catalogPhase==='logout'||catalogPhase==='restore'||catalogPhase==='login';
   $('app-download').hidden=!appCandidate||appCandidate===downloadedVersion;
-  $('app-download').disabled=busy||checkingApp||appDownloading;
+  $('app-download').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
+  $('app-browser-download').hidden=!appCandidate||appCandidate===downloadedVersion;
+  $('app-browser-download').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
   $('app-downloads').hidden=!downloadedVersion;
   renderOnboarding();
   const appUpdate=Boolean(appCandidate&&!appStatus?.downgrade);
@@ -668,7 +670,7 @@ $('app-channel').onchange=async()=>{
   void checkApp().catch(()=>{});
 };
 async function checkApp(){
-  if(checkingApp||appDownloading)return;
+  if(checkingApp||appDownloading||appBrowserOpening)return;
   const channel=state.appChannel, label=channelName(channel);
   checkingApp=true;appCandidate=null;appStatus=null;
   releaseDetails('app',null);renderMaintenanceControls();
@@ -708,12 +710,12 @@ $('app-downloads').onclick=()=>run(()=>invoke('open_downloads'));
 function renderAppProgress(progress){
   if(!progress)return;
   appProgress=progress;$('app-download-progress').hidden=false;
-  const labels={checking:'检查正式安装包',downloading:'下载安装包',verifying:'校验 SHA-256 与下载安全标记',complete:'下载和校验完成',failed:'下载未通过'};
+  const labels={checking:'核对发布版本与 SHA-256',connecting:'正在连接下载服务器',retrying:'网络异常，自动重试一次',downloading:'下载安装包',verifying:'校验 SHA-256 与下载安全标记',complete:'下载和校验完成',failed:'下载未通过'};
   $('app-download-phase').textContent=(labels[progress.phase]||'下载状态')+' · '+progress.version;
   const bar=$('app-download-bar');
   if(progress.phase==='complete')bar.value=100;
   else if(progress.phase==='failed')bar.value=0;
-  else if(progress.totalBytes>0)bar.value=Math.min(100,100*progress.receivedBytes/progress.totalBytes);
+  else if(['downloading','verifying'].includes(progress.phase)&&progress.totalBytes>0)bar.value=Math.min(100,100*progress.receivedBytes/progress.totalBytes);
   else bar.removeAttribute('value');
   $('app-download-bytes').textContent=progress.totalBytes
     ?(progress.receivedBytes/1048576).toFixed(1)+' / '+(progress.totalBytes/1048576).toFixed(1)+' MB':'';
@@ -721,15 +723,15 @@ function renderAppProgress(progress){
 }
 async function pollAppProgress(){
   if(appPollBusy)return;appPollBusy=true;
-  try{const p=await invoke('desktop_update_progress');if(p)renderAppProgress(p);}
+  try{const p=await invoke('desktop_update_progress');if(appDownloading&&p?.version===appCandidate)renderAppProgress(p);}
   catch{/* Keep last known progress; never claim success on a lost response. */}
   finally{appPollBusy=false;}
 }
 $('app-download').onclick=async()=>{
-  if(busy||checkingApp||appDownloading||!appCandidate)return;
+  if(busy||checkingApp||appDownloading||appBrowserOpening||!appCandidate)return;
   const version=appCandidate, status=appStatus;
   if(status.downgrade&&!await confirmReturn('灵妙 APP',status.currentVersion,version,'下载安装包后需手动安装。'))return;
-  if(status!==appStatus||version!==appCandidate||appDownloading)return;
+  if(status!==appStatus||version!==appCandidate||appDownloading||appBrowserOpening)return;
   const selection={version,channel:state.appChannel,sha256:status.sha256,downgradeFrom:status.downgrade?status.currentVersion:null};
   appDownloading=true;downloadedVersion=null;
   $('app-download-result').textContent='正在准备 '+version+'，下载后由你手动安装。';
@@ -739,8 +741,25 @@ $('app-download').onclick=async()=>{
     const file=await invoke('desktop_update_download',{selection});
     downloadedVersion=version;
     $('app-download-result').textContent='安装包校验完成：'+file+'。请先保存工作，再手动安装；系统可能要求确认来源。';
-  }catch(e){$('app-download-result').textContent='下载未完成：'+(e?.message||String(e))+'。可重新检查、重试或打开发布页。';}
-  finally{appDownloading=false;await pollAppProgress();renderMaintenanceControls();}
+    renderAppProgress({version,phase:'complete',running:false,receivedBytes:status.size,totalBytes:status.size});
+  }catch(e){
+    $('app-download-result').textContent='下载未完成：'+(e?.message||String(e))+'。可重试，或点击「浏览器下载」。';
+    renderAppProgress({version,phase:'failed',running:false,receivedBytes:appProgress?.receivedBytes||0,totalBytes:status.size});
+  }finally{appDownloading=false;renderMaintenanceControls();}
+};
+$('app-browser-download').onclick=async()=>{
+  if(busy||checkingApp||appDownloading||appBrowserOpening||!appCandidate)return;
+  const version=appCandidate,status=appStatus;
+  if(status.downgrade&&!await confirmReturn('灵妙 APP',status.currentVersion,version,'浏览器下载后需手动安装。'))return;
+  if(status!==appStatus||version!==appCandidate||appDownloading||appBrowserOpening)return;
+  const selection={version,channel:state.appChannel,sha256:status.sha256,downgradeFrom:status.downgrade?status.currentVersion:null};
+  appBrowserOpening=true;renderMaintenanceControls();
+  $('app-download-result').textContent='正在核对浏览器下载地址…';
+  try{
+    await invoke('desktop_update_open_browser',{selection});
+    $('app-download-result').textContent='已打开系统浏览器下载 '+version+'。请在浏览器查看进度，并核对发布页 SHA256SUMS.txt 后手动安装。';
+  }catch(e){$('app-download-result').textContent='无法打开安装包：'+(e?.message||String(e))+'。可打开发布页下载。';}
+  finally{appBrowserOpening=false;renderMaintenanceControls();}
 };
 setInterval(()=>{if(appDownloading)void pollAppProgress();},500);
 $('get-node').onclick=()=>run(async()=>{

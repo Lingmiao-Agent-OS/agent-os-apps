@@ -106,9 +106,13 @@ try{
           case 'cloudcli_install':
             window.__flags.installing=true;await gate('install');window.__flags.installing=false;window.__flags.installed=true;window.__flags.runtimeReady=true;return '1.37.12.1';
           case 'desktop_update_progress':return window.__flags.downloading
-            ?{version:'1.1.0',phase:'downloading',running:true,receivedBytes:1048576,totalBytes:6291456}:null;
+            ?{version:window.__flags.downloadVersion,phase:window.__flags.downloadPhase||'downloading',running:true,receivedBytes:window.__flags.downloadPhase?0:1048576,totalBytes:6291456}:null;
           case 'desktop_update_download':
-            window.__flags.downloading=true;await gate('download');window.__flags.downloading=false;return '/fixture/lingmiao_1.1.0.dmg';
+            window.__flags.downloadVersion=args.selection.version;window.__flags.downloading=true;
+            await gate('download');window.__flags.downloading=false;
+            if(window.__flags.downloadError)throw Error('模拟连接下载服务器超时');
+            return '/fixture/lingmiao_1.1.0.dmg';
+          case 'desktop_update_open_browser':return;
           default:throw Error('Unexpected native invocation '+cmd);
         }
       }}};
@@ -346,7 +350,22 @@ try{
     await includes(page,'#installedVersion','1.37.12.1');
     await includes(page,'#activation-info','后台仍运行旧版');await visible(page,'#workbench-update-dot');
     await page.locator('#tab-maintenance').click();await visible(page,'#app-update-dot');await hidden(page,'#install-progress');
+    await visible(page,'#app-browser-download');await page.locator('#app-browser-download').click();
+    await includes(page,'#app-download-result','已打开系统浏览器');
+    assert.deepEqual(await page.evaluate(()=>window.__calls.find(x=>x.cmd==='desktop_update_open_browser').args.selection),
+      {version:'1.1.0',channel:'stable',sha256:'a'.repeat(64),downgradeFrom:null});
+    await page.evaluate(()=>{window.__flags.downloadPhase='connecting';window.__flags.downloadError=true;});
     await visible(page,'#app-download');await page.locator('#app-download').click();
+    await page.waitForFunction(()=>window.__flags.downloading===true);
+    await includes(page,'#app-download-phase','正在连接下载服务器');
+    await page.evaluate(()=>{window.__flags.downloadPhase='retrying';});
+    await includes(page,'#app-download-phase','自动重试一次');
+    await page.evaluate(()=>window.__gates.download());
+    await includes(page,'#app-download-result','下载未完成');
+    assert.equal(await page.locator('#app-download').isDisabled(),false);
+    assert.equal(await page.locator('#app-browser-download').isDisabled(),false);
+    await page.evaluate(()=>{delete window.__flags.downloadPhase;delete window.__flags.downloadError;delete window.__gates.download;});
+    await page.locator('#app-download').click();
     await page.waitForFunction(()=>typeof window.__gates.download==='function');
     await page.locator('#tab-connections').click();await visible(page,'#new');
     await page.locator('#tab-maintenance').click();await visible(page,'#app-download-progress');
