@@ -521,14 +521,18 @@ fn native_tar() -> Result<PathBuf, String> {
 /// Compatible external installs are reused. A verified archive is extracted
 /// in a staging directory, probed, and atomically renamed before discovery.
 pub(super) async fn ensure_runtime(home: &Path, reporter: Option<&InstallReporter>) -> Result<(PathBuf, String, String), String> {
-    if let Ok(ready) = installation_runtime(home).await { return Ok(ready); }
+    prepare_runtime(home, reporter, false).await
+}
+
+pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReporter>, reinstall: bool) -> Result<(PathBuf, String, String), String> {
+    if !reinstall { if let Ok(ready) = installation_runtime(home).await { return Ok(ready); } }
     let (asset, expected) = runtime_asset().ok_or("当前系统架构暂不支持自动准备 Node.js，请联系管理员。")?;
     let root = runtime_root(home);
     fs::create_dir_all(&root).map_err(crate::error)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(root.join("install.lock")).map_err(crate::error)?;
     lock.try_lock().map_err(|_| "另一个安装任务正在准备 Node.js，请稍后重试")?;
-    if let Ok(ready) = installation_runtime(home).await { return Ok(ready); }
+    if !reinstall { if let Ok(ready) = installation_runtime(home).await { return Ok(ready); } }
     let tar = native_tar()?;
     let stem = format!("node-{RUNTIME_VERSION}-{}", archive_stem(asset));
     let file_name = format!("node-{RUNTIME_VERSION}-{asset}");
@@ -628,8 +632,25 @@ async fn verified_git(home: &Path) -> Option<String> {
 }
 
 #[cfg(windows)]
+pub(super) async fn check_git(home: &Path) -> Result<String, String> {
+    verified_git(home).await.ok_or_else(|| "Git / Git Bash 未安装或无法执行".into())
+}
+
+#[cfg(not(windows))]
+pub(super) async fn check_git(home: &Path) -> Result<String, String> {
+    let git=executable("git",home).ok_or("未检测到 Git")?;
+    let mut cmd=Command::new(git); cmd.arg("--version");
+    run(cmd,Duration::from_secs(10),"检测 Git").await
+}
+
+#[cfg(windows)]
 pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
-    if let Some(version) = verified_git(home).await { return Ok(version); }
+    prepare_git(home, false).await
+}
+
+#[cfg(windows)]
+pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, String> {
+    if !reinstall { if let Some(version) = verified_git(home).await { return Ok(version); } }
     let (asset,expected) = match std::env::consts::ARCH {
         "x86_64" => ("PortableGit-2.56.1.2-64-bit.7z.exe","61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"),
         "aarch64" => ("PortableGit-2.56.1.2-arm64.7z.exe","6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e"),
@@ -640,7 +661,7 @@ pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(root.join("install.lock")).map_err(crate::error)?;
     lock.try_lock().map_err(|_| "Git 正在准备，请稍后重试")?;
-    if let Some(version) = verified_git(home).await { return Ok(version); }
+    if !reinstall { if let Some(version) = verified_git(home).await { return Ok(version); } }
     let stage = tempfile::Builder::new().prefix(".stage-").tempdir_in(&root).map_err(crate::error)?;
     let archive = stage.path().join(asset);
     let target = stage.path().join("git");
@@ -682,9 +703,13 @@ pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
 
 #[cfg(not(windows))]
 pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
-    let git=executable("git",home).ok_or("当前系统没有 Git；请允许系统安装 Git 或联系管理员")?;
-    let mut cmd=Command::new(git); cmd.arg("--version");
-    run(cmd,Duration::from_secs(10),"检测 Git").await
+    check_git(home).await
+}
+
+#[cfg(not(windows))]
+pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, String> {
+    if reinstall { return Err("系统 Git 请通过系统软件包管理器重新安装；灵妙不会覆盖系统组件。".into()); }
+    check_git(home).await
 }
 
 pub async fn runtime_status(home: &Path) -> RuntimeStatus {
@@ -996,6 +1021,10 @@ fn should_install(active: Option<&str>, target: &str, confirmed_from: Option<&st
 }
 
 pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>) -> Result<Installed, String> {
+    install_or_repair_with_progress(root, home, expected, release, response, reporter, confirmed_from, false).await
+}
+
+pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>, reinstall: bool) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
     let lock = fs::OpenOptions::new()
@@ -1011,7 +1040,8 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
         return Err("定向发行版本已变化，请重新检查后安装".into());
     }
     let active = installed(root)?;
-    if !should_install(active.as_ref().map(|a|a.version.as_str()), &release.version, confirmed_from)? {
+    let changed = should_install(active.as_ref().map(|a|a.version.as_str()), &release.version, confirmed_from)?;
+    if !changed && !reinstall {
         return active.ok_or_else(|| "本机版本已变化，请重新检查".into());
     }
     let mut archive = tempfile::Builder::new()
