@@ -4,6 +4,6 @@
   "source": "5244acf7088cc3f0828e096d470df5152a8ba221",
   "macRun": "49254247604",
   "windowsRun": "49254247522",
-  "pruneOlderStableReleases": false,
+  "pruneOlderStableReleases": true,
   "releaseNotes": "支持统一产品版本发行，企业更新资格独立按合同授权核验；兼容旧发行服务，保留首次启动向导与自动依赖准备。生产统一发行切换以管理服务部署和授权配置为准。"
 }

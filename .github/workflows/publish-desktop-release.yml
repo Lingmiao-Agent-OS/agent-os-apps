@@ -144,14 +144,42 @@ jobs:
           if [[ -z "$changes" ]]; then changes="灵妙桌面客户端 $VERSION"; fi
           mac_tag="v$VERSION-macos-arm64"
           win_tag="v$VERSION-windows-x64"
-          for tag in "$mac_tag" "$win_tag"; do
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              echo "Release $tag already exists; refusing to overwrite. Review both releases before retry."
-              exit 1
-            fi
-          done
           mac_name="lingmiao_${VERSION}_aarch64_${MAC_SOURCE:0:12}.dmg"
           win_name="lingmiao_${VERSION}_x64-setup.exe"
+          # A cleanup-only retry must not recreate or overwrite releases. Verify
+          # exact source tags and every published asset against the reviewed builds.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > published-releases.json
+          existing="$(jq --arg mac "$mac_tag" --arg win "$win_tag" '[.[] | select(.tag_name == $mac or .tag_name == $win)] | length' published-releases.json)"
+          if [[ "$existing" != 0 ]]; then
+            test "$existing" = 2
+            test "$prerelease" = false
+            jq -e '.pruneOlderStableReleases == true' .github/desktop-release.json >/dev/null
+            verify_existing() {
+              local tag="$1" dir="$2" installer="$3" metadata
+              metadata="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+              jq -e --arg tag "$tag" --arg source "$SOURCE" --arg installer "$installer" '
+                .tag_name == $tag and .target_commitish == $source
+                and (.draft | not) and (.prerelease | not)
+                and ((.assets | map(.name) | sort) ==
+                     ([$installer, "SHA256SUMS.txt", "INSTALL-zh-CN.txt", "build-info.txt"] | sort))
+                and all(.assets[]; .state == "uploaded" and .size > 0)
+              ' <<< "$metadata" >/dev/null
+              gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" |
+                jq -e --arg source "$SOURCE" '.object.type == "commit" and .object.sha == $source' >/dev/null
+              for asset in "$installer" SHA256SUMS.txt INSTALL-zh-CN.txt build-info.txt; do
+                local hash size
+                hash="$(sha256sum "$dir/$asset" | cut -d ' ' -f 1)"
+                size="$(wc -c < "$dir/$asset" | tr -d '[:space:]')"
+                jq -e --arg asset "$asset" --arg digest "sha256:$hash" --argjson size "$size" '
+                  [.assets[] | select(.name == $asset and .digest == $digest and .size == $size)] | length == 1
+                ' <<< "$metadata" >/dev/null
+              done
+            }
+            verify_existing "$mac_tag" mac "$mac_name"
+            verify_existing "$win_tag" windows "$win_name"
+            echo 'Existing dual-platform releases match the verified builds. No release or asset will be overwritten.'
+            exit 0
+          fi
           printf '%s\n' '灵妙桌面客户端 · Apple Silicon（ARM64）' '' "$changes" '先核对 SHA256SUMS.txt，再手动安装 DMG。Ad-hoc 签名、未公证；不可绕过系统恶意软件警告。' '企业认证依赖对应 Console 和 CloudCLI 服务部署；实际设备与真实 IAM 联调仍需现场验收。' "发布源码：$SOURCE" "实际 Mac 构建源码：$MAC_SOURCE（与发布源码 Git 文件树完全一致）" "构建：https://github.com/$GITHUB_REPOSITORY/actions/runs/$MAC_RUN" > mac-notes.md
           printf '%s\n' '灵妙桌面客户端 · Windows 10/11 x64' '' "$changes" 'NSIS 当前用户安装，已通过 Windows CI 安装、主程序完整性和卸载验证。未配置商业签名；缺少 WebView2 时需联网。' '企业认证依赖对应服务部署；实际设备与真实 IAM 联调仍需现场验收。' "源码：$SOURCE" "构建：https://github.com/$GITHUB_REPOSITORY/actions/runs/$WIN_RUN" > win-notes.md
           # Create both as drafts first, with all validated assets. Never replace assets.
