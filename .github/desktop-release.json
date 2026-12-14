@@ -1,9 +1,9 @@
 {
-  "version": "1.2.8",
+  "version": "1.2.9",
   "channel": "stable",
-  "source": "60a5c774abdee066f5619a0ada74ea486ef32ec6",
-  "macRun": "49127252127",
-  "windowsRun": "49127252196",
-  "pruneOlderStableReleases": true,
-  "releaseNotes": "实例选择菜单改为独立半透明浮层，展开和收起不改变工作区的位置和尺寸；保留本机、企业授权及手动连接分组、键盘选择、退出和权限校验。延续 1.2.7 的安装更新修复。"
+  "source": "f85225f6b4417229c70e459200d966bbdb3a62c2",
+  "macRun": "49205005030",
+  "windowsRun": "49205005048",
+  "pruneOlderStableReleases": false,
+  "releaseNotes": "企业登录支持重启后恢复，网络中断后自动重试。区分企业登录状态与工作台发行权限。支持离线登录的企业需由管理员启用桌面端离线授权，升级后重新登录一次。已有工作台可继续使用。"
 }
