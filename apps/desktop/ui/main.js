@@ -149,6 +149,8 @@ function render(){
   $('current').hidden=product==='chatgpt';
   $('connection-status').hidden=product==='chatgpt';
   $('chatgpt-browser').hidden=product!=='chatgpt';
+  $('workspace-refresh').hidden=expanded||(!active&&product!=='chatgpt');
+  $('workspace-refresh').disabled=busy;
   $('enterprise-login').hidden=product==='chatgpt'||!active?.enterprise;
   $('enterprise-login').disabled=busy;
   $('current').setAttribute('aria-expanded',String(switcherOpen&&switcherKind==='environment'));
@@ -336,6 +338,7 @@ async function selectProduct(next){
 }
 $('product').onclick=()=>run(()=>toggleSwitcher('product'));
 $('chatgpt-browser').onclick=()=>run(()=>invoke('open_chatgpt_browser'));
+$('workspace-refresh').onclick=()=>run(()=>invoke('refresh_workspace'));
 async function connect(item, saveConnection=false, credentials=null, reload=false, enterpriseLogin=false, auth=null){
   const url=normalize(item.url);
   status('切换中');
