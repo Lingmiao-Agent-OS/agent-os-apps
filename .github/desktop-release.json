@@ -1,8 +1,8 @@
 {
-  "version": "1.2.18",
+  "version": "1.2.19",
   "channel": "stable",
-  "source": "840d30f4e866183bfebb40025506abcb81eb7bc7",
-  "macRun": "49363848961",
-  "windowsRun": "49363849156",
-  "releaseNotes": "修复企业 IAM 设备授权期间临时网络异常导致登录中断；包含 ChatGPT Runner 自动弹窗修复。正式发行后自动保留最近三个稳定版本。"
+  "source": "1e4a29f76716d373ed87fdcd8689bdb85c6bbee6",
+  "macRun": "49498445909",
+  "windowsRun": "49498445837",
+  "releaseNotes": "新增 macOS ChatGPT Chromium（实验）独立窗口，复用 Harness 已安装的完整 Chromium，保留独立持久登录资料及原系统 WebView 备用入口；使用 NSWorkspace 原生启动，修复用户实机遇到的窗口闪退问题。本版不包含 CEF 内嵌运行时、不增加浏览器内核打包依赖。Windows 保留原 WebView。正式发行后自动保留最近三个稳定版本。"
 }
