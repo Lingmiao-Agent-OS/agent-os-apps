@@ -24,12 +24,26 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/ui" --no-save playwright@1.61.1
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
           LINGMIAO_PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" node tests/maintenance-ui-smoke.mjs
+      - name: Probe real ChatGPT public landing with sandbox (anonymous baseline only)
+        if: always()
+        continue-on-error: true
+        run: |
+          LINGMIAO_PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" xvfb-run -a node tests/chatgpt-real-page-smoke.mjs
+      - name: Keep real public landing evidence when available
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-public-baseline
+          path: chatgpt-poc-evidence/
+          retention-days: 14
+          if-no-files-found: warn
       - name: Keep update UI evidence (synthetic data only)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: desktop-channel-acceptance
           path: |
+            maintenance-artifacts/chromium-poc-settings-fixture.png
             maintenance-artifacts/preview-channel.png
             maintenance-artifacts/workbench-channel.png
             maintenance-artifacts/return-to-stable.png
@@ -45,3 +59,42 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check out the released Harness runtime contract (3.0.6)
+        uses: actions/checkout@v4
+        with:
+          repository: Lingmiao-Agent-OS/agent-os-harness
+          ref: be31e9b9bf14444954c829c9ff3291440e9f46e6
+          path: .harness-poc-ci
+          persist-credentials: false
+      - name: Install matching CLI and export full Chromium from released Harness
+        run: |
+          set -eu
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/chromium-poc-browsers"
+          export PLAYWRIGHT_SKIP_BROWSER_GC=1
+          export HOME="$RUNNER_TEMP/chromium-poc-home"
+          mkdir -p "$HOME"
+          npm install --prefix "$RUNNER_TEMP/ui" --no-save @playwright/cli@0.1.25
+          export PATH="$RUNNER_TEMP/ui/node_modules/.bin:$PATH"
+          playwright-cli --version
+          playwright-cli install-browser chromium
+          node .harness-poc-ci/plugins/lingmiao-ai-bridge/providers/browser/export-browser-runtime.mjs
+          test -s "$HOME/.lingmiao/browser-runtime-v1.json"
+          echo "LINGMIAO_POC_MANIFEST=$HOME/.lingmiao/browser-runtime-v1.json" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+      - name: Native external App Mode launch and lifecycle (experimental)
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml native_chromium_app_mode_lifecycle -- --ignored --nocapture
+      - name: Real anonymous landing baseline on native macOS
+        if: always()
+        continue-on-error: true
+        run: LINGMIAO_PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" node tests/chatgpt-real-page-smoke.mjs
+      - name: Retain anonymous macOS screenshot and data when available
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-macos-public-baseline
+          path: chatgpt-poc-evidence/
+          retention-days: 14
+          if-no-files-found: warn

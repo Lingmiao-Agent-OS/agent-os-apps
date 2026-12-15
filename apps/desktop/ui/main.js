@@ -264,7 +264,7 @@ async function toggleSwitcher(kind='environment'){
   if(kind==='product'){
     const anchorX=$('product').getBoundingClientRect().left;
     const popup=$('quick-switcher');popup.dataset.product='true';popup.style.setProperty('--product-anchor',`${anchorX}px`);
-    const rows=[{id:'cloudcli',name:'CloudCLI',address:'AI 编程工作空间'},{id:'chatgpt',name:'ChatGPT',address:'chatgpt.com 官方网页'}].map(row=>({...row,selected:product===row.id}));
+    const rows=[{id:'cloudcli',name:'CloudCLI',address:'AI 编程工作空间'},{id:'chatgpt',name:'ChatGPT',address:'chatgpt.com 官方网页'},{id:'chatgpt-chromium',name:'ChatGPT · Chromium（实验）',address:'独立 Chromium 窗口，保留当前工作区'}].map(row=>({...row,selected:product===row.id}));
     switcherOpen=true;
     nativeSwitcherRows=rows;
     try{
@@ -330,7 +330,24 @@ document.addEventListener('pointerdown',event=>{
     void invoke('switcher',{open:false}).catch(error=>notice(error?.message||String(error),true));
   }
 });
+async function openChromiumPoc(loginMode=false){
+  await invoke('switcher',{open:false});
+  hideQuickSwitcher();
+  const feedback=$('chromium-poc-result');
+  feedback.textContent='正在检查并启动 Harness Chromium…';
+  try{
+    const result=await invoke('open_chatgpt_chromium_poc', {loginMode});
+    feedback.textContent=result.message;
+  }catch(error){
+    await showPanel('settings');
+    selectPane('general');
+    feedback.textContent=(error?.message||String(error))+' 可继续使用原有 ChatGPT 系统 WebView。';
+  }
+}
+$('chromium-poc-open').onclick=()=>run(()=>openChromiumPoc());
+$('chromium-poc-login').onclick=()=>run(()=>openChromiumPoc(true));
 async function selectProduct(next){
+  if(next==='chatgpt-chromium'){await openChromiumPoc();return;}
   const opened=await invoke('select_product',{product:next});
   product=next;expanded=!opened;hideQuickSwitcher();$('panel').hidden=opened;
   if(next==='cloudcli'&&!opened){active=null;$('currentName').textContent='选择工作环境';status('未连接');await showPanel('connect');}
