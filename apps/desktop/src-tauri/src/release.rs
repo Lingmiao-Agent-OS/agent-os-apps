@@ -940,6 +940,11 @@ impl InstallReporter {
         }
     }
 
+    fn seed_event(&self, kind: &'static str) {
+        crate::diagnostics::note("npm-cache",kind);
+        if let Some(p)=self.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() { Self::append(p,kind); }
+    }
+
     fn locked_install(&self) {
         crate::diagnostics::note("npm-install", "locked-ci");
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1250,6 +1255,73 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
     install_or_repair_with_progress(root, home, expected, release, response, reporter, confirmed_from, false).await
 }
 
+// The descriptor and lock are inside the authenticated release. Never read
+// a remote manifest or trust filenames from the downloaded archive.
+async fn seed_dependencies(package: &Path, root: &Path) -> Result<Option<Vec<u8>>, String> {
+    use base64::Engine;
+    let descriptor = package.join("scripts/release/npm-seed.json");
+    if !descriptor.is_file() { return Ok(None); }
+    let meta: Value = serde_json::from_slice(&fs::read(descriptor).map_err(crate::error)?).map_err(crate::error)?;
+    let digest = meta["sha256"].as_str().ok_or("缺少缓存摘要")?;
+    if digest.len()!=64 || !digest.bytes().all(|x|x.is_ascii_hexdigit()) || meta["schema"]!=1 {
+        return Err("缓存描述无效".into());
+    }
+    let dir = root.join("npm-seeds");
+    fs::create_dir_all(&dir).map_err(crate::error)?;
+    let file = dir.join(format!("{digest}.tar"));
+    let sha = |data: &[u8]| -> String { Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect() };
+    let valid = file.metadata().is_ok_and(|m|m.len() <= DEPENDENCY_LIMIT)
+        && fs::read(&file).is_ok_and(|b|sha(&b) == digest);
+    let temp = tempfile::tempdir_in(&dir).map_err(crate::error)?;
+    if !valid {
+        let url = format!("{DEPENDENCY_MIRROR}/npm/{digest}/common.tar");
+        let part = temp.path().join("seed.tar");
+        tokio::time::timeout(Duration::from_secs(45),fetch_dependency_attempt("npm", DEPENDENCY_MIRROR_HOST,
+            &url, "common.tar", digest, &part, None, true)).await.map_err(|_|"公共缓存超时")??;
+        if file.exists() { fs::remove_file(&file).map_err(crate::error)?; }
+        fs::rename(&part, &file).map_err(crate::error)?;
+    }
+    let data = fs::read(&file).map_err(crate::error)?;
+    if sha(&data) != digest { return Err("缓存校验失败".into()); }
+    let lock_path = package.join("npm-shrinkwrap.json");
+    let original = fs::read(&lock_path).map_err(crate::error)?;
+    let mut lock: Value = serde_json::from_slice(&original).map_err(crate::error)?;
+    let packages = lock["packages"].as_object_mut().ok_or("缺少依赖锁")?;
+    let mut index = std::collections::HashMap::new();
+    let out = package.join(".verified-seed");
+    fs::create_dir(&out).map_err(crate::error)?;
+    let mut pos: usize = 0;
+    while pos + 512 <= data.len() {
+        let hdr = &data[pos..pos+512];
+        if hdr.iter().all(|&b|b==0) { break; }
+        let len = usize::from_str_radix(std::str::from_utf8(&hdr[124..135]).map_err(crate::error)?,8).map_err(crate::error)?;
+        pos += 512;
+        if len==0 || len>8*1024*1024 || pos+len>data.len() || hdr[156]!=b'0' {
+            return Err("依赖缓存格式无效".into());
+        }
+        let bytes = &data[pos..pos+len];
+        let key = format!("sha512-{}",base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes)));
+        let name = format!("{}.tgz",sha(bytes));
+        fs::write(out.join(&name),bytes).map_err(crate::error)?;
+        index.insert(key,format!("file:.verified-seed/{name}"));
+        pos += len.div_ceil(512)*512;
+    }
+    if meta["count"].as_u64() != Some(index.len() as u64) || index.is_empty() { return Err("缓存数量不符".into()); }
+    let mut hits=0;
+    for item in packages.values_mut() {
+        if let Some(local) = item["integrity"].as_str().and_then(|key|index.get(key)) {
+            item["resolved"]=Value::String(local.clone());
+            hits+=1;
+        }
+    }
+    crate::diagnostics::note("npm-seed",format!("cacheHit={valid}; matched={hits}"));
+    if hits==0 { return Ok(None); }
+    let mut updated = tempfile::NamedTempFile::new_in(package).map_err(crate::error)?;
+    serde_json::to_writer(&mut updated,&lock).map_err(crate::error)?;
+    updated.persist(lock_path).map_err(crate::error)?;
+    Ok(Some(original))
+}
+
 pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>, reinstall: bool) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
@@ -1311,6 +1383,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         let locked = extracted.join("npm-shrinkwrap.json").is_file();
         let package = package_dir(stage.path());
         let mut original = None;
+        let mut saved_lock = None;
         if locked {
             fs::create_dir_all(package.parent().ok_or("安装路径无效")?).map_err(crate::error)?;
             fs::rename(extracted, &package).map_err(crate::error)?;
@@ -1325,6 +1398,13 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             }
             fs::write(&manifest, serde_json::to_vec(&meta).map_err(crate::error)?).map_err(crate::error)?;
             original = Some((manifest, bytes));
+            if package.join("scripts/release/npm-seed.json").is_file() {
+                reporter.seed_event("seedChecking");
+                match seed_dependencies(&package,root).await {
+                    Ok(Some(bytes)) => { saved_lock=Some(bytes); reporter.seed_event("seedVerified"); },
+                    _ => { reporter.seed_event("seedFallback"); }
+                }
+            }
             npm.args(["ci", "--omit=dev", "--global=false"]).current_dir(&package);
         } else {
             npm.args(["install", "--global", "--prefix"]).arg(stage.path())
@@ -1337,6 +1417,11 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         if locked { reporter.locked_install(); }
         match run_install(npm, remaining, reporter, "安装 CloudCLI npm 依赖").await {
             Ok(()) => {
+                if let Some(bytes) = saved_lock {
+                    fs::write(package.join("npm-shrinkwrap.json"),bytes).map_err(crate::error)?;
+                }
+                let seed_dir=package.join(".verified-seed");
+                if seed_dir.exists() { fs::remove_dir_all(seed_dir).map_err(crate::error)?; }
                 if let Some((manifest, bytes)) = original { fs::write(manifest, bytes).map_err(crate::error)?; }
                 break stage;
             },
