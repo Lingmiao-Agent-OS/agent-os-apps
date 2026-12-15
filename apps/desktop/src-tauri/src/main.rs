@@ -436,6 +436,11 @@ async fn select_product(webview: Webview, app: AppHandle, product: String) -> Re
         let _ = layout(&window, &app);
         return Err(error(err));
     }
+    // Explicitly switching back from the external Chromium experiment keeps
+    // its profile/process intact and brings the existing workspace forward.
+    if let Ok(mut browser) = state.chromium_poc.lock() {
+        if browser.hide_for_switch() { let _ = window.set_focus(); }
+    }
     if let Some(view) = target.as_ref().and_then(|label| app.get_webview(label)) { let _ = view.set_focus(); }
     Ok(target.is_some())
 }

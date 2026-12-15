@@ -107,7 +107,20 @@ impl Browser {
         use std::{os::unix::{fs::{OpenOptionsExt, PermissionsExt}, io::AsRawFd}, process::{Command, Stdio}};
         if let Some(current) = self.running.as_mut() {
             if current.child.try_wait().map_err(|e| e.to_string())?.is_none() {
-                return Ok(BrowserStatus { state: "reused", message: "Chromium 实验窗口已运行，请通过 Dock 或系统窗口切换返回；不会创建第二个窗口。".into() });
+                let activated = objc2::rc::autoreleasepool(|_| {
+                    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(current.child.id() as libc::pid_t)
+                        .map(|application| {
+                            if application.isHidden() { let _ = application.unhide(); }
+                            application.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
+                        }).unwrap_or(false)
+                });
+                let message = if activated {
+                    "已请求切换至 Chromium 实验窗口；不会创建第二个窗口。"
+                } else {
+                    "Chromium 实验窗口已运行，请通过 Dock 或系统窗口切换返回；不会创建第二个窗口。"
+                };
+                return Ok(BrowserStatus { state: "reused", message: message.into() });
             }
             self.running = None;
         }
@@ -146,6 +159,27 @@ impl Browser {
     pub fn open(&mut self, _home: &Path, _app_data: &Path) -> Result<BrowserStatus, String> {
         Err("P0 实验暂仅支持 macOS；请使用系统 WebView。".into())
     }
+
+    // The regular workspace remains in the original Tauri window. A user
+    // explicitly switching back to CloudCLI/WebView can hide our known browser
+    // without closing it or changing its persistent profile.
+    #[cfg(target_os = "macos")]
+    pub fn hide_for_switch(&mut self) -> bool {
+        let Some(running) = self.running.as_mut() else { return false; };
+        match running.child.try_wait() {
+            Ok(Some(_)) => { self.running = None; return false; }
+            Err(_) => return false,
+            Ok(None) => {}
+        }
+        let hidden = objc2::rc::autoreleasepool(|_| {
+            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(running.child.id() as libc::pid_t)
+                .map(|application| application.hide()).unwrap_or(false)
+        });
+        if !hidden { eprintln!("Chromium hide request unavailable; the regular workspace can still be focused."); }
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn hide_for_switch(&mut self) -> bool { false }
 
     #[cfg(target_os = "macos")]
     pub fn shutdown(&mut self) -> bool {
