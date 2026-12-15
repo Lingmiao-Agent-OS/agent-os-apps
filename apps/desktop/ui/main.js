@@ -671,7 +671,14 @@ function showCloudcli(){
   $('installRelease').disabled=!candidate||busy||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
   $('installRelease').textContent=candidate?(candidate.downgradeFrom?'回退至正式版 ':installedVersion?'更新至 ':externalDetected||running?'安装托管版 ':'安装 ')+candidate.version+(runtime.problem?'（自动准备 Node.js）':''):installedVersion?'更新 CloudCLI':externalDetected||running?'安装托管版':'安装 CloudCLI';
 }
-async function refreshCloudcli(){
+async function refreshCloudcli(diagnosticComponent=null){
+  if(diagnosticComponent){
+    // Explicit environment checks own a native operation, even if a background
+    // refresh was already in flight.
+    if(localCheckPromise)await localCheckPromise.catch(()=>{});
+    cloudcli=await invoke('cloudcli_status',{diagnosticComponent});
+    showCloudcli();renderMaintenanceControls();return cloudcli;
+  }
   if(localCheckPromise)return localCheckPromise;
   localCheckPromise=(async()=>{
     cloudcli=await invoke('cloudcli_status');
@@ -1400,14 +1407,17 @@ for(const agent of ['claude','codex'])$('onboard-'+agent).onchange=()=>{
 $('onboard-prepare').onclick=async()=>{
   if(preparing||busy||onboarding.mode!=='local')return;
   const result=$('onboard-result');
+  $('onboard-diagnostics').hidden=true;
+  $('onboard-diagnostics-result').textContent='';
   if(!cloudcli?.installedVersion&&!cloudcli?.externalDetected&&!cloudcli?.running&&!(deliveryRow()?.device&&deliveryRow()?.status==='active')){
     result.textContent='请先完成企业授权与本机激活，再点击继续。';
+    await recordEnvironment('auth','prepare','manual');$('onboard-diagnostics').hidden=false;
     selectPane('workbench');$('delivery-login').scrollIntoView({block:'center'});$('delivery-login').focus();return;
   }
   preparing=true;renderOnboarding();
   await run(async()=>{
     try{
-      await refreshCloudcli();
+      await refreshCloudcli('cloudcli');
       if(!cloudcli.installedVersion&&!cloudcli.externalDetected&&!cloudcli.running){
         result.textContent='正在检查已授权工作台版本…';
         await checkRelease(false);
@@ -1436,11 +1446,14 @@ $('onboard-prepare').onclick=async()=>{
       result.textContent='正在启动并连接本机工作台…';
       await local('start_local');
       onboarding.done=true;saveOnboarding();
+      await recordEnvironment('onboarding','prepare','ok');
       // This is a handoff, not an assertion that the Harness or AI credentials
       // have been prepared. The instance UI owns those operations.
-      await invoke('workspace_settings',{url:active.url,tab:'harness'}).catch(()=>false);
+      const opened=await invoke('workspace_settings',{url:active.url,tab:'harness'}).catch(()=>false);
+      await recordEnvironment('harness','handoff',opened?'manual':'error');
     }catch(error){
       result.textContent='准备未完成：'+(error?.message||String(error))+'。已完成的组件会在重试时复用。';
+      await recordEnvironment('onboarding','prepare','error');$('onboard-diagnostics').hidden=false;
     }finally{preparing=false;renderOnboarding();}
   });
 };
@@ -1451,6 +1464,77 @@ const environmentItems=[
   ['cloudcli','CloudCLI'],['claude','Claude Code'],['codex','Codex'],['harness','Agent-OS Harness']
 ];
 const environmentState=new Map(environmentItems.map(([id])=>[id,{status:'pending',detail:'等待检查'}]));
+const diagnosticDialog=$('diagnostics-dialog');
+let diagnosticComponent=null,diagnosticRevision=0;
+function diagnosticFeedback(id,message,failed=false){
+  const output=$(id);output.textContent=message;output.dataset.error=String(failed);
+}
+async function recordEnvironment(component,action,status){
+  try{await invoke('diagnostic_mark',{component,action,status});}
+  catch{
+    diagnosticFeedback('environment-diagnostics-result','本机诊断日志写入失败，请检查磁盘空间及目录权限。',true);
+    diagnosticFeedback('onboard-diagnostics-result','本机诊断日志写入失败，请检查磁盘空间及目录权限。',true);
+  }
+}
+function formatDiagnostic(text){
+  return String(text||'').split('\n').filter(Boolean).map(line=>{
+    try{const e=JSON.parse(line);return [new Date(e.at).toLocaleString(),e.component,e.action,e.operationId,e.step,e.detail].filter(Boolean).join('  |  ');}
+    catch{return '无法读取该日志记录';}
+  }).join('\n');
+}
+async function readDiagnostic(){
+  const revision=++diagnosticRevision,component=diagnosticComponent;
+  $('diagnostics-summary').textContent='正在读取本机日志…';
+  $('diagnostics-content').value='';$('diagnostics-copy').disabled=true;
+  try{
+    const report=await invoke('diagnostic_read',{component});
+    if(revision!==diagnosticRevision)return;
+    $('diagnostics-content').value=formatDiagnostic(report.text);
+    $('diagnostics-copy').disabled=!report.total;
+    $('diagnostics-summary').textContent=report.total
+      ? '共 '+report.total+' 条记录'+(report.truncated?' · 仅显示最近 1500 条，导出包含保留期内全部记录':'')
+      : '暂无日志，重新检查或修复后会生成记录。';
+  }catch(e){
+    if(revision!==diagnosticRevision)return;
+    $('diagnostics-summary').textContent='读取失败：'+(e?.message||String(e));
+  }
+}
+function showDiagnostic(component=null){
+  diagnosticComponent=component;
+  $('diagnostics-title').textContent=(environmentItems.find(([id])=>id===component)?.[1]||'全部组件')+' · 诊断日志';
+  diagnosticFeedback('diagnostics-feedback','');$('diagnostics-open-downloads').hidden=true;
+  if(!diagnosticDialog.open)diagnosticDialog.showModal();
+  void readDiagnostic();
+}
+async function exportDiagnostic(component=null,target='environment-diagnostics-result',button=null){
+  if(button)button.disabled=true;
+  diagnosticFeedback(target,'正在生成诊断 ZIP…');
+  try{
+    const path=await invoke('diagnostic_export',{component});
+    diagnosticFeedback(target,'已导出至系统下载目录：'+path);
+    if(target==='diagnostics-feedback')$('diagnostics-open-downloads').hidden=false;
+  }catch(e){diagnosticFeedback(target,'导出失败：'+(e?.message||String(e)),true);}
+  finally{if(button)button.disabled=false;}
+}
+$('diagnostics-close').onclick=()=>diagnosticDialog.close();
+diagnosticDialog.addEventListener('close',()=>{++diagnosticRevision;});
+$('diagnostics-refresh').onclick=()=>void readDiagnostic();
+$('diagnostics-copy').onclick=async()=>{
+  const field=$('diagnostics-content');
+  try{
+    if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(field.value);
+    else {field.select();if(!document.execCommand('copy'))throw Error('copy unavailable');}
+    diagnosticFeedback('diagnostics-feedback','日志已复制');
+  }catch{field.select();diagnosticFeedback('diagnostics-feedback','无法自动复制，已选中日志，请使用系统快捷键复制。',true);}
+};
+$('diagnostics-export').onclick=()=>void exportDiagnostic(diagnosticComponent,'diagnostics-feedback',$('diagnostics-export'));
+$('diagnostics-open-downloads').onclick=async()=>{
+  try{await invoke('open_downloads');}catch(e){diagnosticFeedback('diagnostics-feedback','无法打开下载目录：'+(e?.message||String(e)),true);}
+};
+$('environment-view-logs').onclick=()=>showDiagnostic();
+$('environment-export-logs').onclick=()=>void exportDiagnostic(null,'environment-diagnostics-result',$('environment-export-logs'));
+$('onboard-view-logs').onclick=()=>showDiagnostic();
+$('onboard-export-logs').onclick=()=>void exportDiagnostic(null,'onboard-diagnostics-result',$('onboard-export-logs'));
 let environmentBusy=false,environmentStarted=false;
 function setEnvironment(id,status,detail){environmentState.set(id,{status,detail});renderEnvironment();}
 function renderEnvironment(){
@@ -1460,6 +1544,12 @@ function renderEnvironment(){
     const item=environmentState.get(id),row=document.createElement('div');row.className='environment-row';
     const info=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('p');
     title.textContent=name;detail.className='detail';detail.textContent=item.detail;info.append(title,detail);
+    if(['error','missing','stopped','manual'].includes(item.status)){
+      const logs=document.createElement('div');logs.className='environment-diagnostic-actions';
+      const view=document.createElement('button');view.type='button';view.textContent='查看日志';view.setAttribute('aria-label',name+' 查看日志');view.onclick=()=>showDiagnostic(id);
+      const exportLogs=document.createElement('button');exportLogs.type='button';exportLogs.textContent='导出日志';exportLogs.setAttribute('aria-label',name+' 导出日志');exportLogs.onclick=()=>void exportDiagnostic(id,'environment-diagnostics-result',exportLogs);
+      logs.append(view,exportLogs);info.append(logs);
+    }
     const status=document.createElement('span');status.className='environment-status';status.dataset.state=item.status;status.textContent=labels[item.status];
     const check=document.createElement('button');check.type='button';check.textContent='检查';check.disabled=environmentBusy;check.onclick=()=>void checkEnvironment([id]);
     const action=document.createElement('button');action.type='button';action.textContent=id==='auth'?'授权管理':id==='harness'?'打开诊断':id==='git'&&!navigator.platform.startsWith('Win')?'修复指引':item.status==='ok'?'重装':item.status==='stopped'?'启动':item.status==='missing'?'安装':'修复';
@@ -1480,12 +1570,12 @@ async function probeEnvironment(id){
       const row=deliveryRow();
       setEnvironment(id,row?.device&&row.status==='active'?'ok':'manual',row?.device&&row.status==='active'?'企业发行授权及本机激活有效':'未核验有效发行授权；已有工作台仍可使用');
     }else if(id==='node'){
-      const data=await refreshCloudcli(),rt=data.runtime;
+      const data=await refreshCloudcli('node'),rt=data.runtime;
       setEnvironment(id,rt.problem?'error':'ok',rt.problem||('Node.js '+rt.nodeVersion+' · npm '+rt.npmVersion));
     }else if(id==='git'){
       setEnvironment(id,'ok',await invoke('check_local_git'));
     }else if(id==='cloudcli'){
-      const data=await refreshCloudcli(),version=data.installedVersion||data.externalVersion;
+      const data=await refreshCloudcli('cloudcli'),version=data.installedVersion||data.externalVersion;
       setEnvironment(id,data.running?'ok':version?'stopped':data.externalDetected?'error':'missing',data.running?'健康接口正常 · '+data.running.health.version:version?'已安装 '+version+'，未运行':data.externalDetected?'发现外部安装，但版本检测失败':'未发现本机工作台');
     }else if(id==='harness'){
       setEnvironment(id,'manual','由本机 CloudCLI 的 Harness 页面检测组件完整性；此处不将未验证状态标记为通过');
@@ -1495,6 +1585,7 @@ async function probeEnvironment(id){
       setEnvironment(id,valid?'ok':data.executable?'error':'missing',valid?data.version+' · '+data.executable:data.executable?'命令版本检测失败':'未发现可执行文件');
     }
   }catch(e){setEnvironment(id,'error',e?.message||String(e));}
+  finally{await recordEnvironment(id,'check',environmentState.get(id).status);}
 }
 async function checkEnvironment(ids=environmentItems.map(([id])=>id)){
   if(environmentBusy||busy||preparing||installRequested||installSnapshot?.running)return;environmentStarted=true;environmentBusy=true;renderEnvironment();
@@ -1509,9 +1600,13 @@ async function repairEnvironment(ids,individual=false){
     for(const id of ids){
       const before=environmentState.get(id).status;
       if(!individual&&!['missing','error','stopped'].includes(before))continue;
-      if(id==='auth'){selectPane('workbench');$('delivery-login').focus();continue;}
-      if(id==='harness'){if(!isOwnerTarget(active))await local('start_local');await invoke('workspace_settings',{url:active.url,tab:'harness'});continue;}
-      if(id==='git'&&!navigator.platform.startsWith('Win')){$('environment-result').textContent='macOS/Linux Git 由系统管理，请使用系统软件包管理器修复。';continue;}
+      if(id==='auth'){await recordEnvironment(id,'handoff','manual');selectPane('workbench');$('delivery-login').focus();continue;}
+      if(id==='harness'){
+        try{if(!isOwnerTarget(active))await local('start_local');const opened=await invoke('workspace_settings',{url:active.url,tab:'harness'});await recordEnvironment(id,'handoff',opened?'manual':'error');if(!opened)setEnvironment(id,'error','无法打开本机 Harness 诊断，请先启动本机工作台。');}
+        catch(e){setEnvironment(id,'error',e?.message||String(e));await recordEnvironment(id,'handoff','error');}
+        continue;
+      }
+      if(id==='git'&&!navigator.platform.startsWith('Win')){$('environment-result').textContent='macOS/Linux Git 由系统管理，请使用系统软件包管理器修复。';await recordEnvironment(id,'repair','manual');continue;}
       setEnvironment(id,'repairing','正在执行，保留原有配置…');
       try{
         if(id==='node')await invoke('repair_node_runtime',{reinstall:before==='ok'});
@@ -1522,6 +1617,7 @@ async function repairEnvironment(ids,individual=false){
         }else await invoke('local_agent',{agent:id,action:before==='missing'?'install':'repair',edit:null});
         await probeEnvironment(id);
       }catch(e){setEnvironment(id,'error',e?.message||String(e));}
+      finally{await recordEnvironment(id,'repair',environmentState.get(id).status);}
     }
   }finally{environmentBusy=false;renderEnvironment();}
 }

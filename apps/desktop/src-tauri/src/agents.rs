@@ -377,10 +377,21 @@ fn find(agent: Agent, home: &Path) -> Option<PathBuf> {
         .find_map(|name| release::executable(name, home))
 }
 async fn execute(mut command: Command, home: &Path, seconds: u64) -> Result<String, String> {
+    let is_version = command.get_args().any(|a|a=="--version");
+    if !is_version {
+        command.current_dir(home);
+        let reporter=release::InstallReporter::default();
+        // Installation output is drained and classified incrementally, so a
+        // noisy lifecycle script does not accumulate unbounded stderr in memory.
+        release::run_install(command,Duration::from_secs(seconds),&reporter,"执行本机 Agent 安装或更新").await?;
+        return Ok(String::new());
+    }
+    let step = "检测本机 Agent";
+    crate::diagnostics::command_start(&command,step);
     command
         .current_dir(home)
         .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let output = tokio::time::timeout(
         Duration::from_secs(seconds),
         tokio::process::Command::from(command)
@@ -388,8 +399,9 @@ async fn execute(mut command: Command, home: &Path, seconds: u64) -> Result<Stri
             .output(),
     )
     .await
-    .map_err(|_| "执行超时，请重新检测")?
-    .map_err(|_| "无法执行，请检查程序权限")?;
+    .map_err(|_| { crate::diagnostics::note("command-timeout",format!("step={step}; timeoutSec={seconds}")); "执行超时，请重新检测" })?
+    .map_err(|e| { crate::diagnostics::io_error("agent command", &e); "无法执行，请检查程序权限" })?;
+    crate::diagnostics::process_result(step, &output);
     if !output.status.success() {
         return Err("命令未成功，请检查网络、权限及安装来源".into());
     }
@@ -689,6 +701,7 @@ pub async fn run(
     }
     let mut status = config(agent, &file, action, edit.as_ref())?;
     let path = find(agent, home);
+    crate::diagnostics::note("agent-executable", if path.is_some() {"found"} else {"not-found"});
     status["executable"] = json!(path);
     status["managed"] = json!(path
         .as_ref()

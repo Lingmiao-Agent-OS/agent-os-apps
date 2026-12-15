@@ -293,6 +293,7 @@ pub struct RuntimeStatus {
 }
 
 impl RuntimeStatus {
+    pub fn has_problem(&self) -> bool { self.problem.is_some() }
     fn problem(node_version: Option<String>, message: impl Into<String>) -> Self {
         Self {
             node_version,
@@ -311,6 +312,7 @@ async fn detected_node(home: &Path) -> Result<(PathBuf, String), RuntimeStatus> 
 }
 
 async fn detected_node_from(paths: Vec<PathBuf>) -> Result<(PathBuf, String), RuntimeStatus> {
+    crate::diagnostics::note("runtime-candidates",format!("component=node; count={}",paths.len()));
     let mut old = None;
     for path in &paths {
         let mut command = Command::new(path);
@@ -379,14 +381,16 @@ pub async fn node_command(home: &Path) -> Result<Command, String> {
 }
 
 async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, String> {
+    crate::diagnostics::command_start(&command, step);
     let mut command = tokio::process::Command::from(command);
     let result = tokio::time::timeout(
         timeout,
         command.stdin(Stdio::null()).kill_on_drop(true).output(),
     )
     .await
-    .map_err(|_| format!("{step}超时，请重试"))?
-    .map_err(|e| format!("{step}无法执行：{e}"))?;
+    .map_err(|_| { crate::diagnostics::note("command-timeout", format!("step={step}; timeoutMs={}",timeout.as_millis())); format!("{step}超时，请重试") })?
+    .map_err(|e| { crate::diagnostics::io_error("subprocess", &e); format!("{step}无法执行：{e}") })?;
+    crate::diagnostics::process_result(step, &result);
     if !result.status.success() {
         let details = String::from_utf8_lossy(&result.stderr);
         let excerpt: Vec<_> = details
@@ -403,11 +407,14 @@ async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
-// Apply only to this installation. Cached metadata avoids repeated registry
-// checks, while missing dependencies can still be downloaded.
+// Apply only to this installation. Revalidate package metadata so newly
+// published dependencies do not fail with ETARGET due to stale cache entries.
+// Retain the user's registry and network settings; do not clear the cache.
 fn configure_registry_fetch(npm: &mut Command) {
     npm.args([
-        "--prefer-offline",
+        "--prefer-online",
+        "--prefer-offline=false",
+        "--offline=false",
         "--fetch-timeout=60000",
         "--fetch-retries=2",
         "--fetch-retry-mintimeout=2000",
@@ -546,16 +553,19 @@ pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReport
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(300))
         .build().map_err(crate::error)?;
-    let mut response = client.get(url).send().await
-        .map_err(|_| "无法连接 Node.js 官方下载源，请检查网络后重试")?
-        .error_for_status().map_err(|_| "Node.js 官方下载源返回错误，请重试")?;
+    crate::diagnostics::network_context();
+    crate::diagnostics::note("http-start", format!("source=nodejs.org; operation=runtime-download; asset={file_name}"));
+    let response = client.get(url).send().await
+        .map_err(|e| { crate::diagnostics::http_error("nodejs.org", &e); "无法连接 Node.js 官方下载源，请检查网络后重试" })?;
+    crate::diagnostics::http_response("nodejs.org", &response);
+    let mut response = response.error_for_status().map_err(|e| { crate::diagnostics::http_error("nodejs.org", &e); "Node.js 官方下载源返回错误，请重试" })?;
     const LIMIT: u64 = 128 * 1024 * 1024;
     let total = response.content_length();
     if total.is_some_and(|n| n == 0 || n > LIMIT) { return Err("Node.js 安装包大小异常".into()); }
     let mut file = fs::File::create(&archive).map_err(crate::error)?;
     let mut hash = Sha256::new();
     let mut size = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(|_| "Node.js 下载中断，请重试")? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| { crate::diagnostics::http_error("nodejs.org", &e); "Node.js 下载中断，请重试" })? {
         size += chunk.len() as u64;
         if size > LIMIT { return Err("Node.js 安装包超过大小上限".into()); }
         hash.update(&chunk);
@@ -566,6 +576,7 @@ pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReport
     drop(file);
     if let Some(reporter) = reporter { reporter.phase("runtime-verifying"); }
     let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    crate::diagnostics::note("checksum", format!("component=node; bytes={size}; valid={}",size>0&&actual==expected));
     if size == 0 || actual != expected {
         return Err("Node.js 安装包 SHA-256 校验失败，未执行安装，请重试。".into());
     }
@@ -671,19 +682,24 @@ pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, 
             attempt.follow()
         } else { attempt.error("untrusted Git download redirect") }
     })).connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(300)).build().map_err(crate::error)?;
-    let mut response = client.get(format!("https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/{asset}")).send().await
-        .map_err(|_| "无法连接 Git 官方下载源，请检查网络后重试")?.error_for_status().map_err(|_| "Git 官方下载源返回错误")?;
+    crate::diagnostics::network_context();
+    crate::diagnostics::note("http-start", format!("source=github.com; operation=git-download; asset={asset}"));
+    let response = client.get(format!("https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/{asset}")).send().await
+        .map_err(|e| { crate::diagnostics::http_error("github.com", &e); "无法连接 Git 官方下载源，请检查网络后重试" })?;
+    crate::diagnostics::http_response("github.com", &response);
+    let mut response = response.error_for_status().map_err(|e| { crate::diagnostics::http_error("github.com", &e); "Git 官方下载源返回错误" })?;
     const LIMIT:u64=128*1024*1024;
     if response.content_length().is_some_and(|n| n==0||n>LIMIT) { return Err("Git 安装包大小异常".into()); }
     let mut file=fs::File::create(&archive).map_err(crate::error)?;
     let mut hash=Sha256::new(); let mut size=0u64;
-    while let Some(chunk)=response.chunk().await.map_err(|_|"Git 下载中断，请重试")? {
+    while let Some(chunk)=response.chunk().await.map_err(|e| { crate::diagnostics::http_error("github.com", &e); "Git 下载中断，请重试" })? {
         size+=chunk.len() as u64;
         if size>LIMIT { return Err("Git 安装包超过大小上限".into()); }
         hash.update(&chunk); file.write_all(&chunk).map_err(crate::error)?;
     }
     file.sync_all().map_err(crate::error)?; drop(file);
     let actual:String=hash.finalize().iter().map(|b|format!("{b:02x}")).collect();
+    crate::diagnostics::note("checksum", format!("component=git; bytes={size}; valid={}",size>0&&actual==expected));
     if size==0 || actual!=expected { return Err("Git 安装包 SHA-256 校验失败，未执行安装".into()); }
     // The official portable SFX unpacks into a private staging directory.
     let mut extract=Command::new(&archive);
@@ -737,6 +753,7 @@ pub struct InstallProgress {
     pub received_bytes: u64,
     pub total_bytes: Option<u64>,
     pub activity: Vec<InstallActivity>,
+    pub npm_error_code: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -765,12 +782,13 @@ impl InstallReporter {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(InstallProgress {
             operation_id, version, phase: "checking", running: true,
             started_at: at, updated_at: at, received_bytes: 0,
-            total_bytes: None, activity: Vec::new(),
+            total_bytes: None, activity: Vec::new(), npm_error_code: None,
         });
         self.phase("checking");
     }
 
     pub fn phase(&self, phase: &'static str) {
+        crate::diagnostics::note("install-phase", phase);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.phase = phase;
             p.running = !matches!(phase, "complete" | "failed");
@@ -803,6 +821,52 @@ impl InstallReporter {
             Self::append(p, kind);
         }
     }
+
+    fn observe_npm_error(&self, bytes: &[u8]) {
+        if let Some(code) = npm_error_code(bytes) {
+            if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                p.npm_error_code = Some(code);
+            }
+        }
+    }
+}
+
+// Strict allowlist: never forward registry URLs, paths, or subprocess text.
+fn npm_error_code(bytes: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines().filter_map(|line| {
+        let line = line.trim();
+        let code = line.strip_prefix("npm error code ")
+            .or_else(|| line.strip_prefix("npm ERR! code "))?;
+        match code.trim() {
+            "ETARGET" => Some("ETARGET"),
+            "ENOTFOUND" => Some("ENOTFOUND"),
+            "EAI_AGAIN" => Some("EAI_AGAIN"),
+            "ECONNRESET" => Some("ECONNRESET"),
+            "ETIMEDOUT" => Some("ETIMEDOUT"),
+            "ECONNREFUSED" => Some("ECONNREFUSED"),
+            "EACCES" => Some("EACCES"),
+            "EPERM" => Some("EPERM"),
+            "ENOSPC" => Some("ENOSPC"),
+            "EINTEGRITY" => Some("EINTEGRITY"),
+            "ERESOLVE" => Some("ERESOLVE"),
+            "E401" => Some("E401"),
+            "E403" => Some("E403"),
+            "E404" => Some("E404"),
+            _ => None,
+        }
+    }).last()
+}
+
+fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> String {
+    if code == Some("ETARGET") {
+        return format!("npm 安装失败（{status}，ETARGET）：当前 npm 源未返回所需的依赖版本，请稍后重试；若仍失败，请检查 npm 源是否已同步。");
+    }
+    let status = match code {
+        Some(code) => format!("{status}，{code}"),
+        None => status.to_string(),
+    };
+    format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")
 }
 
 // Never copy text from npm, a registry, or a lifecycle script into UI logs.
@@ -816,35 +880,47 @@ fn classify_install_output(bytes: &[u8]) -> &'static str {
     else { "processOutput" }
 }
 
-async fn run_install(
-    command: Command, timeout: Duration, reporter: &InstallReporter,
+pub(super) async fn run_install(
+    command: Command, timeout: Duration, reporter: &InstallReporter, step: &'static str,
 ) -> Result<(), String> {
     use tokio::io::AsyncReadExt;
+    crate::diagnostics::command_start(&command, step);
     let mut command = tokio::process::Command::from(command);
     command.stdin(Stdio::null()).stdout(Stdio::piped())
         .stderr(Stdio::piped()).kill_on_drop(true);
     // On Unix, stop the entire npm group on timeout, including native builds.
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.spawn().map_err(|_| "无法启动 npm 安装进程")?;
+    let mut child = command.spawn().map_err(|e| { crate::diagnostics::io_error("npm spawn", &e); "无法启动 npm 安装进程" })?;
     #[cfg(unix)]
     let process_group = child.id();
     let mut stdout = child.stdout.take().ok_or("无法读取 npm 标准输出")?;
     let mut stderr = child.stderr.take().ok_or("无法读取 npm 错误输出")?;
     let output_reporter = reporter.clone();
     let error_reporter = reporter.clone();
+    let out_trace = crate::diagnostics::current();
+    let err_trace = out_trace.clone();
     let mut read_stdout = tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
         while let Ok(n) = stdout.read(&mut buffer).await {
             if n == 0 { break; }
             output_reporter.observe(&buffer[..n]);
+            if let Some(trace)=&out_trace { trace.output("stdout", &buffer[..n]); }
         }
     });
     let mut read_stderr = tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
+        let mut tail = Vec::new();
         while let Ok(n) = stderr.read(&mut buffer).await {
             if n == 0 { break; }
             error_reporter.observe(&buffer[..n]);
+            if let Some(trace)=&err_trace { trace.output("stderr", &buffer[..n]); }
+            // Retain a bounded suffix for npm error codes split across reads.
+            tail.extend_from_slice(&buffer[..n]);
+            error_reporter.observe_npm_error(&tail);
+            if tail.len() > 128 {
+                tail.drain(..tail.len() - 128);
+            }
         }
     });
     let result = tokio::time::timeout(timeout, async {
@@ -857,9 +933,14 @@ async fn run_install(
     // operation or write to a later operation's progress snapshot.
     read_stdout.abort();
     read_stderr.abort();
+    if let Ok(Ok(status)) = &result {
+        crate::diagnostics::note("command-exit", format!("step={step}; success={}; exitCode={}",status.success(),status.code().map(|c|c.to_string()).unwrap_or_else(||"-".into())));
+    } else if result.is_err() { crate::diagnostics::note("command-timeout",format!("step={step}")); }
     match result {
         Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")),
+        Ok(Ok(status)) => Err(npm_install_failure(
+            status, reporter.snapshot().and_then(|p| p.npm_error_code),
+        )),
         Ok(Err(_)) => Err("无法确认 npm 安装结果，请重试。".into()),
         Err(_) => {
             #[cfg(unix)]
@@ -875,6 +956,7 @@ async fn run_install(
 
 async fn download(mut response:reqwest::Response, release: &Release, file: &mut fs::File, reporter: &InstallReporter) -> Result<(), String> {
 
+    crate::diagnostics::http_response("enterprise-package", &response);
     let total = response.content_length();
     reporter.download(0, total);
     let mut hash = Sha256::new();
@@ -882,7 +964,7 @@ async fn download(mut response:reqwest::Response, release: &Release, file: &mut 
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "CloudCLI 下载中断，请重试")?
+        .map_err(|e| { crate::diagnostics::http_error("enterprise-package", &e); "CloudCLI 下载中断，请重试" })?
     {
         size += chunk.len();
         if size > 256 * 1024 * 1024 {
@@ -894,6 +976,7 @@ async fn download(mut response:reqwest::Response, release: &Release, file: &mut 
             .map_err(|e| format!("保存安装包失败：{e}"))?;
     }
     reporter.phase("checksum");
+    crate::diagnostics::note("download-complete", format!("component=cloudcli; bytes={size}"));
     if size == 0
         || {
             hash.finalize()
@@ -1063,7 +1146,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         .arg(archive.path())
         .current_dir(stage.path());
     reporter.phase("dependencies");
-    run_install(npm, Duration::from_secs(600), reporter).await?;
+    run_install(npm, Duration::from_secs(600), reporter, "安装 CloudCLI npm 依赖").await?;
     reporter.phase("verifying");
     let entry = verify_package(stage.path(), &release.version)?;
     let probe_home = tempfile::tempdir_in(root).map_err(crate::error)?;
@@ -1118,11 +1201,14 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn registry_fetch_is_cache_first_with_bounded_retries() {
+    fn registry_fetch_revalidates_metadata_with_bounded_retries() {
         let mut npm = super::Command::new("npm");
         super::configure_registry_fetch(&mut npm);
         let args: Vec<_> = npm.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert!(args.contains(&"--prefer-offline"));
+        assert!(args.contains(&"--prefer-online"));
+        assert!(args.contains(&"--prefer-offline=false"));
+        assert!(args.contains(&"--offline=false"));
+        assert!(!args.contains(&"--prefer-offline"));
         assert!(!args.contains(&"--offline"));
         assert!(args.contains(&"--fetch-timeout=60000"));
         assert!(args.contains(&"--fetch-retries=2"));
@@ -1144,12 +1230,26 @@ mod tests {
             reporter.observe(b"npm http fetch https://private:secret@registry/");
             reporter.observe(b"npm info run private-script with secret token");
         }
+        reporter.observe_npm_error(b"npm error code ETARGET\nnpm error https://private:secret@registry/");
+        reporter.observe_npm_error(b"npm error code secret-token");
         reporter.phase("failed");
         let p = reporter.snapshot().unwrap();
+        assert_eq!(p.npm_error_code, Some("ETARGET"));
         assert!(!p.running);
         assert_eq!(p.phase, "failed");
         assert!(p.activity.len() <= 40);
         assert!(!serde_json::to_string(&p).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn npm_error_code_is_allowlisted_and_etarget_has_actionable_message() {
+        assert_eq!(super::npm_error_code(b"npm ERR! code ETARGET\r\n"), Some("ETARGET"));
+        assert_eq!(super::npm_error_code(b"npm error code E403\n"), Some("E403"));
+        assert_eq!(super::npm_error_code(b"npm error code private-secret\n"), None);
+        assert_eq!(super::npm_error_code(b"npm error code ETARGET secret\n"), None);
+        let message = super::npm_install_failure("exit code: 1", Some("ETARGET"));
+        assert!(message.contains("ETARGET"));
+        assert!(message.contains("依赖版本"));
     }
 
     use super::*;

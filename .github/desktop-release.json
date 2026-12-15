@@ -1,8 +1,8 @@
 {
-  "version": "1.2.20",
+  "version": "1.2.21",
   "channel": "stable",
-  "source": "03c38a8cf6d7a4d0e1ba10f42d7bcbce2ce3a24d",
-  "macRun": "49515315723",
-  "windowsRun": "49515315654",
-  "releaseNotes": "macOS 默认使用独立 Chromium 打开 ChatGPT，原 WebView 收至高级兼容设置；保留登录资料、Harness Chromium Runtime 复用及原生窗口启动。新增近似 CPU、RSS 和进程监控、可配置内存预警、兼容登录/均衡/节约/性能软资源模式、切换工作区隐藏、正常退出、安全缓存清理及可选定期清理。Windows 保留原 WebView。本版不包含 CEF 内嵌或 CPU/内存硬配额；后续优先完善 Browser Supervisor。正式发行后自动清理旧版，仅保留最近三个稳定版本。"
+  "source": "bf61b029096e06d8bffd2bb33877b8a912d00d72",
+  "macRun": "49523840680",
+  "windowsRun": "49523840655",
+  "releaseNotes": "新增本机环境初始化和修复的持久化诊断日志：异常项可直接查看、复制或导出单项 ZIP，支持一键查看与导出全部日志，首次安装向导失败同样提供入口；记录 Node/npm、Git/Git Bash、CloudCLI、Claude Code、Codex、企业授权及 Harness 转交的安全诊断信息，包含网络请求分类、安装阶段与退出码。日志默认保留最近 7 天，每日上限 2 MiB，无须 Node/npm、Git 或 CloudCLI 即可导出。仅保存白名单结构化信息，避免导出密码、Token、签名 URL 或原始敏感输出，不自动上传；Harness 内部诊断仍由 CloudCLI 管理。正式发行延续最近三个稳定版本保留策略。"
 }
