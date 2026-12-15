@@ -79,3 +79,45 @@ test('workbench delivery uses the employee session, never a second interactive l
   assert.ok(!shell.includes("invoke('distribution_account',{action:'start'})"));
   assert.ok(!shell.includes("invoke('distribution_account',{action:'poll'})"));
 });
+
+test('explicit check repairs failed or missing dependencies and verifies again without repeating healthy installs',async()=>{
+  const src=read('apps/desktop/ui/main.js');
+  const block=src.slice(src.indexOf('async function checkEnvironment(ids='),src.indexOf('async function repairEnvironment(ids,'));
+  const ids=['auth','node','git','cloudcli','claude','codex','harness'];
+  const state=new Map(), actual=new Map(ids.map(id=>[id,'ok']));
+  actual.set('auth','manual');actual.set('node','missing');actual.set('git','error');
+  actual.set('cloudcli','missing');actual.set('claude','missing');actual.set('harness','manual');
+  const calls=[];
+  let failGit=false;
+  const ctx={
+    environmentItems:ids.map(id=>[id,id]),environmentState:state,environmentBusy:false,environmentStarted:false,
+    busy:false,preparing:false,installRequested:false,installSnapshot:null,renderEnvironment(){},renderOnboarding(){},
+    async probeEnvironment(id){calls.push('probe:'+id);state.set(id,{status:actual.get(id)});},
+    setEnvironment(id,status,detail){state.set(id,{status,detail});},
+    async recordEnvironment(id,action,status){calls.push(action+':'+id+':'+status);},
+    deliveryRow:()=>null,
+    async invoke(cmd,args){
+      calls.push(cmd);
+      if(cmd==='repair_local_git'){if(failGit)throw Error('network unavailable');actual.set('git','ok');}
+      if(cmd==='repair_node_runtime')actual.set('node','ok');
+      if(cmd==='local_agent')actual.set(args.agent,'ok');
+    }
+  };
+  const run=vm.runInNewContext(block+';checkEnvironment',ctx);
+  await run(undefined,false);
+  assert.equal(state.get('git').status,'error');
+  assert.equal(calls.includes('repair_local_git'),false);
+  await run(undefined,true);
+  assert.equal(state.get('git').status,'ok');assert.equal(state.get('node').status,'ok');
+  assert.equal(state.get('claude').status,'ok');assert.equal(state.get('cloudcli').status,'missing');
+  assert.equal(calls.filter(x=>x==='repair_local_git').length,1);
+  await run(undefined,true);
+  assert.equal(calls.filter(x=>x==='repair_local_git').length,1);
+  actual.set('git','error');actual.set('claude','missing');failGit=true;
+  const begin=calls.length;
+  await run(undefined,true);
+  assert.equal(state.get('git').status,'error');assert.match(state.get('git').detail,/network unavailable/);
+  assert.equal(state.get('claude').status,'ok');
+  assert.ok(calls.slice(begin).includes('probe:harness'));
+  assert.equal(ctx.environmentBusy,false);
+});
