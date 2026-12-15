@@ -154,7 +154,7 @@ function releaseDetails(prefix,info){
     ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
   $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
 }
-const installLabels={checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 网络请求失败，正在重试',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
+const installLabels={legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
 function notice(msg,err=false){$('notice').textContent=String(msg||'');$('notice').dataset.error=String(err);}
@@ -978,17 +978,32 @@ function renderInstallProgress(p){
   const end=p.running?Date.now():p.updatedAt;
   $('install-elapsed').textContent=Math.max(0,Math.floor((end-p.startedAt)/1000))+' 秒';
   const bar=$('install-bar');
-  if(['downloading','runtime'].includes(p.phase) && p.totalBytes>0){
+  const transfer=['downloading','runtime'].includes(p.phase) || (p.phase==='dependencies' && p.seedStatus==='seedChecking');
+  if(transfer && p.totalBytes>0){
     bar.value=Math.min(100,100*p.receivedBytes/p.totalBytes);
   }else if(p.phase==='complete'){bar.value=100;}
   else if(!p.running){bar.value=0;}
   else{bar.removeAttribute('value');}
   const quiet=Math.max(0,Math.floor((Date.now()-p.updatedAt)/1000));
-  $('install-detail').textContent=['downloading','runtime'].includes(p.phase)
+  const seconds=(end-p.downloadStart)/1000;
+  const speed=seconds>=1&&p.receivedBytes?' · 平均 '+(p.receivedBytes/1048576/seconds).toFixed(2)+' MiB/s':'';
+  const last=p.activity?.at(-1);
+  const activity=(e)=>(installLabels[e.kind]||'安装进程活动')+(e.package?' · '+e.package:'');
+  const info=[];
+  if(p.phase==='dependencies'){
+    if(p.installMode)info.push(installLabels[p.installMode]);
+    if(p.seedStatus)info.push(p.seedMatches?'公共缓存匹配 '+p.seedMatches+' 项':installLabels[p.seedStatus]);
+    if(p.installMode)info.push('npm 获取记录 '+(p.npmFetches||0)+' 次，缓存命中 '+(p.npmHits||0)+' 次，请求尝试失败 '+(p.npmFailures||0)+' 次');
+    if(last&&last.kind!==p.seedStatus&&last.kind!==p.installMode)info.push('最近活动 '+activity(last));
+    if(p.dependencyStart)info.push('依赖阶段已用 '+Math.max(0,Math.floor((end-p.dependencyStart)/1000))+' 秒 / 600 秒');
+  }
+  if(transfer&&p.receivedBytes)info.push((p.receivedBytes/1048576).toFixed(1)+' MiB'+(p.totalBytes?' / '+(p.totalBytes/1048576).toFixed(1)+' MiB':'')+speed);
+  if(p.running&&(transfer||p.phase==='dependencies'))info.push(quiet>=30?'已 '+quiet+' 秒无新活动，仍在等待当前步骤':'上次活动距今 '+quiet+' 秒');
+  $('install-detail').textContent=info.length?info.join(' · '):['downloading','runtime'].includes(p.phase)
     ? (p.receivedBytes/1048576).toFixed(1)+' MB'+(p.totalBytes?' / '+(p.totalBytes/1048576).toFixed(1)+' MB':'')
     : p.running?(quiet>=30?'最近 '+quiet+' 秒暂无新活动；仍在等待安装进程。':'正在执行当前阶段，依赖安装无法预估总量。')
       : p.phase==='failed'?'安装未通过，保留上一次已激活版本；请检查下方活动和错误提示。':'已通过版本与服务检查。';
-  $('install-log').textContent=(p.activity||[]).map(e=>new Date(e.at).toLocaleTimeString()+'  '+(installLabels[e.kind]||'安装进程活动')).join('\n');
+  $('install-log').textContent=(p.activity||[]).map(e=>new Date(e.at).toLocaleTimeString()+'  '+activity(e)).join('\n');
   $('install-progress').dataset.failed=String(p.phase==='failed');
   showCloudcli();
 }
