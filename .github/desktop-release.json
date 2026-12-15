@@ -1,8 +1,8 @@
 {
-  "version": "1.2.19",
+  "version": "1.2.20",
   "channel": "stable",
-  "source": "1e4a29f76716d373ed87fdcd8689bdb85c6bbee6",
-  "macRun": "49498445909",
-  "windowsRun": "49498445837",
-  "releaseNotes": "新增 macOS ChatGPT Chromium（实验）独立窗口，复用 Harness 已安装的完整 Chromium，保留独立持久登录资料及原系统 WebView 备用入口；使用 NSWorkspace 原生启动，修复用户实机遇到的窗口闪退问题。本版不包含 CEF 内嵌运行时、不增加浏览器内核打包依赖。Windows 保留原 WebView。正式发行后自动保留最近三个稳定版本。"
+  "source": "03c38a8cf6d7a4d0e1ba10f42d7bcbce2ce3a24d",
+  "macRun": "49515315723",
+  "windowsRun": "49515315654",
+  "releaseNotes": "macOS 默认使用独立 Chromium 打开 ChatGPT，原 WebView 收至高级兼容设置；保留登录资料、Harness Chromium Runtime 复用及原生窗口启动。新增近似 CPU、RSS 和进程监控、可配置内存预警、兼容登录/均衡/节约/性能软资源模式、切换工作区隐藏、正常退出、安全缓存清理及可选定期清理。Windows 保留原 WebView。本版不包含 CEF 内嵌或 CPU/内存硬配额；后续优先完善 Browser Supervisor。正式发行后自动清理旧版，仅保留最近三个稳定版本。"
 }
