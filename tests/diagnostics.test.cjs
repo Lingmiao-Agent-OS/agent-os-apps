@@ -23,10 +23,15 @@ test('first-run diagnostics expose scoped and all exports without a remote IPC s
 });
 test('native network root cause and process exit are observed before generic error mapping',()=>{
   const release=read('apps/desktop/src-tauri/src/release.rs'), agents=read('apps/desktop/src-tauri/src/agents.rs'), distribution=read('apps/desktop/src-tauri/src/distribution.rs');
-  for(const host of ['github.com','nodejs.org'])assert.ok(release.includes('http_error("'+host+'"'));
+  for(const host of ['github.com','nodejs.org','cloud-cli.oss-cn-beijing.aliyuncs.com'])assert.ok(release.includes(host));
+  assert.match(release,/http_error\(source, &e\)/);
+  assert.match(release,/download-fallback/);
+  assert.match(release,/actual == expected/);
+  assert.match(release,/fs::remove_file\(archive\)/);
   assert.match(release,/process_result\(step, &result\)/);
-  assert.match(release,/download_progress\("node", size, total, started\)/);
-  assert.match(release,/download_progress\("git", size, total, started\)/);
+  assert.match(release,/download_progress\(component, size, total, started\)/);
+  assert.match(release,/fetch_pinned_dependency\("node"/);
+  assert.match(release,/fetch_pinned_dependency\("git"/);
   assert.match(release,/command-running/);
   assert.match(release,/read_timeout\(Duration::from_secs\(90\)\)/);
   assert.match(release,/trace\.output\("stderr", &buffer/);

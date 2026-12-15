@@ -493,6 +493,96 @@ async fn installation_runtime_from(
 }
 
 
+// Only exact, pinned upstream bytes may be executed. The anonymous mirror is
+// a fixed public dependency prefix, not the enterprise product delivery API.
+const DEPENDENCY_MIRROR: &str = "https://cloud-cli.oss-cn-beijing.aliyuncs.com/dependencies";
+const DEPENDENCY_MIRROR_HOST: &str = "cloud-cli.oss-cn-beijing.aliyuncs.com";
+const DEPENDENCY_LIMIT: u64 = 128 * 1024 * 1024;
+
+async fn fetch_dependency_attempt(
+    component: &str, source: &'static str, url: &str, asset: &str,
+    expected: &str, archive: &Path, reporter: Option<&InstallReporter>,
+    mirror: bool,
+) -> Result<(), String> {
+    // Do not follow redirects from OSS or nodejs.org; GitHub assets use a
+    // strictly bounded HTTPS redirect allowlist. No auth or signed URLs.
+    let redirects = if !mirror && source == "github.com" {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() < 5 && attempt.url().scheme() == "https"
+                && matches!(attempt.url().host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")) {
+                attempt.follow()
+            } else { attempt.error("untrusted Git download redirect") }
+        })
+    } else { reqwest::redirect::Policy::none() };
+    let client = reqwest::Client::builder().redirect(redirects)
+        .connect_timeout(Duration::from_secs(if mirror {10} else {20}))
+        .read_timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(if mirror {600} else {900})).build().map_err(crate::error)?;
+    crate::diagnostics::note("http-start", format!("source={source}; operation=dependency-download; asset={asset}"));
+    if let Some(reporter) = reporter { reporter.download(0, None); }
+    let response = client.get(url).send().await.map_err(|e| {
+        crate::diagnostics::http_error(source, &e); format!("{component} 下载源连接失败")
+    })?;
+    crate::diagnostics::http_response(source, &response);
+    let mut response = response.error_for_status().map_err(|e| {
+        crate::diagnostics::http_error(source, &e); format!("{component} 下载源返回错误")
+    })?;
+    if response.status() != reqwest::StatusCode::OK { return Err("依赖下载响应状态不受支持".into()); }
+    let total = response.content_length();
+    if total.is_some_and(|n| n == 0 || n > DEPENDENCY_LIMIT) { return Err("依赖安装包大小异常".into()); }
+    // Each attempt truncates the previous partial archive. No mixing sources.
+    let mut file = fs::File::create(archive).map_err(crate::error)?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let started = Instant::now();
+    let mut last_progress = started;
+    download_progress(component, 0, total, started);
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        crate::diagnostics::http_error(source, &e);
+        download_progress(component, size, total, started);
+        if e.is_timeout() { format!("{component} 下载超时，已接收 {size} 字节") }
+        else { format!("{component} 下载中断，已接收 {size} 字节") }
+    })? {
+        size += chunk.len() as u64;
+        if size > DEPENDENCY_LIMIT { return Err("依赖安装包超过大小上限".into()); }
+        hash.update(&chunk);
+        file.write_all(&chunk).map_err(crate::error)?;
+        if let Some(reporter) = reporter { reporter.download(size, total); }
+        if last_progress.elapsed() >= Duration::from_secs(2) {
+            download_progress(component, size, total, started);
+            last_progress = Instant::now();
+        }
+    }
+    download_progress(component, size, total, started);
+    file.sync_all().map_err(crate::error)?;
+    drop(file);
+    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let valid = size > 0 && total.map_or(true, |n| n == size) && actual == expected;
+    crate::diagnostics::note("checksum", format!("component={component}; source={source}; bytes={size}; valid={valid}"));
+    if !valid { return Err("依赖安装包 SHA-256 或长度校验失败，未执行安装".into()); }
+    Ok(())
+}
+
+async fn fetch_pinned_dependency(
+    component: &str, relative: &str, official_source: &'static str,
+    official_url: &str, asset: &str, expected: &str, archive: &Path,
+    reporter: Option<&InstallReporter>,
+) -> Result<(), String> {
+    crate::diagnostics::network_context();
+    let mirror_url = format!("{DEPENDENCY_MIRROR}/{relative}");
+    match fetch_dependency_attempt(component, DEPENDENCY_MIRROR_HOST, &mirror_url, asset, expected, archive, reporter, true).await {
+        Ok(()) => return Ok(()),
+        Err(_) => {
+            // Do not log untrusted response bodies or URLs. A digest mismatch
+            // never authorizes execution; discard the partial/bad mirror bytes.
+            crate::diagnostics::note("download-fallback", format!("component={component}; from={DEPENDENCY_MIRROR_HOST}; to={official_source}"));
+            if archive.exists() { fs::remove_file(archive).map_err(crate::error)?; }
+        }
+    }
+    fetch_dependency_attempt(component, official_source, official_url, asset, expected, archive, reporter, false).await
+        .map_err(|error| format!("灵妙镜像及官方源下载均未成功：{error}"))
+}
+
 // Pinned release and hashes from the official 2026-12-09 Node.js 22 LTS release:
 // https://nodejs.org/en/blog/release/v22.24.0
 // Updating this allowlist requires code review. No remote manifest may override it.
@@ -563,48 +653,9 @@ pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReport
         reporter.phase("runtime");
         reporter.download(0, None);
     }
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(90)).timeout(Duration::from_secs(900))
-        .build().map_err(crate::error)?;
-    crate::diagnostics::network_context();
-    crate::diagnostics::note("http-start", format!("source=nodejs.org; operation=runtime-download; asset={file_name}"));
-    let response = client.get(url).send().await
-        .map_err(|e| { crate::diagnostics::http_error("nodejs.org", &e); "无法连接 Node.js 官方下载源，请检查网络后重试" })?;
-    crate::diagnostics::http_response("nodejs.org", &response);
-    let mut response = response.error_for_status().map_err(|e| { crate::diagnostics::http_error("nodejs.org", &e); "Node.js 官方下载源返回错误，请重试" })?;
-    const LIMIT: u64 = 128 * 1024 * 1024;
-    let total = response.content_length();
-    if total.is_some_and(|n| n == 0 || n > LIMIT) { return Err("Node.js 安装包大小异常".into()); }
-    let mut file = fs::File::create(&archive).map_err(crate::error)?;
-    let mut hash = Sha256::new();
-    let mut size = 0u64;
-    let started = Instant::now();
-    let mut last_progress = started;
-    download_progress("node", 0, total, started);
-    while let Some(chunk) = response.chunk().await.map_err(|e| {
-        crate::diagnostics::http_error("nodejs.org", &e);
-        download_progress("node", size, total, started);
-        if e.is_timeout() { format!("Node.js 下载超时，已接收 {size} 字节；请核对网络或代理后重试") }
-        else { format!("Node.js 下载中断，已接收 {size} 字节；请重试") }
-    })? {
-        size += chunk.len() as u64;
-        if size > LIMIT { return Err("Node.js 安装包超过大小上限".into()); }
-        hash.update(&chunk);
-        file.write_all(&chunk).map_err(crate::error)?;
-        if let Some(reporter) = reporter { reporter.download(size, total); }
-        if last_progress.elapsed() >= Duration::from_secs(2) {
-            download_progress("node", size, total, started); last_progress = Instant::now();
-        }
-    }
-    download_progress("node", size, total, started);
-    file.sync_all().map_err(crate::error)?;
-    drop(file);
+    fetch_pinned_dependency("node", &format!("node/{RUNTIME_VERSION}/{file_name}"), "nodejs.org",
+        &url, &file_name, expected, &archive, reporter).await?;
     if let Some(reporter) = reporter { reporter.phase("runtime-verifying"); }
-    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    crate::diagnostics::note("checksum", format!("component=node; bytes={size}; valid={}",size>0&&actual==expected));
-    if size == 0 || actual != expected {
-        return Err("Node.js 安装包 SHA-256 校验失败，未执行安装，请重试。".into());
-    }
     let mut extract = Command::new(tar);
     extract.arg("-xf").arg(&archive).arg("-C").arg(stage.path());
     #[cfg(windows)]
@@ -722,43 +773,10 @@ pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, 
     let stage = tempfile::Builder::new().prefix(".stage-").tempdir_in(&root).map_err(crate::error)?;
     let archive = stage.path().join(asset);
     let target = stage.path().join("git");
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() < 5 && attempt.url().scheme() == "https"
-            && matches!(attempt.url().host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")) {
-            attempt.follow()
-        } else { attempt.error("untrusted Git download redirect") }
-    })).connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(90)).timeout(Duration::from_secs(900)).build().map_err(crate::error)?;
-    crate::diagnostics::network_context();
-    crate::diagnostics::note("http-start", format!("source=github.com; operation=git-download; asset={asset}"));
-    let response = client.get(format!("https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/{asset}")).send().await
-        .map_err(|e| { crate::diagnostics::http_error("github.com", &e); "无法连接 Git 官方下载源，请检查网络后重试" })?;
-    crate::diagnostics::http_response("github.com", &response);
-    let mut response = response.error_for_status().map_err(|e| { crate::diagnostics::http_error("github.com", &e); "Git 官方下载源返回错误" })?;
-    const LIMIT:u64=128*1024*1024;
-    let total=response.content_length();
-    if total.is_some_and(|n| n==0||n>LIMIT) { return Err("Git 安装包大小异常".into()); }
-    let mut file=fs::File::create(&archive).map_err(crate::error)?;
-    let mut hash=Sha256::new(); let mut size=0u64;
-    let started=Instant::now(); let mut last_progress=started;
-    download_progress("git", 0, total, started);
-    while let Some(chunk)=response.chunk().await.map_err(|e| {
-        crate::diagnostics::http_error("github.com", &e);
-        download_progress("git", size, total, started);
-        if e.is_timeout() { format!("Git 下载超时，已接收 {size} 字节；请核对网络或代理后重试") }
-        else { format!("Git 下载中断，已接收 {size} 字节；请重试") }
-    })? {
-        size+=chunk.len() as u64;
-        if size>LIMIT { return Err("Git 安装包超过大小上限".into()); }
-        hash.update(&chunk); file.write_all(&chunk).map_err(crate::error)?;
-        if last_progress.elapsed() >= Duration::from_secs(2) {
-            download_progress("git", size, total, started); last_progress=Instant::now();
-        }
-    }
-    download_progress("git", size, total, started);
-    file.sync_all().map_err(crate::error)?; drop(file);
-    let actual:String=hash.finalize().iter().map(|b|format!("{b:02x}")).collect();
-    crate::diagnostics::note("checksum", format!("component=git; bytes={size}; valid={}",size>0&&actual==expected));
-    if size==0 || actual!=expected { return Err("Git 安装包 SHA-256 校验失败，未执行安装".into()); }
+    const GIT_RELEASE: &str = "v2.56.1.windows.2";
+    fetch_pinned_dependency("git", &format!("git/{GIT_RELEASE}/{asset}"), "github.com",
+        &format!("https://github.com/git-for-windows/git/releases/download/{GIT_RELEASE}/{asset}"),
+        asset, expected, &archive, None).await?;
     // The official portable SFX unpacks into a private staging directory.
     let mut extract=Command::new(&archive);
     extract.arg("-y").arg(format!("-o{}",target.display()));
