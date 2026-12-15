@@ -321,3 +321,16 @@ h2 { font-size: 15px; line-height: 1.45; }
 .chromium-advanced summary { cursor:pointer; font-weight:550; font-size:13px; }
 .chromium-actions { flex-wrap:wrap; }
 @media(max-width:720px) { .chromium-controls { grid-template-columns:1fr; } .chromium-metrics { gap:6px; } .chromium-metrics>div { padding:9px; } .chromium-metrics strong { font-size:17px; } }
+
+
+/* Installation diagnostics retain the compact environment row layout. */
+.environment-actions { flex-wrap:wrap; }
+.environment-actions-spacer { flex:1; }
+.environment-diagnostic-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.environment-diagnostic-actions button { padding:4px 8px; font-size:12px; }
+#diagnostics-dialog { width:min(760px,calc(100% - 28px)); max-height:calc(100% - 28px); margin:auto; padding:20px; overflow:auto; color:var(--text); border:1px solid var(--line); border-radius:12px; background:var(--bg); box-shadow:0 20px 55px #02061740; }
+#diagnostics-dialog::backdrop { background:#02061780; }
+#diagnostics-dialog .actions { flex-wrap:wrap; }
+#diagnostics-content { display:block; width:100%; min-height:140px; max-height:42vh; margin-top:8px; padding:10px; resize:vertical; border:1px solid var(--line); border-radius:8px; background:var(--subtle); color:var(--text); font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+#diagnostics-feedback,#environment-diagnostics-result,#onboard-diagnostics-result { overflow-wrap:anywhere; }
+#diagnostics-feedback[data-error=true],#environment-diagnostics-result[data-error=true],#onboard-diagnostics-result[data-error=true] { color:var(--danger); }

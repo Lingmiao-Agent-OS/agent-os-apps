@@ -324,6 +324,7 @@ pub(crate) struct Session {
     selected_tenant: Option<String>,
 }
 fn accepted(response: Response) -> Result<Response, String> {
+    crate::diagnostics::http_response("enterprise-distribution", &response);
     match response.status().as_u16() {
         200 => Ok(response),
         401 => Err("当前企业登录无法通过发行授权核验，请刷新授权；若持续失败请联系管理员检查 IAM 配置。".into()),
@@ -343,13 +344,15 @@ impl Session {
             .timeout(Duration::from_secs(180))
             .build()
             .map_err(|_| CONFIG)?;
+        crate::diagnostics::network_context();
+        crate::diagnostics::note("http-start","source=enterprise-challenge");
         let challenge = client
             .post(format!("{origin}{BASE}/challenge"))
             .bearer_auth(token)
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .map_err(|_| "暂时无法验证授权，已安装的工作台仍可使用。")?;
+            .map_err(|e| { crate::diagnostics::http_error("enterprise-challenge", &e); "暂时无法验证授权，已安装的工作台仍可使用。" })?;
         let challenge: Value = catalog::json(accepted(challenge)?).await?;
         let nonce = challenge["nonce"]
             .as_str()
@@ -371,7 +374,7 @@ impl Session {
             req.body(body)
                 .send()
                 .await
-                .map_err(|_| "无法连接工作台发行服务")?,
+                .map_err(|e| { crate::diagnostics::http_error("enterprise-distribution", &e); "无法连接工作台发行服务" })?,
         )
     }
 
@@ -444,7 +447,8 @@ impl Session {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(180))
                 .build().map_err(|_| CONFIG)?
-                .get(url).send().await.map_err(|_| "下载失败，请重新检查更新。")?;
+                .get(url).send().await.map_err(|e| { crate::diagnostics::http_error("enterprise-package", &e); "下载失败，请重新检查更新。" })?;
+            crate::diagnostics::http_response("enterprise-package", &reply);
             if reply.status().as_u16() != 200 { return Err(INVALID.into()); }
             reply
         } else { response };
@@ -477,22 +481,25 @@ pub(crate) async fn distribution_account(
     if !matches!(action.as_str(), "me" | "activate") {
         return Err("工作台授权使用连接管理中的企业账号。".into());
     }
-    let state = app.state::<crate::Host>();
-    let mut employee = state.catalog.lock().await;
-    let token = employee_access(&mut employee).await?;
-    let mut s = state.delivery.lock().await;
-    s.selected = None;
-    match action.as_str() {
-        "me" => catalog::json(s.signed(token, Method::GET, &format!("{BASE}/me"), vec![]).await?).await,
-        "activate" => {
-            let body = json!({"tenant":tenant.ok_or(INVALID)?,"serial":serial.ok_or(INVALID)?,"label":label.ok_or(INVALID)?});
-            catalog::json(
-                s.signed(token, Method::POST, &format!("{BASE}/activations"), body.to_string().into_bytes())
-                .await?,
-            ).await
+    let verb = if action == "me" {"check"} else {"activate"};
+    crate::diagnostics::operation(crate::diagnostic_root(&app).ok(), "auth", verb, async {
+        let state = app.state::<crate::Host>();
+        let mut employee = state.catalog.lock().await;
+        let token = employee_access(&mut employee).await?;
+        let mut s = state.delivery.lock().await;
+        s.selected = None;
+        match action.as_str() {
+            "me" => catalog::json(s.signed(token, Method::GET, &format!("{BASE}/me"), vec![]).await?).await,
+            "activate" => {
+                let body = json!({"tenant":tenant.ok_or(INVALID)?,"serial":serial.ok_or(INVALID)?,"label":label.ok_or(INVALID)?});
+                catalog::json(
+                    s.signed(token, Method::POST, &format!("{BASE}/activations"), body.to_string().into_bytes())
+                    .await?,
+                ).await
+            }
+            _ => Err(INVALID.into()),
         }
-        _ => Err(INVALID.into()),
-    }
+    }).await
 }
 
 #[cfg(test)]

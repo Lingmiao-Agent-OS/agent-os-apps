@@ -6,6 +6,7 @@ mod connection;
 mod catalog;
 mod distribution;
 mod release;
+mod diagnostics;
 mod app_update;
 mod chromium_poc;
 use connection::{normalize, probe, is_loopback, Health};
@@ -74,7 +75,33 @@ fn trusted(view: &Webview) -> Result<(), String> {
     if view.label() != SHELL { return Err("宿主操作仅允许本地控制页面".into()); }
     Ok(())
 }
-fn error(e: impl std::fmt::Display) -> String { e.to_string() }
+fn error(e: impl std::fmt::Display) -> String {
+    let message = e.to_string();
+    diagnostics::note("error", diagnostics::classify(&message));
+    message
+}
+fn diagnostic_root(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_local_data_dir().map_err(error)?.join("diagnostics-v1"))
+}
+#[tauri::command]
+async fn diagnostic_mark(webview: Webview, app: AppHandle, component: String, action: String, status: String) -> Result<(), String> {
+    trusted(&webview)?;
+    let root=diagnostic_root(&app)?;
+    tokio::task::spawn_blocking(move || diagnostics::mark(&root, &component, &action, &status)).await.map_err(error)?
+}
+#[tauri::command]
+async fn diagnostic_read(webview: Webview, app: AppHandle, component: Option<String>) -> Result<diagnostics::Report, String> {
+    trusted(&webview)?;
+    let root=diagnostic_root(&app)?;
+    tokio::task::spawn_blocking(move || diagnostics::read(&root, component.as_deref())).await.map_err(error)?
+}
+#[tauri::command]
+async fn diagnostic_export(webview: Webview, app: AppHandle, component: Option<String>) -> Result<String, String> {
+    trusted(&webview)?;
+    let downloads = app.path().download_dir().map_err(error)?;
+    let root=diagnostic_root(&app)?;
+    tokio::task::spawn_blocking(move || diagnostics::export(&root, &downloads, component.as_deref())).await.map_err(error)?
+}
 fn dimensions(window: &Window) -> tauri::Result<LogicalSize<f64>> {
     Ok(window.inner_size()?.to_logical::<f64>(window.scale_factor()?))
 }
@@ -765,26 +792,32 @@ struct CloudcliStatus {
 }
 
 #[tauri::command]
-async fn cloudcli_status(webview: Webview, app: AppHandle) -> Result<CloudcliStatus, String> {
+async fn cloudcli_status(webview: Webview, app: AppHandle, diagnostic_component: Option<String>) -> Result<CloudcliStatus, String> {
     trusted(&webview)?;
-    let home = app.path().home_dir().map_err(error)?;
-    let installed = release::installed(&install_root(&app)?)?;
-    let external = if installed.is_none() { external_launcher(&home).await.ok().flatten() } else { None };
-    let external_detected = external.is_some();
-    let external_version = match external {
-        Some(command) => release::external_version(command).await,
-        None => None,
-    };
-    let runtime = release::runtime_status(&home).await;
-    let running = discover_impl(&app).await;
-    Ok(CloudcliStatus {
-        external_detected,
-        external_version,
-        launcher_override: std::env::var_os("CLOUDCLI_BIN").is_some(),
-        installed_version: installed.map(|active| active.version),
-        running,
-        runtime,
-    })
+    let selected = diagnostic_component.as_deref().filter(|x|matches!(*x,"node"|"cloudcli")).and_then(|x|diagnostics::component(x).ok());
+    let root = selected.and_then(|_|diagnostic_root(&app).ok());
+    diagnostics::operation(root, selected.unwrap_or("cloudcli"), "check", async {
+        let home = app.path().home_dir().map_err(error)?;
+        let installed = release::installed(&install_root(&app)?)?;
+        let external = if installed.is_none() { external_launcher(&home).await.ok().flatten() } else { None };
+        let external_detected = external.is_some();
+        let external_version = match external {
+            Some(command) => release::external_version(command).await,
+            None => None,
+        };
+        let runtime = release::runtime_status(&home).await;
+        let running = discover_impl(&app).await;
+        diagnostics::note("runtime-status", if runtime.has_problem() {"unavailable"} else {"ready"});
+        diagnostics::note("cloudcli-health", if running.is_some() {"ready"} else {"not-running"});
+        Ok(CloudcliStatus {
+            external_detected,
+            external_version,
+            launcher_override: std::env::var_os("CLOUDCLI_BIN").is_some(),
+            installed_version: installed.map(|active| active.version),
+            running,
+            runtime,
+        })
+    }).await
 }
 
 // CNB_LINK_POLICY_BEGIN
@@ -1030,72 +1063,86 @@ async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
 #[tauri::command]
 async fn check_local_git(webview: Webview, app: AppHandle) -> Result<String, String> {
     trusted(&webview)?;
-    release::check_git(&app.path().home_dir().map_err(error)?).await
+    diagnostics::operation(diagnostic_root(&app).ok(), "git", "check", async {
+        release::check_git(&app.path().home_dir().map_err(error)?).await
+    }).await
 }
 
 #[tauri::command]
 async fn repair_local_git(webview: Webview, app: AppHandle, reinstall: bool) -> Result<String, String> {
     trusted(&webview)?;
-    release::prepare_git(&app.path().home_dir().map_err(error)?, reinstall).await
+    diagnostics::operation(diagnostic_root(&app).ok(), "git", "repair", async {
+        release::prepare_git(&app.path().home_dir().map_err(error)?, reinstall).await
+    }).await
 }
 
 #[tauri::command]
 async fn repair_node_runtime(webview: Webview, app: AppHandle, reinstall: bool) -> Result<release::RuntimeStatus, String> {
     trusted(&webview)?;
-    let home=app.path().home_dir().map_err(error)?;
-    release::prepare_runtime(&home, None, reinstall).await?;
-    Ok(release::runtime_status(&home).await)
+    diagnostics::operation(diagnostic_root(&app).ok(), "node", "repair", async {
+        let home=app.path().home_dir().map_err(error)?;
+        release::prepare_runtime(&home, None, reinstall).await?;
+        Ok(release::runtime_status(&home).await)
+    }).await
 }
 
 #[tauri::command]
 async fn prepare_local_git(webview: Webview, app: AppHandle) -> Result<String, String> {
     trusted(&webview)?;
-    let home=app.path().home_dir().map_err(error)?;
-    release::ensure_git(&home).await
+    diagnostics::operation(diagnostic_root(&app).ok(), "git", "prepare", async {
+        let home=app.path().home_dir().map_err(error)?;
+        release::ensure_git(&home).await
+    }).await
 }
 
 #[tauri::command]
 async fn install_node_runtime(webview: Webview, app: AppHandle) -> Result<release::RuntimeStatus, String> {
     trusted(&webview)?;
-    let home = app.path().home_dir().map_err(error)?;
-    release::ensure_runtime(&home, None).await?;
-    Ok(release::runtime_status(&home).await)
+    diagnostics::operation(diagnostic_root(&app).ok(), "node", "install", async {
+        let home = app.path().home_dir().map_err(error)?;
+        release::ensure_runtime(&home, None).await?;
+        Ok(release::runtime_status(&home).await)
+    }).await
 }
 
 #[tauri::command]
 async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>, channel:Option<String>) -> Result<distribution::Details, String> {
     trusted(&webview)?;
-    let state=app.state::<Host>();
-    let tenant=tenant.filter(|t|!t.is_empty()).ok_or("请先检查工作台授权。已有工作台可直接使用。")?;
-    let mut employee=state.catalog.lock().await;
-    let token=distribution::employee_access(&mut employee).await?;
-    let mut session=state.delivery.lock().await;
-    session.latest(token,&install_root(&app)?,&tenant,channel.as_deref().unwrap_or("stable")).await
+    diagnostics::operation(diagnostic_root(&app).ok(), "cloudcli", "check", async {
+        let state=app.state::<Host>();
+        let tenant=tenant.filter(|t|!t.is_empty()).ok_or("请先检查工作台授权。已有工作台可直接使用。")?;
+        let mut employee=state.catalog.lock().await;
+        let token=distribution::employee_access(&mut employee).await?;
+        let mut session=state.delivery.lock().await;
+        session.latest(token,&install_root(&app)?,&tenant,channel.as_deref().unwrap_or("stable")).await
+    }).await
 }
 
 #[tauri::command]
 async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribution::Selection, reinstall: Option<bool>) -> Result<String, String> {
     trusted(&webview)?;
-    let version=selection.version.clone();
-    let state = app.state::<Host>();
-    let _guard = state.install.try_lock().map_err(|_| "CloudCLI 正在安装，请稍候")?;
-    let root = install_root(&app)?;
-    let home = app.path().home_dir().map_err(error)?;
-    state.install_progress.begin(
-        format!("cloudcli-install-{}", state.next.fetch_add(1, Ordering::Relaxed)),
-        version.clone(),
-    );
-    let result = async {
-        let (release,response)={
-            let mut employee=state.catalog.lock().await;
-            let token=distribution::employee_access(&mut employee).await?;
-            let package=state.delivery.lock().await.package(token,&root,&selection).await?;
-            package
-        };
-        release::install_or_repair_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref(), reinstall.unwrap_or(false)).await
-    }.await;
-    state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
-    result.map(|active| active.version)
+    diagnostics::operation(diagnostic_root(&app).ok(), "cloudcli", "install", async {
+        let version=selection.version.clone();
+        let state = app.state::<Host>();
+        let _guard = state.install.try_lock().map_err(|_| "CloudCLI 正在安装，请稍候")?;
+        let root = install_root(&app)?;
+        let home = app.path().home_dir().map_err(error)?;
+        state.install_progress.begin(
+            format!("cloudcli-install-{}", state.next.fetch_add(1, Ordering::Relaxed)),
+            version.clone(),
+        );
+        let result = async {
+            let (release,response)={
+                let mut employee=state.catalog.lock().await;
+                let token=distribution::employee_access(&mut employee).await?;
+                let package=state.delivery.lock().await.package(token,&root,&selection).await?;
+                package
+            };
+            release::install_or_repair_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref(), reinstall.unwrap_or(false)).await
+        }.await;
+        state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
+        result.map(|active| active.version)
+    }).await
 }
 
 #[tauri::command]
@@ -1135,19 +1182,21 @@ fn spawn_background(mut command: Command) -> std::io::Result<tokio::process::Chi
 #[tauri::command]
 async fn start_local(webview: Webview, app: AppHandle) -> Result<Local, String> {
     trusted(&webview)?;
-    if let Some(found) = discover_impl(&app).await {
-        return Ok(found);
-    }
-    let root = install_root(&app)?;
-    std::fs::create_dir_all(&root).map_err(error)?;
-    let gate = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
-        .open(root.join("start.lock")).map_err(error)?;
-    gate.try_lock().map_err(|_| "另一个窗口正在启动 CloudCLI，请稍后重新发现")?;
-    if let Some(found) = discover_impl(&app).await {
-        return Ok(found);
-    }
+    diagnostics::operation(diagnostic_root(&app).ok(), "cloudcli", "start", async {
+        if let Some(found) = discover_impl(&app).await {
+            return Ok(found);
+        }
+        let root = install_root(&app)?;
+        std::fs::create_dir_all(&root).map_err(error)?;
+        let gate = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(root.join("start.lock")).map_err(error)?;
+        gate.try_lock().map_err(|_| "另一个窗口正在启动 CloudCLI，请稍后重新发现")?;
+        if let Some(found) = discover_impl(&app).await {
+            return Ok(found);
+        }
 
-    launch(&app, &root).await
+        launch(&app, &root).await
+    }).await
 }
 
 #[tauri::command]
@@ -1199,35 +1248,44 @@ async fn launch(app: &AppHandle, root: &Path) -> Result<Local,String> {
     let target = normalize("http://127.0.0.1:3001/")?;
     drop(socket);
     // Keep the handle only for the readiness check. Dropping it leaves CloudCLI running.
+    diagnostics::command_start(&command, "启动 CloudCLI");
     let mut child = spawn_background(command)
-        .map_err(|_| "无法启动 CloudCLI，请检查 Node.js 和安装状态".to_string())?;
+        .map_err(|e| { diagnostics::io_error("CloudCLI spawn", &e); "无法启动 CloudCLI，请检查 Node.js 和安装状态".to_string() })?;
     for _ in 0..30 {
-        if child.try_wait().map_err(error)?.is_some() {
-            return Err("CloudCLI 启动进程退出，请在终端检查安装和运行环境".into());
+        if let Some(status) = child.try_wait().map_err(error)? {
+            diagnostics::note("cloudcli-exit", format!("exitCode={}", status.code().map(|n|n.to_string()).unwrap_or_else(||"-".into())));
+            return Err("CloudCLI 启动进程退出，请导出诊断日志检查安装和运行环境".into());
         }
         if let Ok(health) = probe(&target).await {
+            diagnostics::note("cloudcli-health", "ready");
             return Ok(local_info(app, &target, health));
         }
         tokio::time::sleep(Duration::from_millis(650)).await;
     }
+    diagnostics::note("cloudcli-health", "readiness-timeout");
     Err("CloudCLI 尚未就绪，服务会在后台继续启动，请稍后重新发现".into())
 }
 
 #[tauri::command]
 async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:String,edit:Option<agents::Edit>)->Result<serde_json::Value,String>{
     trusted(&webview)?;
-    let host=app.state::<Host>();
-    let _guard=host.agent_gate.try_lock().map_err(|_|"本机工具正在执行其他操作，请稍后重试")?;
-    let home=app.path().home_dir().map_err(error)?;
-    let task=agents::run(agent,&home,&action,edit);
-    match action.as_str() {
-        "inspect" | "test" => {
-            let seconds=if action=="test" { 30 } else { 10 };
-            tokio::time::timeout(Duration::from_secs(seconds),task).await
-                .map_err(|_|format!("检测超过 {seconds} 秒，请检查网络和工具配置后重试"))?
+    let component = match agent { agents::Agent::Claude => "claude", agents::Agent::Codex => "codex" };
+    let verb = match action.as_str() { "inspect" => Some("check"), "install" => Some("install"), "repair" => Some("repair"), "update" => Some("update"), _ => None };
+    let root = verb.and_then(|_|diagnostic_root(&app).ok());
+    diagnostics::operation(root, component, verb.unwrap_or("other"), async {
+        let host=app.state::<Host>();
+        let _guard=host.agent_gate.try_lock().map_err(|_|"本机工具正在执行其他操作，请稍后重试")?;
+        let home=app.path().home_dir().map_err(error)?;
+        let task=agents::run(agent,&home,&action,edit);
+        match action.as_str() {
+            "inspect" | "test" => {
+                let seconds=if action=="test" { 30 } else { 10 };
+                tokio::time::timeout(Duration::from_secs(seconds),task).await
+                    .map_err(|_|format!("检测超过 {seconds} 秒，请检查网络和工具配置后重试"))?
+            }
+            _=>task.await,
         }
-        _=>task.await,
-    }
+    }).await
 }
 
 // Only the bundled shell can request the human-operated P0 browser.
@@ -1280,7 +1338,7 @@ async fn clear_chatgpt_chromium_cache(webview: Webview, app: AppHandle) -> Resul
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![diagnostic_mark, diagnostic_read, diagnostic_export, open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
