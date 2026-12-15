@@ -147,16 +147,22 @@ mod tests {
     #[test]
     #[ignore = "requires a macOS desktop session and full Chromium"]
     fn native_chromium_app_mode_lifecycle() {
-        let executable = PathBuf::from(std::env::var_os("LINGMIAO_POC_BROWSER").expect("CI full Chromium path"));
-        let version = std::env::var("LINGMIAO_POC_BROWSER_VERSION").expect("CI browser version");
+        let exported = PathBuf::from(std::env::var_os("LINGMIAO_POC_MANIFEST").expect("Harness-exported runtime manifest"));
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let data = temp.path().join("data");
         fs::create_dir_all(home.join(".lingmiao")).unwrap();
-        fs::write(home.join(".lingmiao/browser-runtime-v1.json"), serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 1, "browserPath": executable, "browserVersion": version,
-            "platform": "darwin", "arch": std::env::consts::ARCH, "kind": "full-chromium"
-        })).unwrap()).unwrap();
+        // Use the exact output of the released Harness exporter, not a fabricated
+        // record tied to a different Playwright version or revision.
+        fs::copy(exported, home.join(".lingmiao/browser-runtime-v1.json")).unwrap();
+        let runtime = manifest(&home).expect("Harness manifest accepted");
+        assert!(eligible_path(&runtime.browser_path));
+        let output = std::process::Command::new(&runtime.browser_path).arg("--version")
+            .output().expect("read actual browser version");
+        assert!(output.status.success());
+        let reported = String::from_utf8_lossy(&output.stdout);
+        assert!(reported.split_whitespace().any(|word| word == runtime.browser_version),
+            "exported Chromium version must match actual binary");
         let mut browser = Browser::default();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let first = browser.open(&home, &data).expect("first native launch");
