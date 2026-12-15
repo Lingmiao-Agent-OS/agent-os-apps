@@ -414,6 +414,12 @@ async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
+fn configure_cached_fetch(npm: &mut Command) {
+    npm.args(["--prefer-offline", "--prefer-online=false", "--offline=false",
+        "--fetch-timeout=30000", "--fetch-retries=2", "--fetch-retry-mintimeout=1500",
+        "--fetch-retry-maxtimeout=5000"]);
+}
+
 // Apply only to this installation. Revalidate package metadata so newly
 // published dependencies do not fail with ETARGET due to stale cache entries.
 // Retain the user's registry and network settings; do not clear the cache.
@@ -806,11 +812,20 @@ pub(super) async fn prepare_git(home: &Path, _reinstall: bool) -> Result<String,
     {
         if let Some(brew) = executable("brew", home) {
             let mut install = Command::new(brew); install.args(["install", "git"]);
-            run(install, Duration::from_secs(600), "安装 Git").await?;
-        } else {
+            install.env("HOMEBREW_NO_AUTO_UPDATE", "1");
+            let _ = run(install, Duration::from_secs(300), "安装 Git").await;
+            if let Ok(version) = check_git(home).await { return Ok(version); }
+            crate::diagnostics::note("git-fallback", "Homebrew -> Apple Command Line Tools");
+        }
+        {
             let mut install = Command::new("/usr/bin/xcode-select"); install.arg("--install");
             run(install, Duration::from_secs(10), "请求安装 Xcode 命令行工具").await?;
-            return Err("已请求系统安装 Git 所需的命令行工具；请完成系统安装提示后重新检查。".into());
+            crate::diagnostics::note("git-setup", "等待系统安装命令行工具");
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if let Ok(version) = check_git(home).await { return Ok(version); }
+            }
+            return Err("尚未检测到 Git，请完成 Apple 命令行工具安装后重新检查。".into());
         }
     }
     #[cfg(target_os="linux")]
@@ -925,6 +940,15 @@ impl InstallReporter {
         }
     }
 
+    fn npm_attempt(&self, refresh: bool) {
+        let kind = if refresh { "registryRefresh" } else { "cacheFirst" };
+        crate::diagnostics::note("npm-fetch-policy", kind);
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.npm_error_code = None;
+            Self::append(p, kind);
+        }
+    }
+
     fn observe(&self, bytes: &[u8]) {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -984,6 +1008,8 @@ fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> St
 fn classify_install_output(bytes: &[u8]) -> &'static str {
     let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     if line.contains("npm error") || line.contains("npm err!") { "npmError" }
+    else if line.contains("npm http") && line.contains("attempt") && line.contains("failed") { "networkRetry" }
+    else if line.contains("npm http") && (line.contains("cache hit") || line.contains("npm http cache")) { "cacheHit" }
     else if line.contains("node-gyp") || line.contains("prebuild-install") || line.contains("gyp info") { "nativeModules" }
     else if line.contains("npm http fetch") || line.contains("npm http cache") { "fetching" }
     else if line.contains("npm info run") || line.contains("postinstall") { "lifecycle" }
@@ -1244,19 +1270,44 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
     reporter.phase("downloading");
     download(response,&release, archive.as_file_mut(), reporter).await?;
     let (node, _, _) = ensure_runtime(home, Some(reporter)).await?;
-    let mut npm = npm_command(&node, home)?;
-    let stage = tempfile::Builder::new()
-        .prefix("package-")
-        .tempdir_in(root)
-        .map_err(crate::error)?;
-    configure_registry_fetch(&mut npm);
-    npm.args(["install", "--global", "--prefix"])
-        .arg(stage.path())
-        .args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"])
-        .arg(archive.path())
-        .current_dir(stage.path());
     reporter.phase("dependencies");
-    run_install(npm, Duration::from_secs(600), reporter, "安装 CloudCLI npm 依赖").await?;
+    let started = Instant::now();
+    let mut refresh = false;
+    let stage = loop {
+        let mut npm = npm_command(&node, home)?;
+        let stage = tempfile::Builder::new().prefix("package-").tempdir_in(root).map_err(crate::error)?;
+        if refresh {
+            configure_registry_fetch(&mut npm);
+        } else {
+            configure_cached_fetch(&mut npm);
+        }
+        #[cfg(windows)]
+        if let Some((git, _, _)) = verified_windows_git(home).await {
+            npm.env("npm_config_git", git);
+        }
+        #[cfg(target_os="macos")]
+        if let Some(git) = ["/opt/homebrew/bin/git","/usr/local/bin/git"].iter().find(|p| Path::new(p).is_file()) {
+            if env::var_os("npm_config_git").is_none() { npm.env("npm_config_git", *git); }
+        }
+        npm.args(["install", "--global", "--prefix"])
+            .arg(stage.path())
+            .args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"])
+            .arg(archive.path())
+            .current_dir(stage.path());
+        let remaining = Duration::from_secs(600).saturating_sub(started.elapsed());
+        if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
+        reporter.npm_attempt(refresh);
+        match run_install(npm, remaining, reporter, "安装 CloudCLI npm 依赖").await {
+            Ok(()) => break stage,
+            Err(error) => {
+                let code = reporter.snapshot().and_then(|p|p.npm_error_code);
+                if refresh || code != Some("ETARGET") || started.elapsed() >= Duration::from_secs(570) {
+                    return Err(error);
+                }
+                refresh = true;
+            }
+        }
+    };
     reporter.phase("verifying");
     let entry = verify_package(stage.path(), &release.version)?;
     let probe_home = tempfile::tempdir_in(root).map_err(crate::error)?;
@@ -1310,6 +1361,24 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn npm_cached_retry_does_not_retain_errors_or_urls() {
+        let mut cmd = super::Command::new("npm");
+        super::configure_cached_fetch(&mut cmd);
+        let args: Vec<_> = cmd.get_args().map(|s|s.to_str().unwrap()).collect();
+        assert!(args.contains(&"--prefer-offline") && args.contains(&"--offline=false"));
+        assert!(!args.iter().any(|s|s.contains("registry")));
+        let r = super::InstallReporter::default();
+        r.begin("a".into(),"1".into());
+        r.npm_attempt(false);
+        r.observe_npm_error(b"npm error code ETARGET");
+        assert_eq!(r.snapshot().unwrap().npm_error_code,Some("ETARGET"));
+        r.npm_attempt(true);
+        assert_eq!(r.snapshot().unwrap().npm_error_code,None);
+        assert_eq!(super::classify_install_output(b"npm http fetch GET https://secret attempt 1 failed"), "networkRetry");
+        assert_eq!(super::classify_install_output(b"npm http fetch GET 200 https://secret (cache hit)"), "cacheHit");
+    }
+
     #[test]
     fn registry_fetch_revalidates_metadata_with_bounded_retries() {
         let mut npm = super::Command::new("npm");
