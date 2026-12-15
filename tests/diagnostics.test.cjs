@@ -8,7 +8,11 @@ test('first-run diagnostics expose scoped and all exports without a remote IPC s
   for(const id of ['environment-view-logs','environment-export-logs','onboard-view-logs','onboard-export-logs','diagnostics-dialog','diagnostics-content','diagnostics-copy','diagnostics-export']){
     assert.ok(html.includes('id="'+id+'"'));
   }
-  assert.match(js,/\['error','missing','stopped','manual'\]\.includes\(item.status\)/);
+  assert.match(js,/item\.status!=='pending'/);
+  assert.match(js,/\['checking','repairing'\]\.includes\(item.status\)/);
+  assert.match(js,/setInterval\(\(\)=>void readDiagnostic\(\),2000\)/);
+  assert.match(js,/clearInterval\(diagnosticTimer\)/);
+  assert.match(js,/data-live-component/);
   for(const cmd of ['diagnostic_mark','diagnostic_read','diagnostic_export']){
     assert.ok(js.includes("invoke('"+cmd+"'"));
     assert.match(rust,new RegExp('async fn '+cmd+'[^\n]*\n\\s*trusted\\(&webview\\)\\?;'));
@@ -21,6 +25,10 @@ test('native network root cause and process exit are observed before generic err
   const release=read('apps/desktop/src-tauri/src/release.rs'), agents=read('apps/desktop/src-tauri/src/agents.rs'), distribution=read('apps/desktop/src-tauri/src/distribution.rs');
   for(const host of ['github.com','nodejs.org'])assert.ok(release.includes('http_error("'+host+'"'));
   assert.match(release,/process_result\(step, &result\)/);
+  assert.match(release,/download_progress\("node", size, total, started\)/);
+  assert.match(release,/download_progress\("git", size, total, started\)/);
+  assert.match(release,/command-running/);
+  assert.match(release,/read_timeout\(Duration::from_secs\(90\)\)/);
   assert.match(release,/trace\.output\("stderr", &buffer/);
   assert.match(agents,/process_result\(step, &output\)/);
   assert.match(distribution,/http_error\("enterprise-package", &e\)/);

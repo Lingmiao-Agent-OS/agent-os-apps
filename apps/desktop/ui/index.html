@@ -42,7 +42,7 @@
       <button type="button" data-tab="codex">Codex</button>
     </nav>
     <section class="card" id="environment-center" data-pane="initialize" hidden>
-      <div class="row card-heading"><div><h2>本机环境初始化与修复</h2><p class="detail">逐项检测，正常组件直接通过。安装和修复保留用户配置。</p></div><button id="environment-check" class="primary" type="button">全部检查</button></div>
+      <div class="row card-heading"><div><h2>本机环境初始化与修复</h2><p class="detail">逐项检测并自动补齐缺失或异常组件，安装后重新验证。正常组件与已有配置不变。</p></div><button id="environment-check" class="primary" type="button">检查并补齐</button></div>
       <p id="environment-summary" role="status" class="detail">尚未检查</p><progress id="environment-progress" max="7" value="0" aria-label="环境检查进度"></progress>
       <div id="environment-rows"></div>
       <div class="row actions environment-actions"><button id="environment-repair" type="button">修复异常项</button><button id="environment-enter" type="button">进入本机工作台</button><span class="environment-actions-spacer"></span><button id="environment-view-logs" type="button">查看全部日志</button><button id="environment-export-logs" type="button">导出全部日志</button></div>
@@ -331,7 +331,7 @@
 </main>
 <dialog id="diagnostics-dialog" aria-labelledby="diagnostics-title">
   <div class="row card-heading"><h2 id="diagnostics-title">诊断日志</h2><button id="diagnostics-close" type="button" aria-label="关闭诊断日志" autofocus>关闭</button></div>
-  <p class="detail">仅保留本机最近 7 天的结构化诊断。敏感信息、原始命令输出和认证地址不会被保存；不会自动上传。</p>
+  <p class="detail">日志打开后自动刷新，可在安装或修复过程中查看。仅保留本机最近 7 天的结构化诊断。敏感信息、原始命令输出和认证地址不会被保存；不会自动上传。</p>
   <p class="detail" id="diagnostics-summary" role="status"></p>
   <textarea id="diagnostics-content" readonly rows="14" aria-label="诊断日志内容" spellcheck="false"></textarea>
   <div class="row actions"><button id="diagnostics-refresh" type="button">刷新</button><button id="diagnostics-copy" type="button">复制日志</button><button id="diagnostics-export" class="primary" type="button">导出 ZIP</button><button id="diagnostics-open-downloads" type="button" hidden>打开下载目录</button></div>

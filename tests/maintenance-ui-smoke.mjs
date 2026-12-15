@@ -63,8 +63,15 @@ try{
             if(fixture.gitFail&&!window.__flags.gitReady)throw Error('无法连接 Git 官方下载源，请检查网络后重试');
             return 'git version 2.56.1.windows.2';
           case 'repair_local_git':
+            if(fixture.gitRepairFail)throw Error('模拟 Git 下载失败');
             window.__flags.gitReady=true;return 'git version 2.56.1.windows.2';
           case 'repair_node_runtime':
+            if(fixture.liveRepair){
+              const entries=JSON.parse(localStorage.getItem('fixture.diagnostics')||'[]');
+              entries.push({at:Date.now(),operationId:'node-live',component:'node',action:'repair',step:'begin',detail:'started'});
+              localStorage.setItem('fixture.diagnostics',JSON.stringify(entries));
+              await gate('node-repair');
+            }
             window.__flags.runtimeReady=true;return {nodeVersion:'v22.24.0',npmVersion:'10.9.0',problem:null};
           case 'diagnostic_mark': {
             const entries=JSON.parse(localStorage.getItem('fixture.diagnostics')||'[]');
@@ -107,6 +114,10 @@ try{
             if(!args.restart)return null;
             running.health.version=window.__flags.installed?'1.37.12.1':'1.37.9.1';return running;
           case 'local_agent':
+            if(fixture.agentMissing&&args.agent==='claude'){
+              if(args.action==='install')window.__flags.claudeReady=true;
+              if(!window.__flags.claudeReady)return {executable:null,version:null};
+            }
             if(args.action==='test')return window.__flags.stall?gate('probe'):{result:'模型返回 OK'};
             if(args.action==='save'&&args.agent==='codex')window.__flags.mode=args.edit.mode;
             const mode=window.__flags.mode||'official';
@@ -390,6 +401,65 @@ try{
     assert.equal(calls.some(c=>c.cmd==='diagnostic_read'&&c.args.component===null),true);
     assert.deepEqual(errors,[]);
     report.push('P0 installation diagnostics: abnormal row, scoped export, all export, export failure, repair history and reload');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'fresh',platform:'win',liveRepair:true});
+    await page.locator('#tab-initialize').click();
+    await includes(page,'#environment-summary','7/7');
+    await page.locator('#environment-check').click();
+    await page.waitForFunction(()=>typeof window.__gates['node-repair']==='function');
+    const nodeRow=page.locator('.environment-row').filter({hasText:'Node.js / npm'});
+    await nodeRow.getByRole('button',{name:'Node.js / npm 查看日志'}).click();
+    await includes(page,'#diagnostics-summary','自动刷新');
+    await page.evaluate(()=>{
+      const entries=JSON.parse(localStorage.getItem('fixture.diagnostics')||'[]');
+      entries.push({at:Date.now(),operationId:'node-live',component:'node',action:'repair',step:'download-progress',detail:'bytes=1000; total=2000'});
+      localStorage.setItem('fixture.diagnostics',JSON.stringify(entries));
+    });
+    await page.waitForFunction(()=>document.querySelector('#diagnostics-content').value.includes('bytes=1000; total=2000'));
+    await includes(page,'.environment-live-log','bytes=1000; total=2000');
+    await page.locator('#diagnostics-close').click();
+    await page.evaluate(()=>window.__gates['node-repair']());
+    await page.waitForFunction(()=>!document.querySelector('#environment-check').disabled);
+    assert.deepEqual(errors,[]);
+    report.push('in-flight component logs are accessible and automatically refreshed during download');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'fresh',platform:'win',gitFail:true,agentMissing:true});
+    await page.locator('#tab-initialize').click();
+    await includes(page,'#environment-summary','7/7');
+    await page.locator('#environment-check').click();
+    await page.waitForFunction(()=>!document.querySelector('#environment-check').disabled &&
+      document.querySelectorAll('.environment-row')[2]?.querySelector('.environment-status')?.textContent==='通过');
+    const calls=await page.evaluate(()=>window.__calls);
+    assert.equal(calls.filter(x=>x.cmd==='repair_local_git').length,1);
+    assert.equal(calls.filter(x=>x.cmd==='repair_node_runtime').length,1);
+    assert.equal(calls.filter(x=>x.cmd==='local_agent'&&x.args.agent==='claude'&&x.args.action==='install').length,1);
+    assert.equal(calls.some(x=>x.cmd==='cloudcli_install'),false,'no installation without authorization');
+    assert.equal(calls.filter(x=>x.cmd==='local_agent'&&x.args.agent==='codex'&&x.args.action!=='inspect').length,0);
+    await page.locator('#environment-check').click();
+    await page.waitForFunction(()=>!document.querySelector('#environment-check').disabled);
+    const repeated=await page.evaluate(()=>window.__calls);
+    assert.equal(repeated.filter(x=>x.cmd==='repair_local_git').length,1,'healthy Git is not reinstalled');
+    assert.equal(repeated.filter(x=>x.cmd==='repair_node_runtime').length,1,'healthy Node is not reinstalled');
+    assert.deepEqual(errors,[]);
+    report.push('explicit complete check installs missing Git, Node and agent, rechecks and skips healthy components');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'fresh',platform:'win',gitFail:true,gitRepairFail:true,agentMissing:true});
+    await page.locator('#tab-initialize').click();
+    await includes(page,'#environment-summary','7/7');
+    await page.locator('#environment-check').click();
+    await page.waitForFunction(()=>!document.querySelector('#environment-check').disabled);
+    const calls=await page.evaluate(()=>window.__calls);
+    assert.equal(calls.filter(x=>x.cmd==='repair_local_git').length,1);
+    assert.ok(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='claude'&&x.args.action==='install'));
+    await includes(page,'.environment-row:nth-child(3)','模拟 Git 下载失败');
+    assert.deepEqual(errors,[]);
+    report.push('failed Git installation remains visible and does not prevent other checks');
     await context.close();
   }
   {

@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -365,7 +365,7 @@ pub async fn node_command(home: &Path) -> Result<Command, String> {
     // The detached workbench and native agents inherit the same portable Git.
     // No machine-wide PATH or Git settings are written.
     #[cfg(windows)]
-    if let Some((git, bash)) = windows_git_candidates(home).into_iter().next() {
+    if let Some((git, bash, _)) = verified_windows_git(home).await {
         if let Some(parent) = git.parent() { dirs.push(parent.to_owned()); }
         if env::var_os("CLAUDE_CODE_GIT_BASH_PATH").is_none() {
             command.env("CLAUDE_CODE_GIT_BASH_PATH", bash);
@@ -373,7 +373,7 @@ pub async fn node_command(home: &Path) -> Result<Command, String> {
     }
     dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()));
     #[cfg(unix)]
-    dirs.extend([home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    dirs.extend([home.join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
     #[cfg(windows)]
     dirs.push(home.join("AppData/Roaming/npm"));
     command.env("PATH", env::join_paths(dirs).map_err(|_| "系统 PATH 无效")?);
@@ -383,13 +383,20 @@ pub async fn node_command(home: &Path) -> Result<Command, String> {
 async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, String> {
     crate::diagnostics::command_start(&command, step);
     let mut command = tokio::process::Command::from(command);
-    let result = tokio::time::timeout(
-        timeout,
-        command.stdin(Stdio::null()).kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| { crate::diagnostics::note("command-timeout", format!("step={step}; timeoutMs={}",timeout.as_millis())); format!("{step}超时，请重试") })?
-    .map_err(|e| { crate::diagnostics::io_error("subprocess", &e); format!("{step}无法执行：{e}") })?;
+    // Keep the same child future while emitting safe liveness records during long-running commands.
+    let started = Instant::now();
+    let mut output = Box::pin(command.stdin(Stdio::null()).kill_on_drop(true).output());
+    let result = loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match tokio::time::timeout(remaining.min(Duration::from_secs(5)), &mut output).await {
+            Ok(result) => break result,
+            Err(_) if started.elapsed() >= timeout => {
+                crate::diagnostics::note("command-timeout", format!("step={step}; timeoutMs={}",timeout.as_millis()));
+                return Err(format!("{step}超时，请重试"));
+            }
+            Err(_) => crate::diagnostics::note("command-running", format!("step={step}; elapsedMs={}",started.elapsed().as_millis())),
+        }
+    }.map_err(|e| { crate::diagnostics::io_error("subprocess", &e); format!("{step}无法执行：{e}") })?;
     crate::diagnostics::process_result(step, &result);
     if !result.status.success() {
         let details = String::from_utf8_lossy(&result.stderr);
@@ -524,6 +531,12 @@ fn native_tar() -> Result<PathBuf, String> {
     Ok(tar)
 }
 
+// Throttled, structured progress retains no URLs, output, or credentials.
+fn download_progress(component: &str, bytes: u64, total: Option<u64>, started: Instant) {
+    let total = total.map(|value| value.to_string()).unwrap_or_else(|| "-".into());
+    crate::diagnostics::note("download-progress", format!("component={component}; bytes={bytes}; total={total}; elapsedMs={}", started.elapsed().as_millis()));
+}
+
 /// Only called in response to a local, explicitly requested installation.
 /// Compatible external installs are reused. A verified archive is extracted
 /// in a staging directory, probed, and atomically renamed before discovery.
@@ -551,7 +564,7 @@ pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReport
         reporter.download(0, None);
     }
     let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(90)).timeout(Duration::from_secs(900))
         .build().map_err(crate::error)?;
     crate::diagnostics::network_context();
     crate::diagnostics::note("http-start", format!("source=nodejs.org; operation=runtime-download; asset={file_name}"));
@@ -565,13 +578,25 @@ pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReport
     let mut file = fs::File::create(&archive).map_err(crate::error)?;
     let mut hash = Sha256::new();
     let mut size = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(|e| { crate::diagnostics::http_error("nodejs.org", &e); "Node.js 下载中断，请重试" })? {
+    let started = Instant::now();
+    let mut last_progress = started;
+    download_progress("node", 0, total, started);
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        crate::diagnostics::http_error("nodejs.org", &e);
+        download_progress("node", size, total, started);
+        if e.is_timeout() { format!("Node.js 下载超时，已接收 {size} 字节；请核对网络或代理后重试") }
+        else { format!("Node.js 下载中断，已接收 {size} 字节；请重试") }
+    })? {
         size += chunk.len() as u64;
         if size > LIMIT { return Err("Node.js 安装包超过大小上限".into()); }
         hash.update(&chunk);
         file.write_all(&chunk).map_err(crate::error)?;
         if let Some(reporter) = reporter { reporter.download(size, total); }
+        if last_progress.elapsed() >= Duration::from_secs(2) {
+            download_progress("node", size, total, started); last_progress = Instant::now();
+        }
     }
+    download_progress("node", size, total, started);
     file.sync_all().map_err(crate::error)?;
     drop(file);
     if let Some(reporter) = reporter { reporter.phase("runtime-verifying"); }
@@ -612,16 +637,19 @@ fn windows_git_candidates(home: &Path) -> Vec<(PathBuf, PathBuf)> {
         .flatten().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("git-"))
         .map(|entry| entry.path()).collect();
     roots.sort_by(|a,b| b.cmp(a));
-    for name in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+    for name in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA"] {
         if let Some(value) = env::var_os(name) {
             let base = PathBuf::from(value);
             if base.is_absolute() { roots.push(base.join("Git")); roots.push(base.join("Programs/Git")); }
         }
     }
-    roots.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|p| p.is_absolute())
-        .filter_map(|p| p.parent().map(Path::to_owned)));
-    roots.into_iter().filter_map(|root| {
+    roots.push(home.join("AppData/Local/Programs/Git"));
+    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()) {
+        roots.push(dir.clone());
+        if let Some(parent) = dir.parent() { roots.push(parent.to_owned()); }
+    }
+    let mut seen = std::collections::HashSet::new();
+    roots.into_iter().filter(|root| seen.insert(root.clone())).filter_map(|root| {
         let git = root.join("cmd/git.exe");
         let bash = root.join("bin/bash.exe");
         (git.is_file() && bash.is_file()).then_some((git,bash))
@@ -629,13 +657,15 @@ fn windows_git_candidates(home: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 #[cfg(windows)]
-async fn verified_git(home: &Path) -> Option<String> {
-    for (git,bash) in windows_git_candidates(home) {
-        let mut cmd = Command::new(git); cmd.arg("--version");
-        let mut shell = Command::new(bash); shell.arg("--version");
+async fn verified_windows_git(home: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let candidates = windows_git_candidates(home);
+    crate::diagnostics::note("runtime-candidates", format!("component=git; count={}", candidates.len()));
+    for (git,bash) in candidates {
+        let mut cmd = Command::new(&git); cmd.arg("--version");
+        let mut shell = Command::new(&bash); shell.arg("--version");
         if let Ok(version) = run(cmd, Duration::from_secs(5), "检测 Git").await {
             if version.starts_with("git version ") && run(shell, Duration::from_secs(5), "检测 Git Bash").await.is_ok() {
-                return Some(version);
+                return Some((git, bash, version));
             }
         }
     }
@@ -644,14 +674,30 @@ async fn verified_git(home: &Path) -> Option<String> {
 
 #[cfg(windows)]
 pub(super) async fn check_git(home: &Path) -> Result<String, String> {
-    verified_git(home).await.ok_or_else(|| "Git / Git Bash 未安装或无法执行".into())
+    verified_windows_git(home).await.map(|(_, _, version)|version).ok_or_else(|| "Git / Git Bash 未安装或无法执行".into())
 }
 
 #[cfg(not(windows))]
 pub(super) async fn check_git(home: &Path) -> Result<String, String> {
-    let git=executable("git",home).ok_or("未检测到 Git")?;
-    let mut cmd=Command::new(git); cmd.arg("--version");
-    run(cmd,Duration::from_secs(10),"检测 Git").await
+    let mut candidates = executable_paths("git", home);
+    for binary in ["/usr/bin/git", "/bin/git"] {
+        let p = PathBuf::from(binary);
+        if p.is_file() && !candidates.contains(&p) { candidates.push(p); }
+    }
+    crate::diagnostics::note("runtime-candidates", format!("component=git; count={}", candidates.len()));
+    for git in candidates {
+        // The macOS system shim is not a working Git before CLT/Xcode is installed.
+        #[cfg(target_os="macos")]
+        if git == Path::new("/usr/bin/git") {
+            let mut selected = Command::new("/usr/bin/xcode-select"); selected.arg("-p");
+            if run(selected, Duration::from_secs(5), "检测 Xcode 工具").await.is_err() { continue; }
+        }
+        let mut cmd=Command::new(git); cmd.arg("--version");
+        if let Ok(version) = run(cmd,Duration::from_secs(10),"检测 Git").await {
+            if version.starts_with("git version ") { return Ok(version); }
+        }
+    }
+    Err("未检测到可执行的 Git".into())
 }
 
 #[cfg(windows)]
@@ -661,7 +707,7 @@ pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
 
 #[cfg(windows)]
 pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, String> {
-    if !reinstall { if let Some(version) = verified_git(home).await { return Ok(version); } }
+    if !reinstall { if let Some((_, _, version)) = verified_windows_git(home).await { return Ok(version); } }
     let (asset,expected) = match std::env::consts::ARCH {
         "x86_64" => ("PortableGit-2.56.1.2-64-bit.7z.exe","61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391"),
         "aarch64" => ("PortableGit-2.56.1.2-arm64.7z.exe","6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e"),
@@ -672,7 +718,7 @@ pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, 
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(root.join("install.lock")).map_err(crate::error)?;
     lock.try_lock().map_err(|_| "Git 正在准备，请稍后重试")?;
-    if !reinstall { if let Some(version) = verified_git(home).await { return Ok(version); } }
+    if !reinstall { if let Some((_, _, version)) = verified_windows_git(home).await { return Ok(version); } }
     let stage = tempfile::Builder::new().prefix(".stage-").tempdir_in(&root).map_err(crate::error)?;
     let archive = stage.path().join(asset);
     let target = stage.path().join("git");
@@ -681,7 +727,7 @@ pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, 
             && matches!(attempt.url().host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")) {
             attempt.follow()
         } else { attempt.error("untrusted Git download redirect") }
-    })).connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(300)).build().map_err(crate::error)?;
+    })).connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(90)).timeout(Duration::from_secs(900)).build().map_err(crate::error)?;
     crate::diagnostics::network_context();
     crate::diagnostics::note("http-start", format!("source=github.com; operation=git-download; asset={asset}"));
     let response = client.get(format!("https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/{asset}")).send().await
@@ -689,14 +735,26 @@ pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, 
     crate::diagnostics::http_response("github.com", &response);
     let mut response = response.error_for_status().map_err(|e| { crate::diagnostics::http_error("github.com", &e); "Git 官方下载源返回错误" })?;
     const LIMIT:u64=128*1024*1024;
-    if response.content_length().is_some_and(|n| n==0||n>LIMIT) { return Err("Git 安装包大小异常".into()); }
+    let total=response.content_length();
+    if total.is_some_and(|n| n==0||n>LIMIT) { return Err("Git 安装包大小异常".into()); }
     let mut file=fs::File::create(&archive).map_err(crate::error)?;
     let mut hash=Sha256::new(); let mut size=0u64;
-    while let Some(chunk)=response.chunk().await.map_err(|e| { crate::diagnostics::http_error("github.com", &e); "Git 下载中断，请重试" })? {
+    let started=Instant::now(); let mut last_progress=started;
+    download_progress("git", 0, total, started);
+    while let Some(chunk)=response.chunk().await.map_err(|e| {
+        crate::diagnostics::http_error("github.com", &e);
+        download_progress("git", size, total, started);
+        if e.is_timeout() { format!("Git 下载超时，已接收 {size} 字节；请核对网络或代理后重试") }
+        else { format!("Git 下载中断，已接收 {size} 字节；请重试") }
+    })? {
         size+=chunk.len() as u64;
         if size>LIMIT { return Err("Git 安装包超过大小上限".into()); }
         hash.update(&chunk); file.write_all(&chunk).map_err(crate::error)?;
+        if last_progress.elapsed() >= Duration::from_secs(2) {
+            download_progress("git", size, total, started); last_progress=Instant::now();
+        }
     }
+    download_progress("git", size, total, started);
     file.sync_all().map_err(crate::error)?; drop(file);
     let actual:String=hash.finalize().iter().map(|b|format!("{b:02x}")).collect();
     crate::diagnostics::note("checksum", format!("component=git; bytes={size}; valid={}",size>0&&actual==expected));
@@ -714,17 +772,51 @@ pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, 
     run(bash,Duration::from_secs(10),"检测 Git Bash").await?;
     let suffix=stage.path().file_name().and_then(|n|n.to_str()).ok_or("安装目录无效")?;
     fs::rename(&target,root.join(format!("git-2.56.1.2-{suffix}"))).map_err(crate::error)?;
-    Ok(version)
-}
-
-#[cfg(not(windows))]
-pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
     check_git(home).await
 }
 
 #[cfg(not(windows))]
-pub(super) async fn prepare_git(home: &Path, reinstall: bool) -> Result<String, String> {
-    if reinstall { return Err("系统 Git 请通过系统软件包管理器重新安装；灵妙不会覆盖系统组件。".into()); }
+pub(super) async fn ensure_git(home: &Path) -> Result<String, String> {
+    prepare_git(home, false).await
+}
+
+#[cfg(not(windows))]
+pub(super) async fn prepare_git(home: &Path, _reinstall: bool) -> Result<String, String> {
+    // Never replace a usable system Git. Only an explicit prepare/repair calls this.
+    if let Ok(version) = check_git(home).await { return Ok(version); }
+    #[cfg(target_os="macos")]
+    {
+        if let Some(brew) = executable("brew", home) {
+            let mut install = Command::new(brew); install.args(["install", "git"]);
+            run(install, Duration::from_secs(600), "安装 Git").await?;
+        } else {
+            let mut install = Command::new("/usr/bin/xcode-select"); install.arg("--install");
+            run(install, Duration::from_secs(10), "请求安装 Xcode 命令行工具").await?;
+            return Err("已请求系统安装 Git 所需的命令行工具；请完成系统安装提示后重新检查。".into());
+        }
+    }
+    #[cfg(target_os="linux")]
+    {
+        // Do not prompt for passwords from a background process or silently elevate.
+        // An existing passwordless sudo policy or an already privileged process may install.
+        let options: [(&str, &[&str]); 4] = [
+            ("/usr/bin/apt-get", &["install", "-y", "git"]),
+            ("/usr/bin/dnf", &["install", "-y", "git"]),
+            ("/usr/bin/yum", &["install", "-y", "git"]),
+            ("/sbin/apk", &["add", "git"]),
+        ];
+        let (manager, args) = options.into_iter().find(|(p, _)| Path::new(p).is_file())
+            .ok_or("未发现受支持的软件包管理器，请安装 Git 后重试。")?;
+        let mut identity=Command::new("/usr/bin/id"); identity.arg("-u");
+        let privileged = run(identity, Duration::from_secs(5), "检测安装权限").await.as_deref() == Ok("0");
+        let mut install = if privileged { Command::new(manager) } else {
+            if !Path::new("/usr/bin/sudo").is_file() { return Err("安装 Git 需要系统管理员权限，请授权后重试。".into()); }
+            let mut sudo = Command::new("/usr/bin/sudo"); sudo.args(["-n", manager]); sudo
+        };
+        install.args(args);
+        run(install, Duration::from_secs(600), "安装 Git").await
+            .map_err(|err| format!("{err}；请核对软件源、网络和系统管理员权限。"))?;
+    }
     check_git(home).await
 }
 
