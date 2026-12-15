@@ -27,7 +27,7 @@ test('native network root cause and process exit are observed before generic err
   assert.match(release,/http_error\(source, &e\)/);
   assert.match(release,/download-fallback/);
   assert.match(release,/actual == expected/);
-  assert.match(release,/fs\.remove_file\(archive\)/);
+  assert.match(release,/fs::remove_file\(archive\)/);
   assert.match(release,/process_result\(step, &result\)/);
   assert.match(release,/download_progress\(component, size, total, started\)/);
   assert.match(release,/fetch_pinned_dependency\("node"/);
