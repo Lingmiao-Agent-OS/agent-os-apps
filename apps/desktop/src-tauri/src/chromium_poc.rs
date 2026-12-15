@@ -155,18 +155,37 @@ impl Browser {
             Err(_) => return false,
             Ok(None) => {}
         }
-        let sent = request_native_quit(&running.child);
-        // A user may cancel quit (e.g. ongoing downloads). Never force-kill,
-        // delete the profile singleton, or release our lock while still live.
+        let mut sent = false;
+        // Chromium may not yet be registered with LaunchServices immediately
+        // after process creation. Allow a bounded interval for registration
+        // and the normal AppKit quit request. Once accepted, don't resend it.
         for _ in 0..50 {
             match running.child.try_wait() {
                 Ok(Some(_)) => { self.running = None; return true; }
                 Err(_) => return false,
                 Ok(None) => {}
             }
+            if !sent { sent = request_native_quit(&running.child); }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        eprintln!("Chromium normal quit did not complete (request sent: {sent}); preserving profile.");
+        // If no quit request was accepted (directly spawned App Mode may not
+        // be registered with AppKit), signal only the unreaped, managed child.
+        // No SIGKILL, no lock deletion, no signaling an unrelated PID. If a
+        // normal quit was accepted but the user declined, leave it running.
+        if !sent && matches!(running.child.try_wait(), Ok(None)) {
+            eprintln!("AppKit quit unavailable; sending SIGTERM only to the managed Chromium child.");
+            if unsafe { libc::kill(running.child.id() as libc::pid_t, libc::SIGTERM) } == 0 {
+                for _ in 0..50 {
+                    match running.child.try_wait() {
+                        Ok(Some(_)) => { self.running = None; return true; }
+                        Err(_) => return false,
+                        Ok(None) => {}
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        eprintln!("Chromium quit did not complete (AppKit request sent: {sent}); preserving profile.");
         false
     }
     #[cfg(not(target_os = "macos"))]
