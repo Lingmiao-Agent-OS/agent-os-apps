@@ -47,6 +47,48 @@ fn arguments(profile: &Path) -> Vec<std::ffi::OsString> {
         "--no-default-browser-check".into(), "--disable-background-mode".into()]
 }
 
+// The browser owns its own singleton. A recognized, local symlink whose
+// owner is definitely gone may be recovered by Chromium itself. Unknown,
+// foreign-host, inaccessible or live locks remain fail-closed.
+#[cfg(target_os = "macos")]
+fn hostname() -> Option<String> {
+    let mut bytes = [0u8; 256];
+    if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return None;
+    }
+    let end = bytes.iter().position(|&byte| byte == 0)?;
+    String::from_utf8(bytes[..end].to_vec()).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn profile_lock_blocks_launch(profile: &Path) -> bool {
+    let lock = profile.join("SingletonLock");
+    let info = match fs::symlink_metadata(&lock) {
+        Ok(info) => info,
+        Err(err) => return err.kind() != std::io::ErrorKind::NotFound,
+    };
+    if !info.file_type().is_symlink() { return true; }
+    let target = match fs::read_link(&lock) {
+        Ok(target) => target,
+        Err(_) => return true,
+    };
+    let Some((host, pid)) = target.to_str().and_then(|s| s.rsplit_once('-')) else { return true; };
+    let Ok(pid) = pid.parse::<libc::pid_t>() else { return true; };
+    if pid <= 0 || hostname().as_deref() != Some(host) { return true; }
+    if unsafe { libc::kill(pid, 0) } == 0 { return true; }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "macos")]
+fn request_native_quit(child: &std::process::Child) -> bool {
+    // The child is still unreaped when this is called, so its PID cannot be
+    // recycled. Use AppKit's normal quit request instead of SIGTERM/SIGKILL.
+    objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(child.id() as libc::pid_t)
+            .map(|app| app.terminate()).unwrap_or(false)
+    })
+}
+
 #[derive(Default)]
 pub struct Browser {
     #[cfg(target_os = "macos")]
@@ -86,7 +128,7 @@ impl Browser {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err("另一个灵妙实例正在使用 Chromium Profile，请先关闭它。".into());
         }
-        if fs::symlink_metadata(profile.join("SingletonLock")).is_ok() {
+        if profile_lock_blocks_launch(&profile) {
             return Err("Chromium Profile 仍有浏览器锁，请先正常关闭旧实验窗口；不要直接删除锁。".into());
         }
         let mut child = Command::new(&executable).args(arguments(&profile))
@@ -106,21 +148,29 @@ impl Browser {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn shutdown(&mut self) {
-        if let Some(mut running) = self.running.take() {
-            if matches!(running.child.try_wait(), Ok(None)) {
-                // Ask only the known child to terminate. Never touch other
-                // Chromium sessions; don't force-kill a browser writing data.
-                unsafe { libc::kill(running.child.id() as libc::pid_t, libc::SIGTERM); }
-                for _ in 0..20 {
-                    if !matches!(running.child.try_wait(), Ok(None)) { return; }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-            }
+    pub fn shutdown(&mut self) -> bool {
+        let Some(running) = self.running.as_mut() else { return true; };
+        match running.child.try_wait() {
+            Ok(Some(_)) => { self.running = None; return true; }
+            Err(_) => return false,
+            Ok(None) => {}
         }
+        let sent = request_native_quit(&running.child);
+        // A user may cancel quit (e.g. ongoing downloads). Never force-kill,
+        // delete the profile singleton, or release our lock while still live.
+        for _ in 0..50 {
+            match running.child.try_wait() {
+                Ok(Some(_)) => { self.running = None; return true; }
+                Err(_) => return false,
+                Ok(None) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        eprintln!("Chromium normal quit did not complete (request sent: {sent}); preserving profile.");
+        false
     }
     #[cfg(not(target_os = "macos"))]
-    pub fn shutdown(&mut self) {}
+    pub fn shutdown(&mut self) -> bool { true }
 }
 
 #[cfg(test)]
@@ -170,13 +220,39 @@ mod tests {
             assert_eq!(first.state, "launched");
             std::thread::sleep(std::time::Duration::from_secs(5));
             assert_eq!(browser.open(&home, &data).expect("repeated open").state, "reused");
-            browser.shutdown();
+            assert!(browser.shutdown(), "normal AppKit quit did not complete");
             std::thread::sleep(std::time::Duration::from_secs(2));
             let second = browser.open(&home, &data).expect("reopen after shutdown");
             assert_eq!(second.state, "launched");
         }));
-        browser.shutdown();
+        let closed = browser.shutdown();
+        assert!(closed, "final native quit did not complete");
         assert!(result.is_ok(), "native POC lifecycle not verified");
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn profile_lock_allows_only_known_local_dead_owner_recovery() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let lock = temp.path().join("SingletonLock");
+        assert!(!profile_lock_blocks_launch(temp.path()));
+        let host = hostname().unwrap();
+        symlink(format!("{host}-{}", std::process::id()), &lock).unwrap();
+        assert!(profile_lock_blocks_launch(temp.path()));
+        fs::remove_file(&lock).unwrap();
+        symlink("different-host-1", &lock).unwrap();
+        assert!(profile_lock_blocks_launch(temp.path()));
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, "unknown").unwrap();
+        assert!(profile_lock_blocks_launch(temp.path()));
+        fs::remove_file(&lock).unwrap();
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        symlink(format!("{host}-{pid}"), &lock).unwrap();
+        assert!(!profile_lock_blocks_launch(temp.path()));
+        // This check must not remove or change Chromium's lock.
+        assert_eq!(fs::read_link(&lock).unwrap(), PathBuf::from(format!("{host}-{pid}")));
     }
     #[test]
     fn launch_args_isolate_profile_and_never_enable_debug_or_disable_sandbox() {
