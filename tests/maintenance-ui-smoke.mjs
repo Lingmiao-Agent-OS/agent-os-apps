@@ -317,7 +317,7 @@ try{
     assert.equal(calls.filter(x=>x.cmd==='cloudcli_install').length,1);
     assert.equal(calls.some(x=>x.cmd==='start_local'),true);
     assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='codex'&&x.args.action!=='inspect'),false);
-    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='claude'&&x.args.action==='install'),true);
+    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='claude'&&x.args.action==='inspect'),true);
     assert.deepEqual(errors,[]);
     report.push('first-run authorized local setup, selected tools and workspace handoff');
     await context.close();
