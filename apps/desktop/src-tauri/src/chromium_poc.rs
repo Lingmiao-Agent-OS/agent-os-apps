@@ -90,6 +90,7 @@ type LaunchResult = Result<NativeApplication, String>;
 #[cfg(target_os = "macos")]
 type LaunchReceiver = std::sync::mpsc::Receiver<LaunchResult>;
 
+#[cfg(target_os = "macos")]
 fn bundle_path(executable: &Path) -> Result<&Path, String> {
     if !eligible_path(executable) { return Err("Chromium 应用路径无效".into()); }
     executable.parent().and_then(Path::parent).and_then(Path::parent)
@@ -402,6 +403,7 @@ mod tests {
         assert!(running.application.is_none());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn native_bundle_path_uses_exact_selected_binary() {
         let chromium = Path::new("/Volumes/DevSpace/Relocated/browser/Chromium.app/Contents/MacOS/Chromium");
