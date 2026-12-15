@@ -403,11 +403,14 @@ async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
-// Apply only to this installation. Cached metadata avoids repeated registry
-// checks, while missing dependencies can still be downloaded.
+// Apply only to this installation. Revalidate package metadata so newly
+// published dependencies do not fail with ETARGET due to stale cache entries.
+// Retain the user's registry and network settings; do not clear the cache.
 fn configure_registry_fetch(npm: &mut Command) {
     npm.args([
-        "--prefer-offline",
+        "--prefer-online",
+        "--prefer-offline=false",
+        "--offline=false",
         "--fetch-timeout=60000",
         "--fetch-retries=2",
         "--fetch-retry-mintimeout=2000",
@@ -737,6 +740,7 @@ pub struct InstallProgress {
     pub received_bytes: u64,
     pub total_bytes: Option<u64>,
     pub activity: Vec<InstallActivity>,
+    pub npm_error_code: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -765,7 +769,7 @@ impl InstallReporter {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(InstallProgress {
             operation_id, version, phase: "checking", running: true,
             started_at: at, updated_at: at, received_bytes: 0,
-            total_bytes: None, activity: Vec::new(),
+            total_bytes: None, activity: Vec::new(), npm_error_code: None,
         });
         self.phase("checking");
     }
@@ -803,6 +807,52 @@ impl InstallReporter {
             Self::append(p, kind);
         }
     }
+
+    fn observe_npm_error(&self, bytes: &[u8]) {
+        if let Some(code) = npm_error_code(bytes) {
+            if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                p.npm_error_code = Some(code);
+            }
+        }
+    }
+}
+
+// Strict allowlist: never forward registry URLs, paths, or subprocess text.
+fn npm_error_code(bytes: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines().filter_map(|line| {
+        let line = line.trim();
+        let code = line.strip_prefix("npm error code ")
+            .or_else(|| line.strip_prefix("npm ERR! code "))?;
+        match code.trim() {
+            "ETARGET" => Some("ETARGET"),
+            "ENOTFOUND" => Some("ENOTFOUND"),
+            "EAI_AGAIN" => Some("EAI_AGAIN"),
+            "ECONNRESET" => Some("ECONNRESET"),
+            "ETIMEDOUT" => Some("ETIMEDOUT"),
+            "ECONNREFUSED" => Some("ECONNREFUSED"),
+            "EACCES" => Some("EACCES"),
+            "EPERM" => Some("EPERM"),
+            "ENOSPC" => Some("ENOSPC"),
+            "EINTEGRITY" => Some("EINTEGRITY"),
+            "ERESOLVE" => Some("ERESOLVE"),
+            "E401" => Some("E401"),
+            "E403" => Some("E403"),
+            "E404" => Some("E404"),
+            _ => None,
+        }
+    }).last()
+}
+
+fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> String {
+    if code == Some("ETARGET") {
+        return format!("npm 安装失败（{status}，ETARGET）：当前 npm 源未返回所需的依赖版本，请稍后重试；若仍失败，请检查 npm 源是否已同步。");
+    }
+    let status = match code {
+        Some(code) => format!("{status}，{code}"),
+        None => status.to_string(),
+    };
+    format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")
 }
 
 // Never copy text from npm, a registry, or a lifecycle script into UI logs.
@@ -842,9 +892,16 @@ async fn run_install(
     });
     let mut read_stderr = tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
+        let mut tail = Vec::new();
         while let Ok(n) = stderr.read(&mut buffer).await {
             if n == 0 { break; }
             error_reporter.observe(&buffer[..n]);
+            // Retain a bounded suffix for npm error codes split across reads.
+            tail.extend_from_slice(&buffer[..n]);
+            error_reporter.observe_npm_error(&tail);
+            if tail.len() > 128 {
+                tail.drain(..tail.len() - 128);
+            }
         }
     });
     let result = tokio::time::timeout(timeout, async {
@@ -859,7 +916,9 @@ async fn run_install(
     read_stderr.abort();
     match result {
         Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")),
+        Ok(Ok(status)) => Err(npm_install_failure(
+            status, reporter.snapshot().and_then(|p| p.npm_error_code),
+        )),
         Ok(Err(_)) => Err("无法确认 npm 安装结果，请重试。".into()),
         Err(_) => {
             #[cfg(unix)]
@@ -1118,11 +1177,14 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn registry_fetch_is_cache_first_with_bounded_retries() {
+    fn registry_fetch_revalidates_metadata_with_bounded_retries() {
         let mut npm = super::Command::new("npm");
         super::configure_registry_fetch(&mut npm);
         let args: Vec<_> = npm.get_args().map(|s| s.to_str().unwrap()).collect();
-        assert!(args.contains(&"--prefer-offline"));
+        assert!(args.contains(&"--prefer-online"));
+        assert!(args.contains(&"--prefer-offline=false"));
+        assert!(args.contains(&"--offline=false"));
+        assert!(!args.contains(&"--prefer-offline"));
         assert!(!args.contains(&"--offline"));
         assert!(args.contains(&"--fetch-timeout=60000"));
         assert!(args.contains(&"--fetch-retries=2"));
@@ -1144,12 +1206,26 @@ mod tests {
             reporter.observe(b"npm http fetch https://private:secret@registry/");
             reporter.observe(b"npm info run private-script with secret token");
         }
+        reporter.observe_npm_error(b"npm error code ETARGET\nnpm error https://private:secret@registry/");
+        reporter.observe_npm_error(b"npm error code secret-token");
         reporter.phase("failed");
         let p = reporter.snapshot().unwrap();
+        assert_eq!(p.npm_error_code, Some("ETARGET"));
         assert!(!p.running);
         assert_eq!(p.phase, "failed");
         assert!(p.activity.len() <= 40);
         assert!(!serde_json::to_string(&p).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn npm_error_code_is_allowlisted_and_etarget_has_actionable_message() {
+        assert_eq!(super::npm_error_code(b"npm ERR! code ETARGET\r\n"), Some("ETARGET"));
+        assert_eq!(super::npm_error_code(b"npm error code E403\n"), Some("E403"));
+        assert_eq!(super::npm_error_code(b"npm error code private-secret\n"), None);
+        assert_eq!(super::npm_error_code(b"npm error code ETARGET secret\n"), None);
+        let message = super::npm_install_failure("exit code: 1", Some("ETARGET"));
+        assert!(message.contains("ETARGET"));
+        assert!(message.contains("依赖版本"));
     }
 
     use super::*;
