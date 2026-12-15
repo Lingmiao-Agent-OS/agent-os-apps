@@ -14,7 +14,7 @@
 ## 本机运行（Apple Silicon）
 1. 在 Harness 实验分支根目录，先确认原生 node（node -p process.arch，应为 arm64）。
 2. 执行现有 Browser Doctor 检测。若缺失完整 Chromium，按 Doctor 返回的显式安装方案操作，随后重试，禁止默认重复下载。
-3. 运行 `node plugins/lingmiao-ai-bridge/scripts/export-browser-runtime.mjs`。打印路径、版本、架构和类型，写入 ~/.lingmiao/browser-runtime-v1.json；若缓存升级/删除，重新导出。未自动安装/更新，不表示安全更新检测已完成。
+3. 运行 `node plugins/lingmiao-ai-bridge/providers/browser/export-browser-runtime.mjs`。打印路径、版本、架构和类型，写入 ~/.lingmiao/browser-runtime-v1.json；若缓存升级/删除，重新导出。未自动安装/更新，不表示安全更新检测已完成。
 4. 在 APP GitHub 实验分支根目录运行 `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`，然后 `cargo run --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`（或现有预览构建产物）。不要用正式发行流水线。
 5. 点击工作空间 ChatGPT · Chromium（实验），或常规设置打开/复用实验窗口。直接在 ChatGPT 官方页面正常登录；首次登录需要用户完成，禁止从其它 profile 复制登录态。验证重复点击不新增窗口，正常关闭后重开，退出灵妙后重启；用户主动退出登录不得恢复旧会话。
 

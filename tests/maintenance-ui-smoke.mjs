@@ -43,6 +43,9 @@ try{
         switch(cmd){
           case 'plugin:app|version':return '1.0.0';
           case 'connect':case 'panel':case 'switcher':return;
+          case 'open_chatgpt_chromium_poc':
+            if(window.__flags.pocMissing)throw Error('未发现 Harness Chromium 运行时记录');
+            return {state:window.__flags.pocOpened?'reused':'launched',message:window.__flags.pocOpened?'Chromium 实验窗口已运行，不会创建第二个窗口。':(window.__flags.pocOpened=true,'已启动 Chromium 独立实验窗口。')};
           case 'health':return running.health;
           case 'start_local':return running;
           case 'prepare_local_git':return 'git version 2.56.1.windows.2';
@@ -134,6 +137,24 @@ try{
   };
   const hidden=async(page,selector)=>{await page.locator(selector).waitFor({state:'hidden',timeout:10000});};
   const includes=async(page,selector,content)=>{await page.waitForFunction(({selector,content})=>document.querySelector(selector)?.textContent.includes(content),{selector,content});};
+  {
+    const {page,context,errors}=await open({mode:'local',restored:true});
+    await hidden(page,'#panel');await page.locator('#settings').click();
+    await page.locator('#tab-general').click();await visible(page,'#chromium-poc-open');
+    await page.locator('#chromium-poc-open').click();
+    await includes(page,'#chromium-poc-result','已启动 Chromium 独立实验窗口');
+    await page.locator('#chromium-poc-open').click();
+    await includes(page,'#chromium-poc-result','不会创建第二个窗口');
+    await page.evaluate(()=>{window.__flags.pocMissing=true;});
+    await page.locator('#chromium-poc-open').click();
+    await includes(page,'#chromium-poc-result','可继续使用原有 ChatGPT 系统 WebView');
+    assert.equal(await page.locator('#productName').textContent(),'CloudCLI');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='select_product'||c.cmd==='catalog_logout')),false);
+    await page.screenshot({path:path.join(out,'chromium-poc-settings-fixture.png')});
+    assert.deepEqual(errors,[]);
+    report.push('Chromium POC entry, reuse feedback and failure fallback (mocked IPC only)');
+    await context.close();
+  }
   {
     const {page,context,errors}=await open({mode:'local',rollback:true,restored:true},{width:880,height:790});
     await hidden(page,'#panel');await page.locator('#settings').click();
@@ -227,6 +248,7 @@ try{
   }
   {
     const {page,context,errors}=await open({mode:'fresh',restored:true});
+    await page.locator('#tab-workbench').click();
     await includes(page,'#runtime-status','未检测到');
     await visible(page,'#delivery-form');
     await page.locator('#delivery-serial').fill('synthetic-serial');
