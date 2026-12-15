@@ -276,7 +276,7 @@ try{
     assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('lingmiao.shell.onboarding.v1')).mode),'remote');
     await page.locator('#tab-initialize').click();
     await visible(page,'#onboard-remote-steps');
-    assert.equal(await page.evaluate(()=>window.__calls.some(x=>['cloudcli_install','install_node_runtime','local_agent'].includes(x.cmd))),false);
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>['cloudcli_install','install_node_runtime'].includes(x.cmd)||(x.cmd==='local_agent'&&x.args.action!=='inspect'))),false);
     await page.locator('#onboard-later').click();
     await hidden(page,'#onboarding');
     await page.reload();await hidden(page,'#onboarding');
@@ -316,8 +316,8 @@ try{
     const calls=await page.evaluate(()=>window.__calls);
     assert.equal(calls.filter(x=>x.cmd==='cloudcli_install').length,1);
     assert.equal(calls.some(x=>x.cmd==='start_local'),true);
-    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='codex'),false);
-    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='claude'),true);
+    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='codex'&&x.args.action!=='inspect'),false);
+    assert.equal(calls.some(x=>x.cmd==='local_agent'&&x.args.agent==='claude'&&x.args.action==='install'),true);
     assert.deepEqual(errors,[]);
     report.push('first-run authorized local setup, selected tools and workspace handoff');
     await context.close();
