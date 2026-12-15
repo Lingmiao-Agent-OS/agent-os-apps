@@ -70,7 +70,8 @@ try{
           case 'catalog_start':
             window.__flags.username=args.username;
             return {userCode:'TEST-1234',retryAfterMs:260};
-          case 'catalog_cancel':case 'catalog_logout':return;
+          case 'catalog_cancel':case 'catalog_logout':case 'catalog_expire':return;
+          case 'catalog_diagnostics':return {state:'ready',remembered:true,lastRefreshAt:1700000000,profileVerified:true};
           case 'catalog_poll':
             if(window.__flags.wrong)throw Error('浏览器登录的账号与所填员工用户名不一致。');
             if(!window.__flags.catalogReady)return {status:'waiting',retryAfterMs:260};
@@ -631,6 +632,27 @@ try{
     await context.close();
   }
   {
+    const {page,context,errors}=await open({mode:'local',restored:true});
+    await hidden(page,'#panel');await page.locator('#settings').click();await page.locator('#tab-connections').click();
+    await includes(page,'#catalog-instances','授权团队 A');
+    await page.locator('#catalog-diagnostics summary').click();
+    await includes(page,'#catalog-diag-state','会话正常');
+    await includes(page,'#catalog-diag-storage','系统安全凭据库');
+    await page.evaluate(()=>{window.__flags.iamOffline=true;window.dispatchEvent(new Event('online'));});
+    await includes(page,'#catalog-feedback','待恢复');
+    await visible(page,'#catalog-identity');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='catalog_logout'||c.cmd==='catalog_expire')),false);
+    await page.evaluate(()=>{window.__flags.iamOffline=false;window.__flags.iamState='reauth';window.dispatchEvent(new Event('online'));});
+    await visible(page,'#catalog-login');
+    await includes(page,'#catalog-feedback','续期结果无法确认');
+    await includes(page,'#currentName','本地 CloudCLI');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='catalog_expire')),true);
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='catalog_logout')),false);
+    assert.deepEqual(errors,[]);
+    report.push('native session diagnostics, transient retry, uncertain rotation and local-only expiry');
+    await context.close();
+  }
+  {
     const {page,context,errors}=await open({mode:'local',restored:true},{width:800,height:600});
     await hidden(page,'#panel');await includes(page,'#catalog-instances','授权团队 A');
     await page.evaluate(()=>{window.__flags.iamOffline=true;window.dispatchEvent(new Event('online'));});
@@ -691,3 +713,4 @@ try{
   await writeFile(path.join(out,'report.json'),JSON.stringify({status:'pass',scope:'Actual Chromium, mocked native IPC; not macOS/Windows native validation',scenarios:report},null,2));
   console.log(JSON.stringify(report));
 }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
+

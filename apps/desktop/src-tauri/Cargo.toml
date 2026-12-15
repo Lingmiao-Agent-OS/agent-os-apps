@@ -1,6 +1,6 @@
 [package]
 name = "lingmiao"
-version = "1.2.20"
+version = "1.2.21"
 description = "Thin desktop client for CloudCLI"
 edition = "2021"
 
@@ -41,3 +41,4 @@ objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "block2", "libc"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSString", "NSURL"] }
 block2 = "=0.6.2"
+

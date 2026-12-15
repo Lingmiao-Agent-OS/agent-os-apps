@@ -8,6 +8,7 @@ mod distribution;
 mod release;
 mod app_update;
 mod chromium_poc;
+mod single_instance;
 use connection::{normalize, probe, is_loopback, Health};
 use serde::Serialize;
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
@@ -1017,6 +1018,24 @@ async fn retire_catalog_views(app: &AppHandle, allowed: &[catalog::Instance]) ->
 }
 
 #[tauri::command]
+async fn catalog_diagnostics(webview: Webview, app: AppHandle) -> Result<catalog::Diagnostics, String> {
+    trusted(&webview)?;
+    Ok(app.state::<Host>().catalog.lock().await.diagnostics())
+}
+
+#[tauri::command]
+async fn catalog_expire(webview: Webview, app: AppHandle) -> Result<(), String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let _gate=state.gate.lock().await;
+    // Verify native terminal state; never revoke a possibly rotated grant.
+    state.catalog.lock().await.discard_terminal().await?;
+    retire_catalog_views(&app, &[]).await?;
+    *state.delivery.lock().await=distribution::Session::default();
+    Ok(())
+}
+
+#[tauri::command]
 async fn catalog_logout(webview: Webview, app: AppHandle) -> Result<(),String> {
     trusted(&webview)?;
     let state=app.state::<Host>();
@@ -1280,8 +1299,26 @@ async fn clear_chatgpt_chromium_cache(webview: Webview, app: AppHandle) -> Resul
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_expire, catalog_diagnostics, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
+            // Acquire the per-user lease before any window, vault or refresh task.
+            match single_instance::InstanceGuard::acquire(&app.path().app_data_dir()?)? {
+                single_instance::Launch::Secondary => std::process::exit(0),
+                single_instance::Launch::Primary(guard) => { app.manage(guard); }
+            }
+            let activation_host = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if activation_host.state::<single_instance::InstanceGuard>().take_activation() {
+                        if let Some(window) = activation_host.get_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                }
+            });
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);
             #[cfg(target_os = "macos")]
@@ -1331,6 +1368,14 @@ fn main() {
                 }).build(app)?;
             Ok(())
         }).build(tauri::generate_context!()).expect("error building Lingmiao").run(|app, event| {
+            #[cfg(target_os="macos")]
+            if matches!(event, tauri::RunEvent::Reopen { .. }) {
+                if let Some(window) = app.get_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 let host = app.state::<Host>();
                 if let Ok(mut browser) = host.chromium_poc.lock() {
@@ -1473,3 +1518,4 @@ mod tests {
     }
 
 }
+

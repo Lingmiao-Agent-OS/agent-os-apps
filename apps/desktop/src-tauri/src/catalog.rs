@@ -1,6 +1,6 @@
 //! Native-only employee directory authorization. Device and access tokens never reach a webview.
 mod account;
-pub use account::{Session, Listing};
+pub use account::{Session, Listing, Diagnostics};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::{Duration, Instant}};
 use url::Url;
@@ -128,6 +128,7 @@ fn validate(directory: Directory, issuer: &Url, console: &Url) -> Result<Vec<Ins
 
 fn http_client() -> Result<reqwest::Client,String> {
     reqwest::Client::builder().timeout(Duration::from_secs(10))
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "企业认证初始化失败".into())
 }
 
@@ -285,3 +286,4 @@ mod tests {
         assert!(serde_json::from_str::<Directory>(&input.replace("\"name\":", "\"secret\":\"bad\",\"name\":")).is_err());
     }
 }
+
