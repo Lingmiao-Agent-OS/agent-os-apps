@@ -140,6 +140,38 @@ mod tests {
     fn unsupported_host_blocks_launch() {
         assert!(Browser::default().open(Path::new("."), Path::new(".")).is_err());
     }
+
+    // Opt-in native test: uses only a CI-provisioned full browser and temporary
+    // data, opens the actual HTTPS URL, and never touches a personal profile.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a macOS desktop session and full Chromium"]
+    fn native_chromium_app_mode_lifecycle() {
+        let executable = PathBuf::from(std::env::var_os("LINGMIAO_POC_BROWSER").expect("CI full Chromium path"));
+        let version = std::env::var("LINGMIAO_POC_BROWSER_VERSION").expect("CI browser version");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let data = temp.path().join("data");
+        fs::create_dir_all(home.join(".lingmiao")).unwrap();
+        fs::write(home.join(".lingmiao/browser-runtime-v1.json"), serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1, "browserPath": executable, "browserVersion": version,
+            "platform": "darwin", "arch": std::env::consts::ARCH, "kind": "full-chromium"
+        })).unwrap()).unwrap();
+        let mut browser = Browser::default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let first = browser.open(&home, &data).expect("first native launch");
+            println!("native App Mode launched: {}", first.message);
+            assert_eq!(first.state, "launched");
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            assert_eq!(browser.open(&home, &data).expect("repeated open").state, "reused");
+            browser.shutdown();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let second = browser.open(&home, &data).expect("reopen after shutdown");
+            assert_eq!(second.state, "launched");
+        }));
+        browser.shutdown();
+        assert!(result.is_ok(), "native POC lifecycle not verified");
+    }
     #[test]
     fn launch_args_isolate_profile_and_never_enable_debug_or_disable_sandbox() {
         let args = arguments(Path::new("/private/ChatGPT Profile"));
