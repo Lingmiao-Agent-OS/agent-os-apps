@@ -51,6 +51,7 @@ jobs:
             maintenance-artifacts/workbench-ready.png
             maintenance-artifacts/enterprise-quick-switcher.png
             maintenance-artifacts/maintenance-ready.png
+            maintenance-artifacts/environment-diagnostics-fixture.png
           retention-days: 14
           if-no-files-found: warn
   macos-native:
