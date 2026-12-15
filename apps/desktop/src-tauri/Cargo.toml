@@ -35,7 +35,9 @@ version = "0.3"
 [dependencies.hmac]
 version = "0.13"
 
-# Native graceful quit of the exact managed Chromium process (already linked by Tauri).
+# Native LaunchServices and lifecycle for the exact Chromium instance (already linked by Tauri).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSRunningApplication", "libc"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "block2", "libc"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSString", "NSURL"] }
+block2 = "=0.6.2"

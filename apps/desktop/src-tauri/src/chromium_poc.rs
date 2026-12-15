@@ -80,28 +80,76 @@ fn profile_lock_blocks_launch(profile: &Path) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+// Launch the actual macOS application bundle through LaunchServices, not
+// as a child executable of the Tauri process. Keep the exact running-app
+// identity returned by AppKit. Never adopt a browser by name or PID alone.
 #[cfg(target_os = "macos")]
-fn request_native_quit(child: &std::process::Child) -> bool {
-    // The child is still unreaped when this is called, so its PID cannot be
-    // recycled. Use AppKit's normal quit request instead of SIGTERM/SIGKILL.
+type NativeApplication = objc2::rc::Retained<objc2_app_kit::NSRunningApplication>;
+#[cfg(target_os = "macos")]
+type LaunchResult = Result<NativeApplication, String>;
+#[cfg(target_os = "macos")]
+type LaunchReceiver = std::sync::mpsc::Receiver<LaunchResult>;
+
+fn bundle_path(executable: &Path) -> Result<&Path, String> {
+    if !eligible_path(executable) { return Err("Chromium 应用路径无效".into()); }
+    executable.parent().and_then(Path::parent).and_then(Path::parent)
+        .ok_or_else(|| "Chromium 应用包路径无效".into())
+}
+
+#[cfg(target_os = "macos")]
+fn request_launch(executable: &Path, profile: &Path, login_mode: bool) -> Result<LaunchReceiver, String> {
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+    use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+    let bundle = bundle_path(executable)?;
+    let bundle = bundle.to_str().ok_or("Chromium 应用路径无法传递给 macOS")?;
+    let args = arguments(profile, login_mode);
+    let args = args.iter().map(|arg| arg.to_str().map(NSString::from_str)
+        .ok_or_else(|| "Chromium 启动参数包含无法传递给 macOS 的字符".to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (sender, receiver) = std::sync::mpsc::channel::<LaunchResult>();
     objc2::rc::autoreleasepool(|_| {
-        objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(child.id() as libc::pid_t)
-            .map(|app| app.terminate()).unwrap_or(false)
+        let url = NSURL::fileURLWithPath(&NSString::from_str(bundle));
+        let config = NSWorkspaceOpenConfiguration::configuration();
+        config.setCreatesNewApplicationInstance(true);
+        config.setAllowsRunningApplicationSubstitution(false);
+        config.setActivates(true);
+        config.setAddsToRecentItems(false);
+        config.setArguments(&NSArray::from_retained_slice(&args));
+        let completion = block2::RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
+            // AppKit supplies a borrowed application object for this callback;
+            // retain it before sending it to the managed session.
+            let result = match unsafe { objc2::rc::Retained::retain(app) } {
+                Some(application) => Ok(application),
+                None => {
+                    let code = unsafe { error.as_ref() }.map(|e| e.code());
+                    Err(format!("macOS 应用启动失败（错误码 {code:?}）"))
+                }
+            };
+            let _ = sender.send(result);
+        });
+        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+            &url, &config, Some(&completion));
+    });
+    Ok(receiver)
+}
+
+#[cfg(target_os = "macos")]
+fn exact_application(application: &NativeApplication, executable: &Path) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        application.processIdentifier() > 0 && application.executableURL()
+            .and_then(|url| url.path())
+            .and_then(|path| PathBuf::from(path.to_string()).canonicalize().ok())
+            .as_deref() == Some(executable)
     })
 }
 
-// Only process exit metadata is retained: no stderr, URLs, credentials, or browsing data.
 #[cfg(target_os = "macos")]
-fn exit_summary(status: std::process::ExitStatus) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    if let Some(signal) = status.signal() {
-        return format!("上次 Chromium 进程被信号 {signal} 终止。");
-    }
-    match status.code() {
-        Some(0) => "上次 Chromium 进程正常退出（退出码 0）。".into(),
-        Some(code) => format!("上次 Chromium 进程异常退出（退出码 {code}）。"),
-        None => "上次 Chromium 进程已经退出，退出原因未知。".into(),
-    }
+fn application_ended(application: &NativeApplication, pid: libc::pid_t) -> bool {
+    if application.isTerminated() { return true; }
+    // A read-only existence check also works in command-line native tests
+    // where the AppKit main run loop may not deliver KVO updates promptly.
+    pid > 0 && unsafe { libc::kill(pid, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 #[derive(Default)]
@@ -112,9 +160,37 @@ pub struct Browser {
 
 #[cfg(target_os = "macos")]
 struct Running {
-    child: std::process::Child,
+    application: Option<NativeApplication>,
+    pending: Option<LaunchReceiver>,
+    executable: PathBuf,
+    pid: libc::pid_t,
     login_mode: bool,
     _lock: fs::File,
+}
+
+#[cfg(target_os = "macos")]
+impl Running {
+    fn settle_launch(&mut self, timeout: std::time::Duration) -> Result<bool, String> {
+        if self.application.is_some() { return Ok(true); }
+        let Some(pending) = self.pending.as_ref() else { return Err("没有待完成的 Chromium 启动请求".into()); };
+        let result = match pending.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("macOS 未返回 Chromium 启动结果".into()),
+        };
+        self.pending = None;
+        let application = result?;
+        if !exact_application(&application, &self.executable) {
+            return Err("macOS 未返回所请求的 Chromium 实例，不接管其他浏览器".into());
+        }
+        self.pid = application.processIdentifier();
+        self.application = Some(application);
+        Ok(true)
+    }
+
+    fn ended(&self) -> bool {
+        self.application.as_ref().is_some_and(|application| application_ended(application, self.pid))
+    }
 }
 
 impl Browser {
@@ -130,18 +206,20 @@ impl Browser {
 
     #[cfg(target_os = "macos")]
     fn open_mode(&mut self, home: &Path, app_data: &Path, login_mode: bool) -> Result<BrowserStatus, String> {
-        use std::{os::unix::{fs::{OpenOptionsExt, PermissionsExt}, io::AsRawFd}, process::{Command, Stdio}};
+        use std::{os::unix::{fs::{OpenOptionsExt, PermissionsExt}, io::AsRawFd}, time::Duration};
         let previous_exit = if let Some(current) = self.running.as_mut() {
-            if let Some(exit) = current.child.try_wait().map_err(|e| e.to_string())? {
-                exit_summary(exit)
+            match current.settle_launch(Duration::from_secs(1)) {
+                Ok(false) => return Ok(BrowserStatus { state: "pending", message: "macOS 正在启动 Chromium，请稍后重试，不会创建第二个窗口。".into() }),
+                Err(error) => { self.running = None; return Err(error); }
+                Ok(true) => {}
+            }
+            if current.ended() {
+                "上次 Chromium 应用已经退出；系统启动模式不提供浏览器的进程退出码。"
             } else {
+                let application = current.application.as_ref().expect("settled native app");
                 let activated = objc2::rc::autoreleasepool(|_| {
-                    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-                    NSRunningApplication::runningApplicationWithProcessIdentifier(current.child.id() as libc::pid_t)
-                        .map(|application| {
-                            if application.isHidden() { let _ = application.unhide(); }
-                            application.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
-                        }).unwrap_or(false)
+                    if application.isHidden() { let _ = application.unhide(); }
+                    application.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::ActivateAllWindows)
                 });
                 if current.login_mode != login_mode {
                     return Err("另一种 Chromium 实验模式正在运行。已尝试将原窗口切回前台，请在其中使用 ⌘Q 完全退出，再打开所需模式；登录资料会保留。".into());
@@ -154,7 +232,7 @@ impl Browser {
                 return Ok(BrowserStatus { state: "reused", message: message.into() });
             }
         } else {
-            String::new()
+            ""
         };
         self.running = None;
         let runtime = manifest(home)?;
@@ -177,16 +255,23 @@ impl Browser {
         if profile_lock_blocks_launch(&profile) {
             return Err(format!("{previous_exit} Chromium Profile 仍有浏览器锁，请先正常退出旧 Chromium 进程；不要直接删除锁。"));
         }
-        let mut child = Command::new(&executable).args(arguments(&profile, login_mode))
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .spawn().map_err(|e| format!("Chromium 启动失败：{e}"))?;
-        std::thread::sleep(std::time::Duration::from_millis(450));
-        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("{previous_exit} Chromium 启动后提前退出。{}", exit_summary(exit)));
+        let pending = request_launch(&executable, &profile, login_mode)?;
+        self.running = Some(Running { application: None, pending: Some(pending), executable, pid: -1, login_mode, _lock: lock });
+        // The launch request is asynchronous. Keep our guard even if macOS
+        // hasn't responded by the deadline: repeated clicks cannot launch twice.
+        let running = self.running.as_mut().expect("stored launch request");
+        match running.settle_launch(Duration::from_secs(10)) {
+            Ok(false) => return Ok(BrowserStatus { state: "pending", message: "macOS 正在启动 Chromium，请稍后重试，不会创建第二个窗口。".into() }),
+            Err(error) => { self.running = None; return Err(error); }
+            Ok(true) => {}
         }
-        self.running = Some(Running { child, login_mode, _lock: lock });
+        std::thread::sleep(Duration::from_millis(450));
+        if running.ended() {
+            self.running = None;
+            return Err("macOS 已启动 Chromium，但浏览器立即退出；请检查系统诊断报告。".into());
+        }
         let mode = if login_mode { "完整窗口（登录兼容模式）" } else { "独立实验窗口" };
-        Ok(BrowserStatus { state: "launched", message: format!("{previous_exit} 已启动 Chromium {} {mode}；请在窗口中正常登录 ChatGPT。", runtime.browser_version) })
+        Ok(BrowserStatus { state: "launched", message: format!("{previous_exit} 已通过 macOS 启动 Chromium {} {mode}；请在窗口中正常登录 ChatGPT。", runtime.browser_version) })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -205,15 +290,11 @@ impl Browser {
     #[cfg(target_os = "macos")]
     pub fn hide_for_switch(&mut self) -> bool {
         let Some(running) = self.running.as_mut() else { return false; };
-        match running.child.try_wait() {
-            Ok(Some(_)) => { self.running = None; return false; }
-            Err(_) => return false,
-            Ok(None) => {}
-        }
-        let hidden = objc2::rc::autoreleasepool(|_| {
-            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(running.child.id() as libc::pid_t)
-                .map(|application| application.hide()).unwrap_or(false)
-        });
+        // A pending startup remains locked; do not accidentally control a
+        // different browser during a workspace switch.
+        if !matches!(running.settle_launch(std::time::Duration::ZERO), Ok(true)) { return false; }
+        if running.ended() { self.running = None; return false; }
+        let hidden = objc2::rc::autoreleasepool(|_| running.application.as_ref().is_some_and(|application| application.hide()));
         if !hidden { eprintln!("Chromium hide request unavailable; the regular workspace can still be focused."); }
         true
     }
@@ -223,40 +304,18 @@ impl Browser {
     #[cfg(target_os = "macos")]
     pub fn shutdown(&mut self) -> bool {
         let Some(running) = self.running.as_mut() else { return true; };
-        match running.child.try_wait() {
-            Ok(Some(_)) => { self.running = None; return true; }
-            Err(_) => return false,
-            Ok(None) => {}
+        match running.settle_launch(std::time::Duration::from_secs(2)) {
+            Ok(false) => return false,
+            Err(_) => { self.running = None; return true; }
+            Ok(true) => {}
         }
-        let mut sent = false;
-        // Chromium may not yet be registered with LaunchServices immediately
-        // after process creation. Allow a bounded interval for registration
-        // and the normal AppKit quit request. Once accepted, don't resend it.
-        for _ in 0..50 {
-            match running.child.try_wait() {
-                Ok(Some(_)) => { self.running = None; return true; }
-                Err(_) => return false,
-                Ok(None) => {}
-            }
-            if !sent { sent = request_native_quit(&running.child); }
+        if running.ended() { self.running = None; return true; }
+        // Send only the platform normal quit request to the exact app returned
+        // by LaunchServices. Never send a Unix signal to a recycled PID.
+        let sent = objc2::rc::autoreleasepool(|_| running.application.as_ref().is_some_and(|application| application.terminate()));
+        for _ in 0..100 {
+            if running.ended() { self.running = None; return true; }
             std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        // If no quit request was accepted (directly spawned App Mode may not
-        // be registered with AppKit), signal only the unreaped, managed child.
-        // No SIGKILL, no lock deletion, no signaling an unrelated PID. If a
-        // normal quit was accepted but the user declined, leave it running.
-        if !sent && matches!(running.child.try_wait(), Ok(None)) {
-            eprintln!("AppKit quit unavailable; sending SIGTERM only to the managed Chromium child.");
-            if unsafe { libc::kill(running.child.id() as libc::pid_t, libc::SIGTERM) } == 0 {
-                for _ in 0..50 {
-                    match running.child.try_wait() {
-                        Ok(Some(_)) => { self.running = None; return true; }
-                        Err(_) => return false,
-                        Ok(None) => {}
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-            }
         }
         eprintln!("Chromium quit did not complete (AppKit request sent: {sent}); preserving profile.");
         false
@@ -328,12 +387,26 @@ mod tests {
     }
     #[cfg(target_os = "macos")]
     #[test]
-    fn exit_diagnostics_distinguish_normal_error_and_signal() {
-        use std::os::unix::process::ExitStatusExt;
-        use std::process::ExitStatus;
-        assert!(exit_summary(ExitStatus::from_raw(0)).contains("正常退出（退出码 0）"));
-        assert!(exit_summary(ExitStatus::from_raw(1 << 8)).contains("异常退出（退出码 1）"));
-        assert!(exit_summary(ExitStatus::from_raw(libc::SIGSEGV)).contains(&format!("信号 {}", libc::SIGSEGV)));
+    fn pending_launch_preserves_guard_and_does_not_report_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = fs::File::create(dir.path().join("launch.lock")).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel::<LaunchResult>();
+        let mut running = Running {
+            application: None, pending: Some(receiver), executable: PathBuf::new(),
+            pid: -1, login_mode: false, _lock: lock
+        };
+        assert!(!running.settle_launch(std::time::Duration::ZERO).unwrap());
+        assert!(running.pending.is_some());
+        sender.send(Err("native launch failed".into())).unwrap();
+        assert_eq!(running.settle_launch(std::time::Duration::ZERO).unwrap_err(), "native launch failed");
+        assert!(running.application.is_none());
+    }
+
+    #[test]
+    fn native_bundle_path_uses_exact_selected_binary() {
+        let chromium = Path::new("/Volumes/DevSpace/Relocated/browser/Chromium.app/Contents/MacOS/Chromium");
+        assert_eq!(bundle_path(chromium).unwrap(), Path::new("/Volumes/DevSpace/Relocated/browser/Chromium.app"));
+        assert!(bundle_path(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).is_err());
     }
 
     #[cfg(target_os = "macos")]

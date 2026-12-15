@@ -14,12 +14,16 @@ test('experimental browser action is shell-only and separate from WebView select
   assert.match(ui, /可继续使用原有 ChatGPT 系统 WebView/);
   assert.match(read('apps/desktop/ui/index.html'), /id="chromium-poc-open"/);
 });
-test('launcher uses dedicated Profile, a direct child, and does not expose CDP', () => {
+test('launcher uses dedicated Profile, native LaunchServices, and does not expose CDP', () => {
   assert.match(rust, /chatgpt-chromium-poc-profile/);
-  assert.match(rust, /Command::new\(&executable\)\.args\(arguments\(&profile, login_mode\)\)/);
+  assert.match(rust, /openApplicationAtURL_configuration_completionHandler/);
+  assert.match(rust, /setCreatesNewApplicationInstance\(true\)/);
+  assert.match(rust, /setAllowsRunningApplicationSubstitution\(false\)/);
+  assert.doesNotMatch(rust.split('#[cfg(test)]')[0], /Command::new\(&executable\)/);
   assert.match(rust, /LOCK_EX \| libc::LOCK_NB/);
   assert.match(rust, /SingletonLock/);
-  assert.match(rust, /child\.try_wait\(/);
+  assert.match(rust, /exact_application\(&application, &self.executable\)/);
+  assert.match(rust, /application\.terminate\(\)/);
   assert.match(rust, /--app=\{URL\}/);
   assert.match(rust, /--user-data-dir=/);
   const args = rust.split('fn arguments(')[1].split('#[derive(Default)]')[0];
@@ -38,7 +42,8 @@ test('Harness discovery record is versioned; no hard-coded Playwright cache or v
 test('login compatibility mode reuses the same isolated profile without App Mode', () => {
   assert.match(rust, /if login_mode \{ URL\.to_owned\(\) \} else \{ format!\("--app=\{URL\}"\) \}/);
   assert.match(rust, /current\.login_mode != login_mode/);
-  assert.match(rust, /fn exit_summary/);
+  assert.match(rust, /fn application_ended/);
+  assert.match(rust, /fn settle_launch/);
   assert.match(host, /browser\.open_login\(&home, &data\)/);
   assert.match(ui, /chromium-poc-login.*openChromiumPoc\(true\)/);
   assert.match(read('apps/desktop/ui/index.html'), /id="chromium-poc-login"/);
