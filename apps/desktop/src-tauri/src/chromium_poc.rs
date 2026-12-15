@@ -4,6 +4,85 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}};
 
 pub const URL: &str = "https://chatgpt.com/";
+
+// Chromium's renderer-process limit is soft; site isolation still takes
+// precedence. Never change sandbox, GPU, or default background throttling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceMode {
+    #[default]
+    Balanced,
+    Saving,
+    Performance,
+}
+
+impl ResourceMode {
+    fn renderer_limit(self) -> Option<u32> {
+        match self {
+            Self::Balanced => Some(8),
+            Self::Saving => Some(4),
+            Self::Performance => None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resources {
+    state: &'static str,
+    mode: Option<ResourceMode>,
+    login_mode: bool,
+    rss_mib: Option<u64>,
+    cpu_percent: Option<f64>,
+    process_count: Option<usize>,
+}
+impl Resources {
+    pub fn status(state: &'static str) -> Self {
+        Self { state, mode: None, login_mode: false, rss_mib: None, cpu_percent: None, process_count: None }
+    }
+}
+
+#[derive(Debug)]
+struct ProcessSample {
+    rss_mib: u64,
+    cpu_percent: f64,
+    process_count: usize,
+}
+
+// ps reports current RSS (shared pages can be counted more than once)
+// and an approximate CPU percentage. Only the verified instance's
+// same-user process tree is included, never all Chromium by name.
+#[cfg(any(target_os = "macos", test))]
+fn sample_tree(output: &str, root_pid: i32, uid: u32) -> Option<ProcessSample> {
+    use std::collections::{HashMap, HashSet};
+    #[derive(Clone, Copy)]
+    struct Row { pid: i32, parent: i32, rss_kib: u64, cpu: f64 }
+    let mut rows = HashMap::<i32, Row>::new();
+    let mut children = HashMap::<i32, Vec<i32>>::new();
+    for line in output.lines() {
+        let mut cols = line.split_whitespace();
+        let parsed = (|| Some((cols.next()?.parse::<i32>().ok()?, cols.next()?.parse::<i32>().ok()?,
+            cols.next()?.parse::<u32>().ok()?, cols.next()?.parse::<u64>().ok()?, cols.next()?.parse::<f64>().ok()?)))();
+        let Some((pid, parent, owner, rss_kib, cpu)) = parsed else { continue; };
+        if owner != uid || pid <= 0 || !cpu.is_finite() || cpu < 0.0 { continue; }
+        rows.insert(pid, Row { pid, parent, rss_kib, cpu });
+    }
+    if !rows.contains_key(&root_pid) { return None; }
+    for row in rows.values() { children.entry(row.parent).or_default().push(row.pid); }
+    let mut visited = HashSet::new();
+    let mut queue = vec![root_pid];
+    let (mut rss_kib, mut cpu) = (0u64, 0.0f64);
+    while let Some(pid) = queue.pop() {
+        if !visited.insert(pid) { continue; }
+        let row = rows.get(&pid)?;
+        rss_kib = rss_kib.saturating_add(row.rss_kib);
+        cpu += row.cpu;
+        if !cpu.is_finite() { return None; }
+        if let Some(descendants) = children.get(&pid) { queue.extend(descendants.iter().copied()); }
+    }
+    Some(ProcessSample { rss_mib: rss_kib.div_ceil(1024), cpu_percent: cpu, process_count: visited.len() })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
@@ -40,12 +119,19 @@ fn eligible_path(path: &Path) -> bool {
          s.ends_with("/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"))
 }
 
-fn arguments(profile: &Path, login_mode: bool) -> Vec<std::ffi::OsString> {
+fn arguments(profile: &Path, login_mode: bool, mode: ResourceMode) -> Vec<std::ffi::OsString> {
     let mut profile_flag = std::ffi::OsString::from("--user-data-dir=");
     profile_flag.push(profile);
     let entry = if login_mode { URL.to_owned() } else { format!("--app={URL}") };
-    vec![profile_flag, entry.into(), "--no-first-run".into(),
-        "--no-default-browser-check".into(), "--disable-background-mode".into()]
+    let mut args = vec![profile_flag, entry.into(), "--no-first-run".into(),
+        "--no-default-browser-check".into(), "--disable-background-mode".into()];
+    // Keep compatibility login identical to the successfully verified path.
+    if !login_mode {
+        if let Some(limit) = mode.renderer_limit() {
+            args.push(format!("--renderer-process-limit={limit}").into());
+        }
+    }
+    args
 }
 
 // The browser owns its own singleton. A recognized, local symlink whose
@@ -98,12 +184,12 @@ fn bundle_path(executable: &Path) -> Result<&Path, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn request_launch(executable: &Path, profile: &Path, login_mode: bool) -> Result<LaunchReceiver, String> {
+fn request_launch(executable: &Path, profile: &Path, login_mode: bool, mode: ResourceMode) -> Result<LaunchReceiver, String> {
     use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
     use objc2_foundation::{NSArray, NSError, NSString, NSURL};
     let bundle = bundle_path(executable)?;
     let bundle = bundle.to_str().ok_or("Chromium 应用路径无法传递给 macOS")?;
-    let args = arguments(profile, login_mode);
+    let args = arguments(profile, login_mode, mode);
     let args = args.iter().map(|arg| arg.to_str().map(NSString::from_str)
         .ok_or_else(|| "Chromium 启动参数包含无法传递给 macOS 的字符".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -155,6 +241,7 @@ fn application_ended(application: &NativeApplication, pid: libc::pid_t) -> bool 
 
 #[derive(Default)]
 pub struct Browser {
+    next_mode: ResourceMode,
     #[cfg(target_os = "macos")]
     running: Option<Running>,
 }
@@ -166,6 +253,7 @@ struct Running {
     executable: PathBuf,
     pid: libc::pid_t,
     login_mode: bool,
+    mode: ResourceMode,
     _lock: fs::File,
 }
 
@@ -195,6 +283,8 @@ impl Running {
 }
 
 impl Browser {
+    pub fn set_mode(&mut self, mode: ResourceMode) { self.next_mode = mode; }
+
     #[cfg(target_os = "macos")]
     pub fn open(&mut self, home: &Path, app_data: &Path) -> Result<BrowserStatus, String> {
         self.open_mode(home, app_data, false)
@@ -256,8 +346,8 @@ impl Browser {
         if profile_lock_blocks_launch(&profile) {
             return Err(format!("{previous_exit} Chromium Profile 仍有浏览器锁，请先正常退出旧 Chromium 进程；不要直接删除锁。"));
         }
-        let pending = request_launch(&executable, &profile, login_mode)?;
-        self.running = Some(Running { application: None, pending: Some(pending), executable, pid: -1, login_mode, _lock: lock });
+        let pending = request_launch(&executable, &profile, login_mode, self.next_mode)?;
+        self.running = Some(Running { application: None, pending: Some(pending), executable, pid: -1, login_mode, mode: self.next_mode, _lock: lock });
         // The launch request is asynchronous. Keep our guard even if macOS
         // hasn't responded by the deadline: repeated clicks cannot launch twice.
         let running = self.running.as_mut().expect("stored launch request");
@@ -283,6 +373,68 @@ impl Browser {
     #[cfg(not(target_os = "macos"))]
     pub fn open_login(&mut self, home: &Path, app_data: &Path) -> Result<BrowserStatus, String> {
         self.open(home, app_data)
+    }
+
+    /// A read-only, fresh sample; no signal or priority changes. Do not
+    /// report an unavailable/ended browser as consuming zero memory.
+    #[cfg(target_os = "macos")]
+    pub fn resources(&mut self) -> Resources {
+        let Some(running) = self.running.as_mut() else { return Resources::status("idle"); };
+        match running.settle_launch(std::time::Duration::ZERO) {
+            Ok(false) => return Resources::status("pending"),
+            Err(_) => { self.running = None; return Resources::status("unavailable"); }
+            Ok(true) => {}
+        }
+        if running.ended() { self.running = None; return Resources::status("idle"); }
+        let mode = Some(running.mode);
+        let login_mode = running.login_mode;
+        let sample = (|| {
+            let app = running.application.as_ref()?;
+            if !exact_application(app, &running.executable) { return None; }
+            let output = std::process::Command::new("/bin/ps")
+                .args(["-axo", "pid=,ppid=,uid=,rss=,%cpu="])
+                .env("LC_ALL", "C").output().ok()?;
+            if !output.status.success() || running.ended() || !exact_application(app, &running.executable) { return None; }
+            sample_tree(std::str::from_utf8(&output.stdout).ok()?, running.pid, unsafe { libc::geteuid() })
+        })();
+        if let Some(sample) = sample {
+            Resources { state: "running", mode, login_mode, rss_mib: Some(sample.rss_mib),
+                cpu_percent: Some(sample.cpu_percent), process_count: Some(sample.process_count) }
+        } else {
+            Resources { state: "unavailable", mode, login_mode, ..Resources::status("unavailable") }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn resources(&mut self) -> Resources { Resources::status("unsupported") }
+
+    // Explicitly requested cache cleanup: same profile lock and singleton
+    // checks as launch; no auth/cookie/history/local-storage directories.
+    #[cfg(target_os = "macos")]
+    pub fn clear_cache(&mut self, app_data: &Path) -> Result<usize, String> {
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+        if let Some(running) = self.running.as_mut() {
+            match running.settle_launch(std::time::Duration::ZERO) {
+                Ok(true) if running.ended() => { self.running = None; }
+                _ => return Err("请先正常退出 Chromium，再清理缓存。".into()),
+            }
+        }
+        let profile = app_data.join("chatgpt-chromium-poc-profile");
+        let meta = match fs::symlink_metadata(&profile) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.to_string()),
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() { return Err("Chromium Profile 路径不安全。".into()); }
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(profile.join("lingmiao-launch.lock")).map_err(|e| e.to_string())?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 || profile_lock_blocks_launch(&profile) {
+            return Err("Chromium Profile 正在使用或浏览器锁状态不明；不清理。".into());
+        }
+        clear_profile_caches(&profile)
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn clear_cache(&mut self, _app_data: &Path) -> Result<usize, String> {
+        Err("当前平台不支持 Chromium 实验窗口。".into())
     }
 
     // The regular workspace remains in the original Tauri window. A user
@@ -323,6 +475,34 @@ impl Browser {
     }
     #[cfg(not(target_os = "macos"))]
     pub fn shutdown(&mut self) -> bool { true }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clear_profile_caches(profile: &Path) -> Result<usize, String> {
+    fn plain_dir(path: &Path) -> Result<bool, String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
+            Ok(_) => Err(format!("缓存目录不安全：{}", path.file_name().unwrap_or_default().to_string_lossy())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    // Validate every candidate first; never follow a symlink to a different
+    // profile, never remove cookies, Local Storage, IndexedDB or preferences.
+    let mut dirs = Vec::new();
+    let default = profile.join("Default");
+    if plain_dir(&default)? {
+        for name in ["Cache", "Code Cache", "GPUCache"] {
+            let path = default.join(name);
+            if plain_dir(&path)? { dirs.push(path); }
+        }
+    }
+    for name in ["ShaderCache", "GrShaderCache", "DawnGraphiteCache", "DawnWebGPUCache"] {
+        let path = profile.join(name);
+        if plain_dir(&path)? { dirs.push(path); }
+    }
+    for path in &dirs { fs::remove_dir_all(path).map_err(|e| e.to_string())?; }
+    Ok(dirs.len())
 }
 
 #[cfg(test)]
@@ -371,11 +551,19 @@ mod tests {
             println!("native App Mode launched: {}", first.message);
             assert_eq!(first.state, "launched");
             std::thread::sleep(std::time::Duration::from_secs(5));
+            let sample = browser.resources();
+            assert_eq!(sample.state, "running", "native process tree must be sampled");
+            assert!(sample.process_count.unwrap_or(0) >= 1);
+            assert!(sample.rss_mib.unwrap_or(0) > 0);
+            assert!(browser.clear_cache(&data).is_err(), "cache must remain untouched while running");
+            browser.set_mode(ResourceMode::Saving);
             assert_eq!(browser.open(&home, &data).expect("repeated open").state, "reused");
+            assert_eq!(browser.resources().mode, Some(ResourceMode::Balanced), "mode change must not restart");
             assert!(browser.shutdown(), "normal AppKit quit did not complete");
             std::thread::sleep(std::time::Duration::from_secs(2));
             let second = browser.open(&home, &data).expect("reopen after shutdown");
             assert_eq!(second.state, "launched");
+            assert_eq!(browser.resources().mode, Some(ResourceMode::Saving));
             assert!(browser.open_login(&home, &data).is_err(), "must not run two modes concurrently");
             assert!(browser.shutdown(), "quit app mode before login mode");
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -394,7 +582,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel::<LaunchResult>();
         let mut running = Running {
             application: None, pending: Some(receiver), executable: PathBuf::new(),
-            pid: -1, login_mode: false, _lock: lock
+            pid: -1, login_mode: false, mode: ResourceMode::Balanced, _lock: lock
         };
         assert!(!running.settle_launch(std::time::Duration::ZERO).unwrap());
         assert!(running.pending.is_some());
@@ -437,14 +625,55 @@ mod tests {
         assert_eq!(fs::read_link(&lock).unwrap(), PathBuf::from(format!("{host}-{pid}")));
     }
     #[test]
+    fn process_tree_ignores_unrelated_and_other_user_processes() {
+        let sample = sample_tree("10 1 501 1024 10.5\n11 10 501 3072 120.5\n12 11 501 1024 0.5\n20 1 501 999999 99\n13 10 502 999999 99\n14 10 501 999999 NaN\n", 10, 501).unwrap();
+        assert_eq!(sample.rss_mib, 5);
+        assert_eq!(sample.process_count, 3);
+        assert_eq!(sample.cpu_percent, 131.5);
+        assert!(sample_tree("10 1 502 1024 10", 10, 501).is_none());
+    }
+    #[test]
+    fn cleanup_only_removes_allowlisted_regenerable_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path();
+        for dir in ["Default/Cache", "Default/Code Cache", "Default/Local Storage", "Default/Network", "ShaderCache"] {
+            fs::create_dir_all(profile.join(dir)).unwrap();
+            fs::write(profile.join(dir).join("file"), "marker").unwrap();
+        }
+        fs::write(profile.join("Default/Preferences"), "auth settings").unwrap();
+        assert_eq!(clear_profile_caches(profile).unwrap(), 3);
+        assert!(profile.join("Default/Local Storage/file").exists());
+        assert!(profile.join("Default/Network/file").exists());
+        assert!(profile.join("Default/Preferences").exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_symlink_cache_and_preserves_other_files() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let external = temp.path().join("external");
+        fs::create_dir_all(profile.join("Default/Cache")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("keep"), "marker").unwrap();
+        symlink(&external, profile.join("ShaderCache")).unwrap();
+        assert!(clear_profile_caches(&profile).is_err());
+        assert!(external.join("keep").exists());
+        assert!(profile.join("Default/Cache").exists());
+    }
+    #[test]
     fn launch_args_isolate_profile_and_never_enable_debug_or_disable_sandbox() {
         let profile = Path::new("/private/ChatGPT Profile");
-        let args = arguments(profile, false);
+        let args = arguments(profile, false, ResourceMode::Balanced);
         assert_eq!(args[0], "--user-data-dir=/private/ChatGPT Profile");
         assert_eq!(args[1], "--app=https://chatgpt.com/");
-        let login = arguments(profile, true);
+        let login = arguments(profile, true, ResourceMode::Saving);
         assert_eq!(login[0], args[0]);
         assert_eq!(login[1], URL);
+        assert!(args.iter().any(|a| a == "--renderer-process-limit=8"));
+        assert!(arguments(profile, false, ResourceMode::Saving).iter().any(|a| a == "--renderer-process-limit=4"));
+        assert!(!arguments(profile, false, ResourceMode::Performance).iter().any(|a| a.to_string_lossy().starts_with("--renderer-process-limit")));
+        assert!(!login.iter().any(|a| a.to_string_lossy().starts_with("--renderer-process-limit")));
         assert!(!login.iter().any(|a| a.to_string_lossy().starts_with("--app=")));
         assert!(!login.iter().any(|a| a.to_string_lossy().contains("remote-debugging") || a == "--no-sandbox"));
         assert!(!args.iter().any(|a| a.to_string_lossy().contains("remote-debugging") || a == "--no-sandbox"));

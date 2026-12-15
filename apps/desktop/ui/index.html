@@ -15,6 +15,7 @@
   <div class="bar-actions">
     <button id="workspace-refresh" type="button" hidden aria-label="刷新当前工作空间">刷新</button><button id="chatgpt-browser" hidden type="button">浏览器打开</button><span class="connection-status" id="connection-status"><span id="dot"></span><span id="status" role="status">未连接</span></span>
     <button id="enterprise-login" type="button" hidden>企业登录</button>
+    <button type="button" id="chromium-toolbar-warning" class="chromium-toolbar-warning" hidden aria-label="Chromium 内存预警">内存预警</button>
     <button id="settings" aria-label="灵妙设置" aria-controls="panel">设置<span id="update-dot" class="update-dot" hidden aria-label="发现可用更新"></span></button>
   </div>
 </header>
@@ -118,12 +119,46 @@
       </div>
 
     </section>
-    <section class="card" data-pane="general" hidden>
-      <h2>ChatGPT Chromium（实验）</h2>
-      <p class="detail">复用本机 Harness 完整 Chromium，使用独立窗口和独立登录资料；不会替换当前 WebView。</p>
-      <div class="row actions"><button type="button" id="chromium-poc-open">打开 / 复用实验窗口</button><button type="button" id="chromium-poc-login">登录兼容模式</button></div>
-      <p class="detail">如果登录时独立窗口退出，请使用登录兼容模式（完整 Chromium 窗口，同一登录资料）。登录完成后按 ⌘Q 正常退出，再打开实验窗口。</p>
+    <section class="card" id="chromium-settings" data-pane="general" data-macos-only hidden>
+      <div class="row card-heading"><h2>ChatGPT Chromium</h2><span class="scope-tag" id="chromium-resource-state">等待采集</span></div>
+      <div class="chromium-metrics" aria-label="当前受管浏览器资源占用">
+        <div><span>内存（RSS）</span><strong id="chromium-memory">—</strong></div>
+        <div><span>CPU</span><strong id="chromium-cpu">—</strong></div>
+        <div><span>进程</span><strong id="chromium-process-count">—</strong></div>
+      </div>
+      <p class="detail">约每 10 秒采集受管进程树。RSS 可能重复计算共享内存；CPU 100% 约为一个逻辑核。</p>
+      <p class="chromium-warning" id="chromium-resource-warning" role="status" hidden></p>
+      <div class="chromium-controls">
+        <label class="chromium-setting">运行模式
+          <select id="chromium-resource-mode">
+            <option value="balanced">均衡（软限制 8 个渲染进程）</option>
+            <option value="saving">节能（软限制 4 个渲染进程）</option>
+            <option value="performance">性能优先（浏览器默认）</option>
+          </select>
+        </label>
+        <label class="chromium-setting">内存预警阈值
+          <select id="chromium-memory-limit">
+            <option value="1024">1 GiB</option><option value="2048" selected>2 GiB</option><option value="3072">3 GiB</option><option value="4096">4 GiB</option><option value="6144">6 GiB</option><option value="8192">8 GiB</option><option value="0">关闭预警</option>
+          </select>
+        </label>
+      </div>
+      <p class="detail" id="chromium-mode-active">所选模式将在下次启动生效</p>
+      <p class="detail">渲染进程数量是软限制，保留站点隔离、GPU 加速和系统后台节流。内存超限仅提醒，不会自动退出或刷新页面。</p>
+      <label class="auto-check"><input type="checkbox" id="chromium-hide-on-switch" checked>返回工作区时隐藏 Chromium（保留系统后台节流机制）</label>
+      <label class="auto-check"><input type="checkbox" id="chromium-auto-cache">定期清理可再生成缓存（仅完整退出后）</label>
+      <p class="detail" id="chromium-cache-schedule">自动清理未开启。</p>
+      <div class="row actions chromium-actions">
+        <button type="button" class="primary" id="chromium-poc-open">打开 / 复用窗口</button>
+        <button type="button" id="chromium-resource-refresh">刷新资源</button>
+        <button type="button" id="chromium-close" disabled>正常退出</button>
+        <button type="button" id="chromium-cache-clear" disabled>清理缓存</button>
+      </div>
       <p id="chromium-poc-result" class="detail" role="status">缺少运行时请先在 Harness 执行检测和导出。</p>
+      <details id="chromium-advanced" class="chromium-advanced">
+        <summary>高级兼容设置</summary>
+        <div class="row actions"><button type="button" id="chromium-poc-login">登录兼容模式</button><button type="button" id="chromium-webview-fallback">使用系统 WebView</button></div>
+        <p class="detail">登录兼容模式使用完整 Chromium 窗口和相同登录资料，不启用额外渲染进程限制。正常退出后可重新打开独立窗口。系统 WebView 为备用入口，使用自己的登录资料。</p>
+      </details>
     </section>
     <section class="card" id="preferences" data-pane="general" hidden>
       <h2 id="appearance-heading">外观</h2>
