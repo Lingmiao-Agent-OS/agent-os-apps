@@ -16,7 +16,7 @@ test('experimental browser action is shell-only and separate from WebView select
 });
 test('launcher uses dedicated Profile, a direct child, and does not expose CDP', () => {
   assert.match(rust, /chatgpt-chromium-poc-profile/);
-  assert.match(rust, /Command::new\(&executable\)\.args\(arguments\(&profile\)\)/);
+  assert.match(rust, /Command::new\(&executable\)\.args\(arguments\(&profile, login_mode\)\)/);
   assert.match(rust, /LOCK_EX \| libc::LOCK_NB/);
   assert.match(rust, /SingletonLock/);
   assert.match(rust, /child\.try_wait\(/);
@@ -33,4 +33,13 @@ test('Harness discovery record is versioned; no hard-coded Playwright cache or v
   assert.match(rust, /full-chromium/);
   assert.match(rust, /contains\("headless"\)/);
   assert.doesNotMatch(rust.split('#[cfg(test)]')[0], /ms-playwright|chromium-\d+/);
+});
+
+test('login compatibility mode reuses the same isolated profile without App Mode', () => {
+  assert.match(rust, /if login_mode \{ URL\.to_owned\(\) \} else \{ format!\("--app=\{URL\}"\) \}/);
+  assert.match(rust, /current\.login_mode != login_mode/);
+  assert.match(rust, /fn exit_summary/);
+  assert.match(host, /browser\.open_login\(&home, &data\)/);
+  assert.match(ui, /chromium-poc-login.*openChromiumPoc\(true\)/);
+  assert.match(read('apps/desktop/ui/index.html'), /id="chromium-poc-login"/);
 });

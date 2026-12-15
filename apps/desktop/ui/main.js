@@ -330,13 +330,13 @@ document.addEventListener('pointerdown',event=>{
     void invoke('switcher',{open:false}).catch(error=>notice(error?.message||String(error),true));
   }
 });
-async function openChromiumPoc(){
+async function openChromiumPoc(loginMode=false){
   await invoke('switcher',{open:false});
   hideQuickSwitcher();
   const feedback=$('chromium-poc-result');
   feedback.textContent='正在检查并启动 Harness Chromium…';
   try{
-    const result=await invoke('open_chatgpt_chromium_poc');
+    const result=await invoke('open_chatgpt_chromium_poc', {loginMode});
     feedback.textContent=result.message;
   }catch(error){
     await showPanel('settings');
@@ -344,7 +344,8 @@ async function openChromiumPoc(){
     feedback.textContent=(error?.message||String(error))+' 可继续使用原有 ChatGPT 系统 WebView。';
   }
 }
-$('chromium-poc-open').onclick=()=>run(openChromiumPoc);
+$('chromium-poc-open').onclick=()=>run(()=>openChromiumPoc());
+$('chromium-poc-login').onclick=()=>run(()=>openChromiumPoc(true));
 async function selectProduct(next){
   if(next==='chatgpt-chromium'){await openChromiumPoc();return;}
   const opened=await invoke('select_product',{product:next});

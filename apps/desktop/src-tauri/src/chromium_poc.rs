@@ -40,10 +40,11 @@ fn eligible_path(path: &Path) -> bool {
          s.ends_with("/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"))
 }
 
-fn arguments(profile: &Path) -> Vec<std::ffi::OsString> {
+fn arguments(profile: &Path, login_mode: bool) -> Vec<std::ffi::OsString> {
     let mut profile_flag = std::ffi::OsString::from("--user-data-dir=");
     profile_flag.push(profile);
-    vec![profile_flag, format!("--app={URL}").into(), "--no-first-run".into(),
+    let entry = if login_mode { URL.to_owned() } else { format!("--app={URL}") };
+    vec![profile_flag, entry.into(), "--no-first-run".into(),
         "--no-default-browser-check".into(), "--disable-background-mode".into()]
 }
 
@@ -89,6 +90,20 @@ fn request_native_quit(child: &std::process::Child) -> bool {
     })
 }
 
+// Only process exit metadata is retained: no stderr, URLs, credentials, or browsing data.
+#[cfg(target_os = "macos")]
+fn exit_summary(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(signal) = status.signal() {
+        return format!("上次 Chromium 进程被信号 {signal} 终止。");
+    }
+    match status.code() {
+        Some(0) => "上次 Chromium 进程正常退出（退出码 0）。".into(),
+        Some(code) => format!("上次 Chromium 进程异常退出（退出码 {code}）。"),
+        None => "上次 Chromium 进程已经退出，退出原因未知。".into(),
+    }
+}
+
 #[derive(Default)]
 pub struct Browser {
     #[cfg(target_os = "macos")]
@@ -98,15 +113,28 @@ pub struct Browser {
 #[cfg(target_os = "macos")]
 struct Running {
     child: std::process::Child,
+    login_mode: bool,
     _lock: fs::File,
 }
 
 impl Browser {
     #[cfg(target_os = "macos")]
     pub fn open(&mut self, home: &Path, app_data: &Path) -> Result<BrowserStatus, String> {
+        self.open_mode(home, app_data, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_login(&mut self, home: &Path, app_data: &Path) -> Result<BrowserStatus, String> {
+        self.open_mode(home, app_data, true)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_mode(&mut self, home: &Path, app_data: &Path, login_mode: bool) -> Result<BrowserStatus, String> {
         use std::{os::unix::{fs::{OpenOptionsExt, PermissionsExt}, io::AsRawFd}, process::{Command, Stdio}};
-        if let Some(current) = self.running.as_mut() {
-            if current.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        let previous_exit = if let Some(current) = self.running.as_mut() {
+            if let Some(exit) = current.child.try_wait().map_err(|e| e.to_string())? {
+                exit_summary(exit)
+            } else {
                 let activated = objc2::rc::autoreleasepool(|_| {
                     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
                     NSRunningApplication::runningApplicationWithProcessIdentifier(current.child.id() as libc::pid_t)
@@ -115,6 +143,9 @@ impl Browser {
                             application.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
                         }).unwrap_or(false)
                 });
+                if current.login_mode != login_mode {
+                    return Err("另一种 Chromium 实验模式正在运行。已尝试将原窗口切回前台，请在其中使用 ⌘Q 完全退出，再打开所需模式；登录资料会保留。".into());
+                }
                 let message = if activated {
                     "已请求切换至 Chromium 实验窗口；不会创建第二个窗口。"
                 } else {
@@ -122,8 +153,10 @@ impl Browser {
                 };
                 return Ok(BrowserStatus { state: "reused", message: message.into() });
             }
-            self.running = None;
-        }
+        } else {
+            String::new()
+        };
+        self.running = None;
         let runtime = manifest(home)?;
         if !eligible_path(&runtime.browser_path) { return Err("仅支持 Harness 完整 Chromium / Chrome for Testing，不接受 Headless Shell 或常用浏览器。".into()); }
         let executable = runtime.browser_path.canonicalize().map_err(|_| "Chromium 已被移除，请重新运行 Harness 检测。")?;
@@ -142,22 +175,28 @@ impl Browser {
             return Err("另一个灵妙实例正在使用 Chromium Profile，请先关闭它。".into());
         }
         if profile_lock_blocks_launch(&profile) {
-            return Err("Chromium Profile 仍有浏览器锁，请先正常关闭旧实验窗口；不要直接删除锁。".into());
+            return Err(format!("{previous_exit} Chromium Profile 仍有浏览器锁，请先正常退出旧 Chromium 进程；不要直接删除锁。"));
         }
-        let mut child = Command::new(&executable).args(arguments(&profile))
+        let mut child = Command::new(&executable).args(arguments(&profile, login_mode))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().map_err(|e| format!("Chromium 启动失败：{e}"))?;
         std::thread::sleep(std::time::Duration::from_millis(450));
         if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("Chromium 提前退出：{exit}"));
+            return Err(format!("{previous_exit} Chromium 启动后提前退出。{}", exit_summary(exit)));
         }
-        self.running = Some(Running { child, _lock: lock });
-        Ok(BrowserStatus { state: "launched", message: format!("已启动 Chromium {} 独立实验窗口；请在窗口中正常登录 ChatGPT。", runtime.browser_version) })
+        self.running = Some(Running { child, login_mode, _lock: lock });
+        let mode = if login_mode { "完整窗口（登录兼容模式）" } else { "独立实验窗口" };
+        Ok(BrowserStatus { state: "launched", message: format!("{previous_exit} 已启动 Chromium {} {mode}；请在窗口中正常登录 ChatGPT。", runtime.browser_version) })
     }
 
     #[cfg(not(target_os = "macos"))]
     pub fn open(&mut self, _home: &Path, _app_data: &Path) -> Result<BrowserStatus, String> {
         Err("P0 实验暂仅支持 macOS；请使用系统 WebView。".into())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn open_login(&mut self, home: &Path, app_data: &Path) -> Result<BrowserStatus, String> {
+        self.open(home, app_data)
     }
 
     // The regular workspace remains in the original Tauri window. A user
@@ -277,11 +316,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let second = browser.open(&home, &data).expect("reopen after shutdown");
             assert_eq!(second.state, "launched");
+            assert!(browser.open_login(&home, &data).is_err(), "must not run two modes concurrently");
+            assert!(browser.shutdown(), "quit app mode before login mode");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            assert_eq!(browser.open_login(&home, &data).expect("full-window login mode").state, "launched");
+            assert_eq!(browser.open_login(&home, &data).expect("reuse full window").state, "reused");
         }));
         let closed = browser.shutdown();
         assert!(closed, "final native quit did not complete");
         assert!(result.is_ok(), "native POC lifecycle not verified");
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exit_diagnostics_distinguish_normal_error_and_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        assert!(exit_summary(ExitStatus::from_raw(0)).contains("正常退出（退出码 0）"));
+        assert!(exit_summary(ExitStatus::from_raw(1 << 8)).contains("异常退出（退出码 1）"));
+        assert!(exit_summary(ExitStatus::from_raw(libc::SIGSEGV)).contains(&format!("信号 {}", libc::SIGSEGV)));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn profile_lock_allows_only_known_local_dead_owner_recovery() {
@@ -309,9 +363,15 @@ mod tests {
     }
     #[test]
     fn launch_args_isolate_profile_and_never_enable_debug_or_disable_sandbox() {
-        let args = arguments(Path::new("/private/ChatGPT Profile"));
+        let profile = Path::new("/private/ChatGPT Profile");
+        let args = arguments(profile, false);
         assert_eq!(args[0], "--user-data-dir=/private/ChatGPT Profile");
         assert_eq!(args[1], "--app=https://chatgpt.com/");
+        let login = arguments(profile, true);
+        assert_eq!(login[0], args[0]);
+        assert_eq!(login[1], URL);
+        assert!(!login.iter().any(|a| a.to_string_lossy().starts_with("--app=")));
+        assert!(!login.iter().any(|a| a.to_string_lossy().contains("remote-debugging") || a == "--no-sandbox"));
         assert!(!args.iter().any(|a| a.to_string_lossy().contains("remote-debugging") || a == "--no-sandbox"));
     }
 }

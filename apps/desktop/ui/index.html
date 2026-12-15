@@ -121,7 +121,8 @@
     <section class="card" data-pane="general" hidden>
       <h2>ChatGPT Chromium（实验）</h2>
       <p class="detail">复用本机 Harness 完整 Chromium，使用独立窗口和独立登录资料；不会替换当前 WebView。</p>
-      <div class="row actions"><button type="button" id="chromium-poc-open">打开 / 复用实验窗口</button></div>
+      <div class="row actions"><button type="button" id="chromium-poc-open">打开 / 复用实验窗口</button><button type="button" id="chromium-poc-login">登录兼容模式</button></div>
+      <p class="detail">如果登录时独立窗口退出，请使用登录兼容模式（完整 Chromium 窗口，同一登录资料）。登录完成后按 ⌘Q 正常退出，再打开实验窗口。</p>
       <p id="chromium-poc-result" class="detail" role="status">缺少运行时请先在 Harness 执行检测和导出。</p>
     </section>
     <section class="card" id="preferences" data-pane="general" hidden>

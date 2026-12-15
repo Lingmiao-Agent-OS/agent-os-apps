@@ -1230,14 +1230,14 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 // Only the bundled shell can request the human-operated P0 browser.
 #[tauri::command]
-async fn open_chatgpt_chromium_poc(webview: Webview, app: AppHandle) -> Result<chromium_poc::BrowserStatus, String> {
+async fn open_chatgpt_chromium_poc(webview: Webview, app: AppHandle, login_mode: Option<bool>) -> Result<chromium_poc::BrowserStatus, String> {
     trusted(&webview)?;
     tauri::async_runtime::spawn_blocking(move || {
         let home = app.path().home_dir().map_err(error)?;
         let data = app.path().app_data_dir().map_err(error)?;
         let host = app.state::<Host>();
         let mut browser = host.chromium_poc.lock().map_err(error)?;
-        browser.open(&home, &data)
+        if login_mode.unwrap_or(false) { browser.open_login(&home, &data) } else { browser.open(&home, &data) }
     }).await.map_err(error)?
 }
 

@@ -45,6 +45,7 @@ try{
           case 'connect':case 'panel':case 'switcher':return;
           case 'open_chatgpt_chromium_poc':
             if(window.__flags.pocMissing)throw Error('未发现 Harness Chromium 运行时记录');
+            if(args.loginMode){window.__flags.pocOpened=true;return {state:'launched',message:'已启动 Chromium 完整窗口（登录兼容模式）。'};}
             return {state:window.__flags.pocOpened?'reused':'launched',message:window.__flags.pocOpened?'Chromium 实验窗口已运行，不会创建第二个窗口。':(window.__flags.pocOpened=true,'已启动 Chromium 独立实验窗口。')};
           case 'health':return running.health;
           case 'start_local':return running;
@@ -145,6 +146,10 @@ try{
     await includes(page,'#chromium-poc-result','已启动 Chromium 独立实验窗口');
     await page.locator('#chromium-poc-open').click();
     await includes(page,'#chromium-poc-result','不会创建第二个窗口');
+    await visible(page,'#chromium-poc-login');
+    await page.locator('#chromium-poc-login').click();
+    await includes(page,'#chromium-poc-result','登录兼容模式');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='open_chatgpt_chromium_poc'&&c.args.loginMode===true)),true);
     await page.evaluate(()=>{window.__flags.pocMissing=true;});
     await page.locator('#chromium-poc-open').click();
     await includes(page,'#chromium-poc-result','可继续使用原有 ChatGPT 系统 WebView');
