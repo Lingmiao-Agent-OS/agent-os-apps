@@ -414,6 +414,12 @@ async fn run(command: Command, timeout: Duration, step: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(&result.stdout).trim().to_owned())
 }
 
+fn configure_cached_fetch(npm: &mut Command) {
+    npm.args(["--prefer-offline", "--prefer-online=false", "--offline=false",
+        "--fetch-timeout=30000", "--fetch-retries=2", "--fetch-retry-mintimeout=1500",
+        "--fetch-retry-maxtimeout=5000"]);
+}
+
 // Apply only to this installation. Revalidate package metadata so newly
 // published dependencies do not fail with ETARGET due to stale cache entries.
 // Retain the user's registry and network settings; do not clear the cache.
@@ -806,11 +812,20 @@ pub(super) async fn prepare_git(home: &Path, _reinstall: bool) -> Result<String,
     {
         if let Some(brew) = executable("brew", home) {
             let mut install = Command::new(brew); install.args(["install", "git"]);
-            run(install, Duration::from_secs(600), "安装 Git").await?;
-        } else {
+            install.env("HOMEBREW_NO_AUTO_UPDATE", "1");
+            let _ = run(install, Duration::from_secs(300), "安装 Git").await;
+            if let Ok(version) = check_git(home).await { return Ok(version); }
+            crate::diagnostics::note("git-fallback", "Homebrew -> Apple Command Line Tools");
+        }
+        {
             let mut install = Command::new("/usr/bin/xcode-select"); install.arg("--install");
             run(install, Duration::from_secs(10), "请求安装 Xcode 命令行工具").await?;
-            return Err("已请求系统安装 Git 所需的命令行工具；请完成系统安装提示后重新检查。".into());
+            crate::diagnostics::note("git-setup", "等待系统安装命令行工具");
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if let Ok(version) = check_git(home).await { return Ok(version); }
+            }
+            return Err("尚未检测到 Git，请完成 Apple 命令行工具安装后重新检查。".into());
         }
     }
     #[cfg(target_os="linux")]
@@ -925,6 +940,27 @@ impl InstallReporter {
         }
     }
 
+    fn seed_event(&self, kind: &'static str) {
+        crate::diagnostics::note("npm-cache",kind);
+        if let Some(p)=self.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() { Self::append(p,kind); }
+    }
+
+    fn locked_install(&self) {
+        crate::diagnostics::note("npm-install", "locked-ci");
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Self::append(p, "lockedInstall");
+        }
+    }
+
+    fn npm_attempt(&self, refresh: bool) {
+        let kind = if refresh { "registryRefresh" } else { "cacheFirst" };
+        crate::diagnostics::note("npm-fetch-policy", kind);
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.npm_error_code = None;
+            Self::append(p, kind);
+        }
+    }
+
     fn observe(&self, bytes: &[u8]) {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -984,6 +1020,8 @@ fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> St
 fn classify_install_output(bytes: &[u8]) -> &'static str {
     let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     if line.contains("npm error") || line.contains("npm err!") { "npmError" }
+    else if line.contains("npm http") && line.contains("attempt") && line.contains("failed") { "networkRetry" }
+    else if line.contains("npm http") && (line.contains("cache hit") || line.contains("npm http cache")) { "cacheHit" }
     else if line.contains("node-gyp") || line.contains("prebuild-install") || line.contains("gyp info") { "nativeModules" }
     else if line.contains("npm http fetch") || line.contains("npm http cache") { "fetching" }
     else if line.contains("npm info run") || line.contains("postinstall") { "lifecycle" }
@@ -1217,6 +1255,73 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
     install_or_repair_with_progress(root, home, expected, release, response, reporter, confirmed_from, false).await
 }
 
+// The descriptor and lock are inside the authenticated release. Never read
+// a remote manifest or trust filenames from the downloaded archive.
+async fn seed_dependencies(package: &Path, root: &Path) -> Result<Option<Vec<u8>>, String> {
+    use base64::Engine;
+    let descriptor = package.join("scripts/release/npm-seed.json");
+    if !descriptor.is_file() { return Ok(None); }
+    let meta: Value = serde_json::from_slice(&fs::read(descriptor).map_err(crate::error)?).map_err(crate::error)?;
+    let digest = meta["sha256"].as_str().ok_or("缺少缓存摘要")?;
+    if digest.len()!=64 || !digest.bytes().all(|x|x.is_ascii_hexdigit()) || meta["schema"]!=1 {
+        return Err("缓存描述无效".into());
+    }
+    let dir = root.join("npm-seeds");
+    fs::create_dir_all(&dir).map_err(crate::error)?;
+    let file = dir.join(format!("{digest}.tar"));
+    let sha = |data: &[u8]| -> String { Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect() };
+    let valid = file.metadata().is_ok_and(|m|m.len() <= DEPENDENCY_LIMIT)
+        && fs::read(&file).is_ok_and(|b|sha(&b) == digest);
+    let temp = tempfile::tempdir_in(&dir).map_err(crate::error)?;
+    if !valid {
+        let url = format!("{DEPENDENCY_MIRROR}/npm/{digest}/common.tar");
+        let part = temp.path().join("seed.tar");
+        tokio::time::timeout(Duration::from_secs(45),fetch_dependency_attempt("npm", DEPENDENCY_MIRROR_HOST,
+            &url, "common.tar", digest, &part, None, true)).await.map_err(|_|"公共缓存超时")??;
+        if file.exists() { fs::remove_file(&file).map_err(crate::error)?; }
+        fs::rename(&part, &file).map_err(crate::error)?;
+    }
+    let data = fs::read(&file).map_err(crate::error)?;
+    if sha(&data) != digest { return Err("缓存校验失败".into()); }
+    let lock_path = package.join("npm-shrinkwrap.json");
+    let original = fs::read(&lock_path).map_err(crate::error)?;
+    let mut lock: Value = serde_json::from_slice(&original).map_err(crate::error)?;
+    let packages = lock["packages"].as_object_mut().ok_or("缺少依赖锁")?;
+    let mut index = std::collections::HashMap::new();
+    let out = package.join(".verified-seed");
+    fs::create_dir(&out).map_err(crate::error)?;
+    let mut pos: usize = 0;
+    while pos + 512 <= data.len() {
+        let hdr = &data[pos..pos+512];
+        if hdr.iter().all(|&b|b==0) { break; }
+        let len = usize::from_str_radix(std::str::from_utf8(&hdr[124..135]).map_err(crate::error)?,8).map_err(crate::error)?;
+        pos += 512;
+        if len==0 || len>8*1024*1024 || pos+len>data.len() || hdr[156]!=b'0' {
+            return Err("依赖缓存格式无效".into());
+        }
+        let bytes = &data[pos..pos+len];
+        let key = format!("sha512-{}",base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes)));
+        let name = format!("{}.tgz",sha(bytes));
+        fs::write(out.join(&name),bytes).map_err(crate::error)?;
+        index.insert(key,format!("file:.verified-seed/{name}"));
+        pos += len.div_ceil(512)*512;
+    }
+    if meta["count"].as_u64() != Some(index.len() as u64) || index.is_empty() { return Err("缓存数量不符".into()); }
+    let mut hits=0;
+    for item in packages.values_mut() {
+        if let Some(local) = item["integrity"].as_str().and_then(|key|index.get(key)) {
+            item["resolved"]=Value::String(local.clone());
+            hits+=1;
+        }
+    }
+    crate::diagnostics::note("npm-seed",format!("cacheHit={valid}; matched={hits}"));
+    if hits==0 { return Ok(None); }
+    let mut updated = tempfile::NamedTempFile::new_in(package).map_err(crate::error)?;
+    serde_json::to_writer(&mut updated,&lock).map_err(crate::error)?;
+    updated.persist(lock_path).map_err(crate::error)?;
+    Ok(Some(original))
+}
+
 pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>, reinstall: bool) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
@@ -1244,19 +1349,91 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
     reporter.phase("downloading");
     download(response,&release, archive.as_file_mut(), reporter).await?;
     let (node, _, _) = ensure_runtime(home, Some(reporter)).await?;
-    let mut npm = npm_command(&node, home)?;
-    let stage = tempfile::Builder::new()
-        .prefix("package-")
-        .tempdir_in(root)
-        .map_err(crate::error)?;
-    configure_registry_fetch(&mut npm);
-    npm.args(["install", "--global", "--prefix"])
-        .arg(stage.path())
-        .args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"])
-        .arg(archive.path())
-        .current_dir(stage.path());
     reporter.phase("dependencies");
-    run_install(npm, Duration::from_secs(600), reporter, "安装 CloudCLI npm 依赖").await?;
+    let started = Instant::now();
+    let mut refresh = false;
+    let stage = loop {
+        let mut npm = npm_command(&node, home)?;
+        let stage = tempfile::Builder::new().prefix("package-").tempdir_in(root).map_err(crate::error)?;
+        if refresh {
+            configure_registry_fetch(&mut npm);
+        } else {
+            configure_cached_fetch(&mut npm);
+        }
+        #[cfg(windows)]
+        if let Some((git, _, _)) = verified_windows_git(home).await {
+            npm.env("npm_config_git", git);
+        }
+        #[cfg(target_os="macos")]
+        if let Some(git) = ["/opt/homebrew/bin/git","/usr/local/bin/git"].iter().find(|p| Path::new(p).is_file()) {
+            if env::var_os("npm_config_git").is_none() { npm.env("npm_config_git", *git); }
+        }
+        // The release digest was verified before any extraction. Use a fresh
+        // temporary directory and keep npm's legacy path for pre-lock releases.
+        let unpack = tempfile::tempdir_in(root).map_err(crate::error)?;
+        let mut tar = Command::new(native_tar()?);
+        tar.arg("-xzf").arg(archive.path()).arg("-C").arg(unpack.path());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            tar.creation_flags(0x08000000);
+        }
+        run(tar, Duration::from_secs(60), "解压已校验的 CloudCLI 安装包").await?;
+        let extracted = unpack.path().join("package");
+        let locked = extracted.join("npm-shrinkwrap.json").is_file();
+        let package = package_dir(stage.path());
+        let mut original = None;
+        let mut saved_lock = None;
+        if locked {
+            fs::create_dir_all(package.parent().ok_or("安装路径无效")?).map_err(crate::error)?;
+            fs::rename(extracted, &package).map_err(crate::error)?;
+            verify_package(stage.path(), &release.version)?;
+            let manifest = package.join("package.json");
+            let bytes = fs::read(&manifest).map_err(crate::error)?;
+            let mut meta: Value = serde_json::from_slice(&bytes).map_err(crate::error)?;
+            // Root npm ci would otherwise run the repository-only Husky setup.
+            if let Some(obj) = meta.as_object_mut() { obj.remove("devDependencies"); }
+            if let Some(scripts) = meta.get_mut("scripts").and_then(Value::as_object_mut) {
+                scripts.remove("prepare");
+            }
+            fs::write(&manifest, serde_json::to_vec(&meta).map_err(crate::error)?).map_err(crate::error)?;
+            original = Some((manifest, bytes));
+            if package.join("scripts/release/npm-seed.json").is_file() {
+                reporter.seed_event("seedChecking");
+                match seed_dependencies(&package,root).await {
+                    Ok(Some(bytes)) => { saved_lock=Some(bytes); reporter.seed_event("seedVerified"); },
+                    _ => { reporter.seed_event("seedFallback"); }
+                }
+            }
+            npm.args(["ci", "--omit=dev", "--global=false"]).current_dir(&package);
+        } else {
+            npm.args(["install", "--global", "--prefix"]).arg(stage.path())
+                .arg(archive.path()).current_dir(stage.path());
+        }
+        npm.args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"]);
+        let remaining = Duration::from_secs(600).saturating_sub(started.elapsed());
+        if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
+        reporter.npm_attempt(refresh);
+        if locked { reporter.locked_install(); }
+        match run_install(npm, remaining, reporter, "安装 CloudCLI npm 依赖").await {
+            Ok(()) => {
+                if let Some(bytes) = saved_lock {
+                    fs::write(package.join("npm-shrinkwrap.json"),bytes).map_err(crate::error)?;
+                }
+                let seed_dir=package.join(".verified-seed");
+                if seed_dir.exists() { fs::remove_dir_all(seed_dir).map_err(crate::error)?; }
+                if let Some((manifest, bytes)) = original { fs::write(manifest, bytes).map_err(crate::error)?; }
+                break stage;
+            },
+            Err(error) => {
+                let code = reporter.snapshot().and_then(|p|p.npm_error_code);
+                if locked || refresh || code != Some("ETARGET") || started.elapsed() >= Duration::from_secs(570) {
+                    return Err(error);
+                }
+                refresh = true;
+            }
+        }
+    };
     reporter.phase("verifying");
     let entry = verify_package(stage.path(), &release.version)?;
     let probe_home = tempfile::tempdir_in(root).map_err(crate::error)?;
@@ -1310,6 +1487,24 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn npm_cached_retry_does_not_retain_errors_or_urls() {
+        let mut cmd = super::Command::new("npm");
+        super::configure_cached_fetch(&mut cmd);
+        let args: Vec<_> = cmd.get_args().map(|s|s.to_str().unwrap()).collect();
+        assert!(args.contains(&"--prefer-offline") && args.contains(&"--offline=false"));
+        assert!(!args.iter().any(|s|s.contains("registry")));
+        let r = super::InstallReporter::default();
+        r.begin("a".into(),"1".into());
+        r.npm_attempt(false);
+        r.observe_npm_error(b"npm error code ETARGET");
+        assert_eq!(r.snapshot().unwrap().npm_error_code,Some("ETARGET"));
+        r.npm_attempt(true);
+        assert_eq!(r.snapshot().unwrap().npm_error_code,None);
+        assert_eq!(super::classify_install_output(b"npm http fetch GET https://secret attempt 1 failed"), "networkRetry");
+        assert_eq!(super::classify_install_output(b"npm http fetch GET 200 https://secret (cache hit)"), "cacheHit");
+    }
+
     #[test]
     fn registry_fetch_revalidates_metadata_with_bounded_retries() {
         let mut npm = super::Command::new("npm");
