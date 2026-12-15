@@ -12,9 +12,9 @@
 - 当前 CNB APP 主干 1.2.4 与 GitHub 1.2.18 不等价。各自从本地主干分支作小范围实验移植，不同步旧 IAM 文件；不得合并 CNB 分支到新版基线。
 
 ## 本机运行（Apple Silicon）
-1. 在 Harness 实验分支根目录，先确认原生 node（node -p process.arch，应为 arm64）。
+1. 使用 Harness 已发布 v3.0.6（main commit `be31e9b9bf14444954c829c9ff3291440e9f46e6`）或其后兼容版本；确认原生 node（`node -p process.arch`，应为 arm64）。源码检查目录可放外置盘，避免占用用户主目录；例如 `/Volumes/DevSpace/Agent-OS/harness-chromium-poc`，不是强制路径。
 2. 执行现有 Browser Doctor 检测。若缺失完整 Chromium，按 Doctor 返回的显式安装方案操作，随后重试，禁止默认重复下载。
-3. 运行 `node plugins/lingmiao-ai-bridge/providers/browser/export-browser-runtime.mjs`。打印路径、版本、架构和类型，写入 ~/.lingmiao/browser-runtime-v1.json；若缓存升级/删除，重新导出。未自动安装/更新，不表示安全更新检测已完成。
+3. 从 Harness 根目录运行下列命令。`PLAYWRIGHT_BROWSERS_PATH` 使用用户既有缓存位置（例为外置盘，不使用硬编码 revision）。只在明确提示缺失兼容版本时执行安装命令，再重新导出；`PLAYWRIGHT_SKIP_BROWSER_GC=1` 防止官方安装器自动回收旧缓存。导出成功才启动实验；如果导出失败，旧记录可能仍存在，不应继续用旧记录登录。\n\n```bash\nexport PLAYWRIGHT_BROWSERS_PATH=/Volumes/DevSpace/Relocated/ms-playwright\nexport PLAYWRIGHT_SKIP_BROWSER_GC=1\nnode plugins/lingmiao-ai-bridge/providers/browser/export-browser-runtime.mjs\n# 仅当检测提示必须安装匹配运行时时：\n# playwright-cli install-browser chromium\n# node plugins/lingmiao-ai-bridge/providers/browser/export-browser-runtime.mjs\n```\n\n    导出打印路径、版本、架构和类型，写入 `~/.lingmiao/browser-runtime-v1.json`（小型非秘密记录）；缓存升级/删除后重新导出。不自动安装/更新，不代表已完成浏览器安全更新检查。CloudCLI #94 的 Linux CNB 实际测试证实 CLI 0.1.25 对应该驱动清单版本 159.0.8154.6、revision 1255；不将此 revision 硬编码至 APP。
 4. 在 APP GitHub 实验分支根目录运行 `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`，然后 `cargo run --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`（或现有预览构建产物）。不要用正式发行流水线。
 5. 点击工作空间 ChatGPT · Chromium（实验），或常规设置打开/复用实验窗口。直接在 ChatGPT 官方页面正常登录；首次登录需要用户完成，禁止从其它 profile 复制登录态。验证重复点击不新增窗口，正常关闭后重开，退出灵妙后重启；用户主动退出登录不得恢复旧会话。
 
@@ -35,5 +35,5 @@ Tauri 2 系统 WebView 与普通 Chromium 可执行程序并无可直接嵌入 N
 - https://github.com/tauri-apps/tauri/releases
 - https://github.com/chromiumembedded/cef
 
-## 当前环境证据
+## CI 运行时契约接续（2026-12-15）\n原生 macOS 实验此前以 Playwright 1.61.1 / revision 1228 完成进程生命周期测试。本轮验证改用 Harness 3.0.6 官方主干提交、Playwright CLI 0.1.25 与隔离 runner 缓存；实际 exporter 的 JSON 被原生测试读取，测试同时交叉核对浏览器实际版本。原生启动失败不再被标记为可忽略；真实匿名 ChatGPT 公网探测仍单独保留证据，无法正常访问不算通过真实页面验收。\n\n## 当前环境证据
 本任务执行环境为 Linux x86_64，非 Apple Silicon 桌面；Playwright Python 包存在但其 Chromium 可执行文件不存在，系统 chromium 包装器也缺真实二进制；没有显示服务或 Rust 编译器。本地只能进行源代码/JS 检查，不能将其记作真机、ChatGPT 登录或真实渲染通过。
