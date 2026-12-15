@@ -1,0 +1,144 @@
+// P0 only: a separate, human-operated Chromium App Mode window.
+// It deliberately has no CDP listener, WebView bridge, or automatic login.
+use serde::{Deserialize, Serialize};
+use std::{fs, path::{Path, PathBuf}};
+
+pub const URL: &str = "https://chatgpt.com/";
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    schema_version: u32,
+    browser_path: PathBuf,
+    browser_version: String,
+    platform: String,
+    arch: String,
+    kind: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserStatus {
+    state: &'static str,
+    message: String,
+}
+
+fn manifest(home: &Path) -> Result<Manifest, String> {
+    let path = home.join(".lingmiao/browser-runtime-v1.json");
+    let info = fs::symlink_metadata(&path).map_err(|_| "未发现 Harness Chromium 运行时记录，请先运行 Harness export-browser-runtime.mjs。")?;
+    if !info.is_file() || info.len() > 16384 { return Err("运行时记录无效".into()); }
+    let value: Manifest = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|_| "运行时记录格式无效")?;
+    if value.schema_version != 1 || value.kind != "full-chromium" || value.platform != "darwin"
+        || value.arch != std::env::consts::ARCH || value.browser_version.is_empty() {
+        return Err("运行时不符合 macOS 原生架构的完整 Chromium 要求".into());
+    }
+    Ok(value)
+}
+
+fn eligible_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    path.is_absolute() && !s.to_ascii_lowercase().contains("headless") &&
+        (s.ends_with("/Chromium.app/Contents/MacOS/Chromium") ||
+         s.ends_with("/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"))
+}
+
+fn arguments(profile: &Path) -> Vec<std::ffi::OsString> {
+    let mut profile_flag = std::ffi::OsString::from("--user-data-dir=");
+    profile_flag.push(profile);
+    vec![profile_flag, format!("--app={URL}").into(), "--no-first-run".into(),
+        "--no-default-browser-check".into(), "--disable-background-mode".into()]
+}
+
+#[derive(Default)]
+pub struct Browser {
+    #[cfg(target_os = "macos")]
+    running: Option<Running>,
+}
+
+#[cfg(target_os = "macos")]
+struct Running {
+    child: std::process::Child,
+    _lock: fs::File,
+}
+
+impl Browser {
+    #[cfg(target_os = "macos")]
+    pub fn open(&mut self, home: &Path, app_data: &Path) -> Result<BrowserStatus, String> {
+        use std::{os::unix::{fs::{OpenOptionsExt, PermissionsExt}, io::AsRawFd}, process::{Command, Stdio}};
+        if let Some(current) = self.running.as_mut() {
+            if current.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Ok(BrowserStatus { state: "reused", message: "Chromium 实验窗口已运行，请通过 Dock 或系统窗口切换返回；不会创建第二个窗口。".into() });
+            }
+            self.running = None;
+        }
+        let runtime = manifest(home)?;
+        if !eligible_path(&runtime.browser_path) { return Err("仅支持 Harness 完整 Chromium / Chrome for Testing，不接受 Headless Shell 或常用浏览器。".into()); }
+        let executable = runtime.browser_path.canonicalize().map_err(|_| "Chromium 已被移除，请重新运行 Harness 检测。")?;
+        if !eligible_path(&executable) || !executable.is_file() || fs::metadata(&executable).map_err(|e| e.to_string())?.permissions().mode() & 0o111 == 0 {
+            return Err("Chromium 可执行文件不可用".into());
+        }
+        let profile = app_data.join("chatgpt-chromium-poc-profile");
+        fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+        if fs::symlink_metadata(&profile).map_err(|e| e.to_string())?.file_type().is_symlink() { return Err("拒绝符号链接 Profile".into()); }
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        let lock = fs::OpenOptions::new().read(true).write(true).create(true)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(profile.join("lingmiao-launch.lock")).map_err(|e| e.to_string())?;
+        // Serialize independent app instances. Chromium additionally owns its
+        // native profile singleton. Never remove its lock or kill unknown PIDs.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("另一个灵妙实例正在使用 Chromium Profile，请先关闭它。".into());
+        }
+        if fs::symlink_metadata(profile.join("SingletonLock")).is_ok() {
+            return Err("Chromium Profile 仍有浏览器锁，请先正常关闭旧实验窗口；不要直接删除锁。".into());
+        }
+        let mut child = Command::new(&executable).args(arguments(&profile))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map_err(|e| format!("Chromium 启动失败：{e}"))?;
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("Chromium 提前退出：{exit}"));
+        }
+        self.running = Some(Running { child, _lock: lock });
+        Ok(BrowserStatus { state: "launched", message: format!("已启动 Chromium {} 独立实验窗口；请在窗口中正常登录 ChatGPT。", runtime.browser_version) })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn open(&mut self, _home: &Path, _app_data: &Path) -> Result<BrowserStatus, String> {
+        Err("P0 实验暂仅支持 macOS；请使用系统 WebView。".into())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn shutdown(&mut self) {
+        if let Some(mut running) = self.running.take() {
+            if matches!(running.child.try_wait(), Ok(None)) {
+                // Ask only the known child to terminate. Never touch other
+                // Chromium sessions; don't force-kill a browser writing data.
+                unsafe { libc::kill(running.child.id() as libc::pid_t, libc::SIGTERM); }
+                for _ in 0..20 {
+                    if !matches!(running.child.try_wait(), Ok(None)) { return; }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn shutdown(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_full_browser_bundle_is_eligible() {
+        assert!(eligible_path(Path::new("/cache/chromium-1200/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")));
+        assert!(eligible_path(Path::new("/cache/chromium-1200/chrome-mac/Chromium.app/Contents/MacOS/Chromium")));
+        assert!(!eligible_path(Path::new("/cache/chromium_headless_shell-1/Chromium.app/Contents/MacOS/Chromium")));
+        assert!(!eligible_path(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")));
+        assert!(!eligible_path(Path::new("Chromium.app/Contents/MacOS/Chromium")));
+    }
+    #[test]
+    fn launch_args_isolate_profile_and_never_enable_debug_or_disable_sandbox() {
+        let args = arguments(Path::new("/private/ChatGPT Profile"));
+        assert_eq!(args[0], "--user-data-dir=/private/ChatGPT Profile");
+        assert_eq!(args[1], "--app=https://chatgpt.com/");
+        assert!(!args.iter().any(|a| a.to_string_lossy().contains("remote-debugging") || a == "--no-sandbox"));
+    }
+}
