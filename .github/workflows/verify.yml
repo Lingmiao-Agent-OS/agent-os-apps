@@ -99,3 +99,11 @@ jobs:
           path: chatgpt-poc-evidence/
           retention-days: 14
           if-no-files-found: warn
+
+  windows-session-native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml catalog
+      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml single_instance

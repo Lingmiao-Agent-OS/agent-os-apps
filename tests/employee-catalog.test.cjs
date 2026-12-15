@@ -113,3 +113,48 @@ test('unverified desktop login and confirmed lack of download permission have di
     {employee:{},catalogPhase:'idle',deliveryStatus:'ready'});
   assert.match(checked(null,''),/没有工作台下载权限/);
 });
+
+
+test('uncertain rotation is distinct from explicit logout and startup terminal state is not retried',async()=>{
+  const vm=require('node:vm');
+  const ui=read('apps/desktop/ui/main.js');
+  const code=ui.slice(ui.indexOf('let retryRestore='),ui.indexOf("$('catalog-refresh').onclick"));
+  const calls=[],feedback=[];
+  const ctx=vm.createContext({
+    catalogEpoch:0,catalogPhase:'idle',employee:{username:'fixture'},catalogKeepaliveBusy:false,
+    busy:false,listing:false,active:null,deliveryStatus:'ready',
+    catalogControls(){},catalogFeedback(s){feedback.push(s);},clearRows(){},clearDelivery(){},render(){},$:()=>({}),
+    async invoke(cmd){
+      calls.push(cmd);
+      if(cmd==='catalog_keepalive')return 'reauth';
+      if(cmd==='catalog_restore')throw Error('企业续期结果无法确认，为保护账号安全，请重新验证企业账号。');
+    }
+  });
+  vm.runInContext(code,ctx);
+  await ctx.keepCatalogAlive();
+  assert.equal(ctx.employee,null);
+  assert.ok(feedback.at(-1).includes('续期结果无法确认'));
+  assert.deepEqual(calls,['catalog_keepalive','catalog_expire']);
+  await ctx.restoreCatalog();
+  assert.equal(ctx.catalogPhase,'idle');
+  await ctx.keepCatalogAlive();
+  assert.deepEqual(calls,['catalog_keepalive','catalog_expire','catalog_restore']);
+});
+
+test('process lease precedes native auth and rotating credentials are journaled before dispatch',()=>{
+  const main=read('apps/desktop/src-tauri/src/main.rs');
+  const rust=read('apps/desktop/src-tauri/src/catalog/account.rs');
+  const lock=read('apps/desktop/src-tauri/src/single_instance.rs');
+  const setup=main.slice(main.indexOf('fn main() {'));
+  assert.ok(setup.indexOf('InstanceGuard::acquire')<setup.indexOf('account.keepalive().await'));
+  assert.match(lock,/try_lock\(\)/);
+  assert.match(lock,/TryLockError::WouldBlock/);
+  const renew=rust.slice(rust.indexOf('async fn renew('),rust.indexOf('async fn revoke('));
+  assert.ok(renew.indexOf('self.persist(true)?')<renew.indexOf('.send().await'));
+  assert.ok(renew.indexOf('self.refresh = rotated')<renew.lastIndexOf('self.persist(false)?'));
+  assert.ok(renew.lastIndexOf('self.persist(false)?')<renew.lastIndexOf('self.verify().await?'));
+  assert.match(renew,/Err\(_\) => return Err\(RECOVERY_REQUIRED.into\(\)\)/);
+  const expire=main.slice(main.indexOf('async fn catalog_expire'),main.indexOf('async fn catalog_logout'));
+  assert.match(expire,/discard_terminal/);
+  assert.doesNotMatch(expire,/session\.logout/);
+});

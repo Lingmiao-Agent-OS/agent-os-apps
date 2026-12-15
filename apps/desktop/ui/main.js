@@ -924,7 +924,7 @@ $('app-download').onclick=async()=>{
   try{
     const file=await invoke('desktop_update_download',{selection});
     downloadedVersion=version;
-    $('app-download-result').textContent='安装包校验完成：'+file+'。请先保存工作，再手动安装；系统可能要求确认来源。';
+    $('app-download-result').textContent='安装包校验完成：'+file+'。请先保存工作，并通过托盘菜单「退出灵妙」完全退出旧版（关闭窗口仅隐藏），再手动安装；系统可能要求确认来源。';
     renderAppProgress({version,phase:'complete',running:false,receivedBytes:status.size,totalBytes:status.size});
   }catch(e){
     $('app-download-result').textContent='下载未完成：'+(e?.message||String(e))+'。可重试，或点击「浏览器下载」。';
@@ -1221,7 +1221,7 @@ $('catalog-cancel').onclick=async()=>{
   catalogControls();
 };
 // Only failed startup restores are retried. Never undo an explicit sign-out or cancellation.
-let retryRestore=false;
+let retryRestore=false,catalogKeepaliveNotice='';
 async function restoreCatalog(){
   if(employee||!['idle','recovery'].includes(catalogPhase))return;
   retryRestore=false;
@@ -1234,7 +1234,10 @@ async function restoreCatalog(){
     catalogPhase='idle';catalogControls();
   }catch(error){
     if(epoch!==catalogEpoch)return;
-    retryRestore=true;catalogPhase='recovery';catalogFeedback(error?.message||String(error),true);catalogControls();
+    const message=error?.message||String(error);
+    const terminal=message==='企业登录已失效，请重新登录。'||message==='企业续期结果无法确认，为保护账号安全，请重新验证企业账号。';
+    retryRestore=!terminal;catalogPhase=terminal?'idle':'recovery';
+    catalogFeedback(message,true);catalogControls();
   }
 }
 async function keepCatalogAlive(){
@@ -1246,10 +1249,23 @@ async function keepCatalogAlive(){
     const result=await invoke('catalog_keepalive');
     if(epoch!==catalogEpoch||!employee||catalogPhase!=='idle')return;
     if(result==='expired')await leaveCatalog(false,true);
-    else if(result==='ready'&&deliveryStatus==='error')void refreshDelivery(false);
-  }catch{
+    else if(result==='reauth')await leaveCatalog(false,'uncertain');
+    else if(result==='ready'){
+      if(catalogKeepaliveNotice){
+        if($('catalog-feedback').textContent===catalogKeepaliveNotice)catalogFeedback('');
+        catalogKeepaliveNotice='';
+        catalogControls();
+      }
+      if(deliveryStatus==='error')void refreshDelivery(false);
+    }
+  }catch(error){
     // Transport, vault or profile verification failure is not proof of expiry.
     // Keep the UI intact and retry; APIs continue to enforce live permissions.
+    if(epoch===catalogEpoch&&employee){
+      catalogKeepaliveNotice='企业会话待恢复：'+(error?.message||String(error));
+      catalogFeedback(catalogKeepaliveNotice,true);
+      $('catalog-status').textContent='待恢复';
+    }
   }finally{catalogKeepaliveBusy=false;}
 }
 function clearCatalogWorkspace(){
@@ -1260,16 +1276,16 @@ function clearCatalogWorkspace(){
 }
 async function leaveCatalog(switching,expired=false){
   if((busy&&!expired)||!['idle','recovery'].includes(catalogPhase))return;
-  retryRestore=false;
+  retryRestore=false;catalogKeepaliveNotice='';
   ++catalogEpoch;listing=false;catalogPhase='logout';clearRows();clearDelivery();catalogControls();
   catalogFeedback('正在退出企业账号…');
   try{
-    await invoke('catalog_logout');
+    await invoke(expired?'catalog_expire':'catalog_logout');
     clearCatalogWorkspace();
     employee=null;lastListing=0;catalogPhase='idle';clearDelivery();
     for(const id of ['catalog-name','catalog-account','catalog-company'])$(id).textContent='';
     $('catalog-username').value='';$('catalog-settings').open=false;
-    catalogFeedback(expired?'企业登录已失效，请重新登录。':switching?'请输入另一位员工的用户名，验证时请在浏览器切换为相同账号。':'已退出灵妙企业账号。本机连接和系统浏览器登录保持不变。');
+    catalogFeedback(expired==='uncertain'?'企业续期结果无法确认，为保护账号安全，请重新验证企业账号。':expired?'企业登录已失效，请重新登录。':switching?'请输入另一位员工的用户名，验证时请在浏览器切换为相同账号。':'已退出灵妙企业账号。本机连接和系统浏览器登录保持不变。');
     render();catalogControls();
     if(switching)$('catalog-username').focus();
   }catch(error){
@@ -1283,6 +1299,22 @@ $('catalog-logout').onclick=$('catalog-forget').onclick=()=>leaveCatalog(false);
 $('catalog-retry').onclick=restoreCatalog;
 void restoreCatalog();
 setInterval(keepCatalogAlive,60000);
+async function refreshCatalogDiagnostics(){
+  try{
+    const d=await invoke('catalog_diagnostics');
+    const labels={ready:'会话正常',retry:'网络异常，等待重试',storage:'凭据库待写入',checking:'待核验身份',reauth:'续期结果不确定，需要重新验证',expired:'已失效',inactive:'未登录'};
+    $('catalog-diag-state').textContent='状态：'+(labels[d?.state]||'未能检查')+(d?.profileVerified?' · 身份已核验':'');
+    $('catalog-diag-storage').textContent='凭据存储：'+(d?.remembered?'系统安全凭据库':'未保存');
+    $('catalog-diag-renewal').textContent='本次运行最近续期：'+(d?.lastRefreshAt?new Date(d.lastRefreshAt*1000).toLocaleString():'暂无');
+  }catch{
+    $('catalog-diag-state').textContent='暂时无法读取认证诊断，请稍后重试。';
+    $('catalog-diag-storage').textContent='';
+    $('catalog-diag-renewal').textContent='';
+  }
+}
+$('catalog-diagnostics').addEventListener('toggle',()=>{if($('catalog-diagnostics').open)void refreshCatalogDiagnostics();});
+$('catalog-diag-refresh').onclick=()=>void refreshCatalogDiagnostics();
+
 window.addEventListener('online',()=>void keepCatalogAlive());
 window.addEventListener('focus',()=>void keepCatalogAlive());
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)void keepCatalogAlive();});
@@ -1755,3 +1787,4 @@ $('agent-accept').onclick=()=>{const request=serviceRequest;
   if(request)void run(()=>controlService(request));
   else void agentAction(pendingAction);};
 $('agent-cancel').onclick=()=>$('agent-confirm').close();
+

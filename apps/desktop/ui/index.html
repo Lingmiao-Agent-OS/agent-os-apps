@@ -300,6 +300,12 @@
         <p class="detail" id="catalog-storage" hidden>本次仅在运行期间保持登录。重启后需重新验证。</p>
       </div>
       <p class="detail" id="catalog-feedback" role="status"></p>
+      <details id="catalog-diagnostics"><summary>企业认证诊断</summary>
+        <p class="detail" id="catalog-diag-state">尚未检查</p>
+        <p class="detail" id="catalog-diag-storage"></p>
+        <p class="detail" id="catalog-diag-renewal"></p>
+        <button type="button" id="catalog-diag-refresh">刷新诊断</button>
+      </details>
       <div class="row actions" id="catalog-recovery" hidden>
         <button type="button" id="catalog-retry">重试登录</button>
         <button type="button" id="catalog-forget">退出企业账号</button>
@@ -365,3 +371,4 @@
 </dialog>
 </body>
 </html>
+

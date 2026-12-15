@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 const STORAGE: &str = "无法访问系统凭据库，请解锁后重试。";
 const ACCESS_REJECTED: &str = "企业服务未接受当前访问凭证，请重试验证。";
 const EXPIRED: &str = "企业登录已失效，请重新登录。";
+pub(super) const RECOVERY_REQUIRED: &str = "企业续期结果无法确认，为保护账号安全，请重新验证企业账号。";
 const OFFLINE: &str = "无法访问企业服务，请检查网络和企业目录地址后重试。";
 const UPGRADE: &str = "管理中心尚未提供员工身份信息，请联系管理员升级企业目录服务。";
 
@@ -46,6 +47,10 @@ struct Saved {
     console: String,
     username: String,
     refresh: String,
+    // Persisted before sending a rotating refresh grant. After an interruption,
+    // never blindly submit that credential again. Old vault records are ready.
+    #[serde(default)]
+    refresh_pending: bool,
 }
 
 fn vault() -> Result<keyring::Entry, String> {
@@ -69,6 +74,41 @@ fn forget(entry: &keyring::Entry) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshState { Ready, Retry, Persist, Uncertain, Expired }
+
+impl RefreshState {
+    fn terminal(self) -> Option<&'static str> {
+        match self {
+            Self::Uncertain => Some(RECOVERY_REQUIRED),
+            Self::Expired => Some(EXPIRED),
+            _ => None,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Retry => "retry",
+            Self::Persist => "storage",
+            Self::Uncertain => "reauth",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct Diagnostics {
+    state: &'static str,
+    remembered: bool,
+    last_refresh_at: Option<u64>,
+    profile_verified: bool,
+}
+
+fn unix_seconds() -> Option<u64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|t| t.as_secs())
+}
+
 struct Account {
     client: reqwest::Client,
     issuer: Url,
@@ -78,6 +118,14 @@ struct Account {
     refresh: Option<String>,
     renewed_by: Instant,
     remembered: bool,
+    refresh_state: RefreshState,
+    profile_pending: bool,
+    last_refresh_at: Option<u64>,
+    retry_after: Option<Instant>,
+    #[cfg(test)]
+    test_vault: Option<keyring::Entry>,
+    #[cfg(test)]
+    fail_rotation_write_once: bool,
 }
 
 pub(super) fn credentials(t: DeviceToken) -> Result<(String, Option<String>, Instant), String> {
@@ -137,11 +185,30 @@ impl Account {
             refresh: Some(saved.refresh),
             renewed_by: Instant::now(),
             remembered: true,
+            refresh_state: if saved.refresh_pending { RefreshState::Uncertain } else { RefreshState::Ready },
+            profile_pending: true,
+            last_refresh_at: None,
+            retry_after: None,
+            #[cfg(test)]
+            test_vault: None,
+            #[cfg(test)]
+            fail_rotation_write_once: false,
         })
     }
-    fn persist(&mut self) -> Result<(), String> {
-        self.remembered = false;
+    fn with_vault<T>(&self, action: impl FnOnce(&keyring::Entry) -> Result<T, String>) -> Result<T, String> {
+        #[cfg(test)]
+        if let Some(entry) = &self.test_vault { return action(entry); }
+        action(&vault()?)
+    }
+
+    fn persist(&mut self, pending: bool) -> Result<(), String> {
+        #[cfg(test)]
+        if !pending && self.refresh_state == RefreshState::Persist && self.fail_rotation_write_once {
+            self.fail_rotation_write_once = false;
+            return Err(STORAGE.into());
+        }
         let Some(refresh) = &self.refresh else {
+            self.remembered = false;
             return Ok(());
         };
         let saved = Saved {
@@ -149,16 +216,54 @@ impl Account {
             console: self.console.to_string(),
             username: self.profile.username.clone(),
             refresh: refresh.clone(),
+            refresh_pending: pending,
         };
         let bytes = serde_json::to_vec(&saved).map_err(|_| STORAGE)?;
-        let entry = vault()?;
-        if entry.set_secret(&bytes).is_err() {
-            forget(&entry)?;
-            return Ok(());
-        }
+        // Never erase the last durable record on a write failure. In particular,
+        // keep the pending marker if a rotation succeeded but cannot be saved.
+        self.with_vault(|entry| entry.set_secret(&bytes).map_err(|_| STORAGE.into()))?;
         self.remembered = true;
         Ok(())
     }
+
+    fn reconcile_vault(&mut self) -> Result<(), String> {
+        if !self.remembered { return Ok(()); }
+        let Some(saved) = self.with_vault(read)? else {
+            self.refresh_state = RefreshState::Expired;
+            return Err(EXPIRED.into());
+        };
+        if saved.issuer != self.issuer.as_str() || saved.console != self.console.as_str()
+            || !saved.username.eq_ignore_ascii_case(&self.profile.username) {
+            self.refresh_state = RefreshState::Expired;
+            return Err(EXPIRED.into());
+        }
+        if !opaque(&saved.refresh, 32768) || saved.refresh_pending {
+            self.refresh_state = RefreshState::Uncertain;
+            return Err(RECOVERY_REQUIRED.into());
+        }
+        // A newer durable credential for this exact identity wins over a stale
+        // in-memory copy. Do not compare or expose credentials in the WebView.
+        if self.refresh.as_deref() != Some(saved.refresh.as_str()) {
+            self.refresh = Some(saved.refresh);
+        }
+        Ok(())
+    }
+
+    fn retry_later(&mut self) {
+        self.refresh_state = RefreshState::Retry;
+        self.retry_after = Some(Instant::now() + Duration::from_secs(15));
+    }
+
+    async fn ensure_access(&mut self, early: bool) -> Result<(), String> {
+        if let Some(err) = self.refresh_state.terminal() { return Err(err.into()); }
+        let threshold = if early { Duration::from_secs(45) } else { Duration::ZERO };
+        if self.refresh_state == RefreshState::Persist || self.profile_pending
+            || Instant::now() + threshold >= self.renewed_by {
+            self.renew().await?;
+        }
+        Ok(())
+    }
+
     async fn fetch<T: DeserializeOwned>(&self, profile: bool) -> Result<T, String> {
         let endpoint = self.console.join(PATH).map_err(|_| OFFLINE)?;
         let value = &self.access;
@@ -183,46 +288,78 @@ impl Account {
     async fn verify(&mut self) -> Result<(), String> {
         let p: Profile = self.fetch(true).await?;
         self.profile = p.verified(&self.profile.username)?;
+        self.profile_pending = false;
         Ok(())
     }
     async fn renew(&mut self) -> Result<(), String> {
-        let refresh = self.refresh.as_deref().ok_or(EXPIRED)?;
-        let endpoint = format!("{}/protocol/openid-connect/token", self.issuer);
-        let response = self
-            .client
-            .post(endpoint)
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", CLIENT),
-                ("refresh_token", refresh),
-            ])
-            .send()
-            .await
-            .map_err(|_| OFFLINE)?;
-        let status = response.status();
-        if status.is_server_error() {
+        if let Some(err) = self.refresh_state.terminal() { return Err(err.into()); }
+        if self.retry_after.is_some_and(|until| Instant::now() < until) {
             return Err(OFFLINE.into());
         }
-        let token: DeviceToken = json(response).await?;
-        if !status.is_success() {
-            return Err(if token.error.as_deref() == Some("invalid_grant") {
-                EXPIRED
-            } else {
-                OFFLINE
+        self.retry_after = None;
+        if self.refresh_state == RefreshState::Persist {
+            // A network response already rotated the credential. Retry only
+            // the vault write, never the refresh request with the old token.
+            self.persist(false)?;
+            self.refresh_state = RefreshState::Ready;
+            self.last_refresh_at = unix_seconds();
+            if Instant::now() < self.renewed_by {
+                return self.verify().await;
             }
-            .into());
         }
-        let (value, rotated, expiry) = credentials(token)?;
+        if self.profile_pending && !self.access.is_empty() && Instant::now() < self.renewed_by {
+            // A transient profile error is not a failed rotation. Retry profile
+            // validation with this same access token.
+            return self.verify().await;
+        }
+        self.reconcile_vault()?;
+        let Some(refresh) = self.refresh.clone() else {
+            self.refresh_state = RefreshState::Expired;
+            return Err(EXPIRED.into());
+        };
+        // Journal BEFORE dispatch. If the process crashes after IAM consumes
+        // the old grant, a future process must not replay it.
+        self.persist(true)?;
+        self.refresh_state = RefreshState::Uncertain;
+        let endpoint = format!("{}/protocol/openid-connect/token", self.issuer);
+        let response = match self.client.post(endpoint).form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", CLIENT),
+            ("refresh_token", refresh.as_str()),
+        ]).send().await {
+            Ok(response) => response,
+            Err(error) if error.is_connect() => {
+                // Establishing the connection failed, so no grant was sent.
+                // Clear the journal durably before permitting any retry.
+                self.refresh_state = RefreshState::Persist;
+                self.persist(false)?;
+                self.retry_later();
+                return Err(OFFLINE.into());
+            }
+            Err(_) => return Err(RECOVERY_REQUIRED.into()),
+        };
+        let status = response.status();
+        // A proxy timeout, 5xx, malformed/truncated body or other ambiguous
+        // outcome may occur after a successful server-side rotation.
+        let token: DeviceToken = json(response).await.map_err(|_| RECOVERY_REQUIRED)?;
+        if !status.is_success() {
+            if token.error.as_deref() == Some("invalid_grant") {
+                self.refresh_state = RefreshState::Expired;
+                return Err(EXPIRED.into());
+            }
+            return Err(RECOVERY_REQUIRED.into());
+        }
+        let (value, rotated, expiry) = credentials(token).map_err(|_| RECOVERY_REQUIRED)?;
         self.access = value;
-        if rotated.is_some() {
-            self.refresh = rotated;
-        }
-        // Save a rotated credential before a transient profile/network error can lose it.
-        // Do not use an unverified rotation on a later retry.
-        self.renewed_by = Instant::now();
-        self.persist()?;
-        self.verify().await?;
+        if rotated.is_some() { self.refresh = rotated; }
         self.renewed_by = expiry;
+        self.profile_pending = true;
+        self.refresh_state = RefreshState::Persist;
+        // Save the replacement before the independently fallible profile API.
+        self.persist(false)?;
+        self.refresh_state = RefreshState::Ready;
+        self.last_refresh_at = unix_seconds();
+        self.verify().await?;
         Ok(())
     }
     async fn revoke(&self) {
@@ -255,6 +392,7 @@ impl Account {
 pub struct Session {
     pub pending: Option<(Pending, String)>,
     account: Option<Account>,
+    last_terminal: Option<Diagnostics>,
 }
 #[derive(Serialize)]
 pub struct Listing {
@@ -277,6 +415,7 @@ impl Session {
             Ok(token) => token,
         };
         let (value, refresh, expiry) = credentials(token)?;
+        if refresh.is_none() { return Err("企业 IAM 未返回续期凭据，请联系管理员检查离线授权。".into()); }
         let mut account = Account {
             client: flow.client,
             issuer: flow.issuer,
@@ -289,37 +428,43 @@ impl Session {
             refresh,
             renewed_by: expiry,
             remembered: false,
+            refresh_state: RefreshState::Ready,
+            profile_pending: true,
+            last_refresh_at: None,
+            retry_after: None,
+            #[cfg(test)]
+            test_vault: None,
+            #[cfg(test)]
+            fail_rotation_write_once: false,
         };
-        if let Err(e) = account.verify().await.and_then(|_| account.persist()) {
+        if let Err(e) = account.verify().await.and_then(|_| account.persist(false)) {
             account.revoke().await;
             return Err(e);
         }
         let result = account.signed_in();
         self.account = Some(account);
+        self.last_terminal = None;
         Ok(result)
     }
     pub async fn restore(&mut self) -> Result<Option<Poll>, String> {
-        if let Some(a) = self.account.as_ref() {
-            return Ok(Some(a.signed_in()));
+        if self.pending.is_some() { return Ok(None); }
+        if self.account.is_none() {
+            let entry = vault()?;
+            let Some(saved) = read(&entry)? else { return Ok(None); };
+            self.account = Some(Account::from_saved(saved)?);
         }
-        if self.pending.is_some() {
-            return Ok(None);
-        }
-        let entry = vault()?;
-        let Some(saved) = read(&entry)? else {
-            return Ok(None);
+        let result = {
+            let a = self.account.as_mut().expect("account initialized");
+            a.ensure_access(false).await.map(|_| a.signed_in())
         };
-        let mut a = Account::from_saved(saved)?;
-        if let Err(err) = a.renew().await {
-            if err == EXPIRED {
-                forget(&entry)?;
-                return Ok(None);
+        match result {
+            Ok(poll) => { self.last_terminal = None; Ok(Some(poll)) },
+            Err(err) if err == EXPIRED || err == RECOVERY_REQUIRED => {
+                self.discard_terminal().await?;
+                Err(err)
             }
-            return Err(err);
+            Err(err) => Err(err), // keep even a rotated, not-yet-persisted grant in memory
         }
-        let result = a.signed_in();
-        self.account = Some(a);
-        Ok(Some(result))
     }
     // Native only; bind the distribution API to this exact identity deployment.
     pub(crate) async fn distribution_access(&mut self, issuer: &str, console: &str) -> Result<&str, String> {
@@ -329,9 +474,7 @@ impl Session {
         if a.issuer != expected_issuer || a.console != expected_console {
             return Err("当前企业账号与工作台发行服务不匹配，请联系管理员。".into());
         }
-        if Instant::now() >= a.renewed_by {
-            a.renew().await?;
-        }
+        a.ensure_access(false).await?;
         Ok(&a.access)
     }
 
@@ -369,24 +512,53 @@ impl Session {
     // Keep the original employee IAM session fresh independently of any
     // particular CloudCLI view. IAM still verifies each refresh and profile.
     pub(crate) async fn keepalive(&mut self) -> Result<&'static str, String> {
-        let Some(a)=self.account.as_mut() else {return Ok("inactive")};
-        if Instant::now() + Duration::from_secs(45) >= a.renewed_by {
-            match a.renew().await {
-                Ok(())=>{},
-                Err(e) if e==EXPIRED=>return Ok("expired"),
-                Err(e)=>return Err(e),
-            }
+        let Some(a)=self.account.as_mut() else { return Ok("inactive") };
+        match a.ensure_access(true).await {
+            Ok(()) => Ok("ready"),
+            Err(e) if e == EXPIRED => Ok("expired"),
+            Err(e) if e == RECOVERY_REQUIRED => Ok("reauth"),
+            Err(e) => Err(e),
         }
-        Ok("ready")
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        match self.account.as_ref() {
+            Some(a) => Diagnostics {
+                state: if a.refresh_state == RefreshState::Ready && a.profile_pending { "checking" } else { a.refresh_state.label() }, remembered: a.remembered,
+                last_refresh_at: a.last_refresh_at, profile_verified: !a.profile_pending,
+            },
+            None => self.last_terminal.clone().unwrap_or(Diagnostics { state: "inactive", remembered: false, last_refresh_at: None, profile_verified: false }),
+        }
+    }
+
+    // Automatic expiry/recovery must never submit a revoke for an old grant:
+    // explicit sign-out is the only path that asks IAM to revoke it.
+    pub async fn discard_terminal(&mut self) -> Result<(), String> {
+        let Some(a) = self.account.as_ref() else { return Ok(()); };
+        if a.refresh_state.terminal().is_none() {
+            return Err("企业会话仍可恢复，请重试或主动退出。".into());
+        }
+        a.with_vault(|entry| {
+            if let Some(saved) = read(entry)? {
+                if saved.issuer == a.issuer.as_str() && saved.console == a.console.as_str()
+                    && saved.username.eq_ignore_ascii_case(&a.profile.username)
+                    && Some(saved.refresh.as_str()) == a.refresh.as_deref() {
+                    forget(entry)?;
+                }
+            }
+            Ok(())
+        })?;
+        self.last_terminal = Some(Diagnostics { state: a.refresh_state.label(), remembered: false, last_refresh_at: a.last_refresh_at, profile_verified: false });
+        self.account = None;
+        self.pending = None;
+        Ok(())
     }
 
     pub async fn instances(&mut self) -> Result<Listing, String> {
         let a = self.account.as_mut().ok_or(EXPIRED)?;
-        if Instant::now() >= a.renewed_by {
-            a.renew().await?;
-        }
+        a.ensure_access(false).await?;
         let rows: Directory = match a.fetch(false).await {
-            Err(e) if e == ACCESS_REJECTED => {
+            Err(e) if e == ACCESS_REJECTED && !a.last_refresh_at.zip(unix_seconds()).is_some_and(|(last, now)| now.saturating_sub(last)<30) => {
                 a.renew().await?;
                 a.fetch(false).await?
             }
@@ -405,6 +577,7 @@ impl Session {
     }
     pub async fn logout(&mut self) -> Result<(), String> {
         self.pending = None;
+        self.last_terminal = None;
         let entry = vault()?;
         let saved = if self.account.is_none() {
             read(&entry).ok().flatten()
@@ -458,6 +631,7 @@ mod tests {
             console: "https://console.test/".into(),
             username: "staff01".into(),
             refresh: "private-fixture".into(),
+            refresh_pending: false,
         }
     }
 
@@ -531,6 +705,200 @@ mod tests {
     }
 
     #[test]
+    fn legacy_vault_is_readable_but_pending_grant_is_terminal_after_restart() {
+        let legacy: Saved = serde_json::from_str(r#"{"issuer":"https://iam.test/realms/agent-os","console":"https://console.test/","username":"staff01","refresh":"legacy-fixture"}"#).unwrap();
+        assert!(!legacy.refresh_pending);
+        let mut saved = legacy;
+        saved.refresh_pending = true;
+        tauri::async_runtime::block_on(async {
+            let mut a = Account::from_saved(saved).unwrap();
+            // No network or real vault access before returning recovery_required.
+            assert_eq!(a.ensure_access(true).await.unwrap_err(), RECOVERY_REQUIRED);
+            assert_eq!(a.refresh_state, RefreshState::Uncertain);
+            assert_eq!(a.renew().await.unwrap_err(), RECOVERY_REQUIRED);
+        });
+    }
+
+    // Scripted loopback HTTP server. Production issuer validation remains HTTPS;
+    // only the account fixture below replaces its URL and vault under cfg(test).
+    fn scripted_http(responses: Vec<Option<(&'static str, &'static str)>>) -> (Url, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin=Url::parse(&format!("http://{}/",listener.local_addr().unwrap())).unwrap();
+        let handle=std::thread::spawn(move || {
+            let mut requests=Vec::new();
+            for response in responses {
+                let until=Instant::now()+Duration::from_secs(8);
+                let mut stream=loop {
+                    match listener.accept() {
+                        Ok((s,_))=>break s,
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<until=>
+                            std::thread::sleep(Duration::from_millis(10)),
+                        _=>return requests,
+                    }
+                };
+                // BSD/macOS may inherit O_NONBLOCK from the listener.
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader=BufReader::new(&mut stream);
+                let mut first=String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut length=0usize;
+                loop {
+                    let mut line=String::new();
+                    if reader.read_line(&mut line).unwrap()==0 || line=="\r\n" {break;}
+                    if let Some((name,value))=line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {length=value.trim().parse().unwrap();}
+                    }
+                }
+                let mut body=vec![0;length];
+                reader.read_exact(&mut body).unwrap();
+                // Synthetic fixture only; never print real credentials.
+                requests.push(format!("{} {}",first.trim(),String::from_utf8_lossy(&body)));
+                drop(reader);
+                if let Some((status,body))=response {
+                    write!(stream,"HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",status,body.len(),body).unwrap();
+                }
+                // None simulates a consumed grant whose response is lost.
+            }
+            requests
+        });
+        (origin,handle)
+    }
+
+    fn http_fixture(origin: &Url) -> Account {
+        let mut a=Account::from_saved(sample()).unwrap();
+        a.issuer=origin.join("realms/agent-os").unwrap();
+        a.console=origin.clone();
+        a.client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5))
+            .retry(reqwest::retry::never()).build().unwrap();
+        a.test_vault=Some(keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default())));
+        a.persist(false).unwrap();
+        a
+    }
+
+    #[test]
+    fn rotation_survives_profile_failure_without_rotating_again() {
+        let (origin, server)=scripted_http(vec![
+            Some(("200 OK",r#"{"access_token":"a.b.c","refresh_token":"new-fixture","expires_in":300,"token_type":"Bearer"}"#)),
+            Some(("503 Service Unavailable","{}")),
+            Some(("200 OK",r#"{"username":"staff01","displayName":"员工"}"#)),
+        ]);
+        tauri::async_runtime::block_on(async {
+            let mut a=http_fixture(&origin);
+            assert!(a.ensure_access(false).await.is_err());
+            let saved=a.with_vault(read).unwrap().unwrap();
+            assert_eq!(saved.refresh,"new-fixture");
+            assert!(!saved.refresh_pending);
+            assert!(a.profile_pending);
+            a.ensure_access(false).await.unwrap();
+            assert!(!a.profile_pending);
+            // Concurrent callers are already serialized by Host.catalog;
+            // each ensure after a verified refresh uses the existing access token.
+            a.ensure_access(true).await.unwrap();
+        });
+        let requests=server.join().unwrap();
+        assert_eq!(requests.len(),3);
+        assert_eq!(requests.iter().filter(|v|v.starts_with("POST ")).count(),1);
+        assert!(requests[0].contains("refresh_token=private-fixture"));
+    }
+
+    #[test]
+    fn rotated_grant_after_vault_write_failure_is_saved_without_replaying_old_grant() {
+        let (origin, server)=scripted_http(vec![
+            Some(("200 OK",r#"{"access_token":"a.b.c","refresh_token":"new-fixture","expires_in":300,"token_type":"Bearer"}"#)),
+            Some(("200 OK",r#"{"username":"staff01","displayName":"员工"}"#)),
+        ]);
+        tauri::async_runtime::block_on(async {
+            let mut a=http_fixture(&origin);
+            a.fail_rotation_write_once=true;
+            assert_eq!(a.ensure_access(false).await.unwrap_err(),STORAGE);
+            let saved=a.with_vault(read).unwrap().unwrap();
+            assert_eq!(saved.refresh,"private-fixture");
+            assert!(saved.refresh_pending);
+            assert_eq!(a.refresh.as_deref(),Some("new-fixture"));
+            a.ensure_access(false).await.unwrap();
+            let saved=a.with_vault(read).unwrap().unwrap();
+            assert_eq!(saved.refresh,"new-fixture");
+            assert!(!saved.refresh_pending);
+        });
+        let requests=server.join().unwrap();
+        assert_eq!(requests.len(),2);
+        assert_eq!(requests.iter().filter(|v|v.starts_with("POST ")).count(),1);
+    }
+
+    #[test]
+    fn latest_durable_grant_is_used_instead_of_stale_memory() {
+        let (origin, server)=scripted_http(vec![
+            Some(("200 OK",r#"{"access_token":"a.b.c","refresh_token":"new-fixture","expires_in":300,"token_type":"Bearer"}"#)),
+            Some(("200 OK",r#"{"username":"staff01","displayName":"员工"}"#)),
+        ]);
+        tauri::async_runtime::block_on(async {
+            let mut a=http_fixture(&origin);
+            let mut saved=a.with_vault(read).unwrap().unwrap();
+            saved.refresh="latest-fixture".into();
+            a.with_vault(|entry|entry.set_secret(&serde_json::to_vec(&saved).unwrap()).map_err(|_|STORAGE.into())).unwrap();
+            a.ensure_access(false).await.unwrap();
+        });
+        let requests=server.join().unwrap();
+        assert_eq!(requests.len(),2);
+        assert!(requests[0].contains("refresh_token=latest-fixture"));
+        assert!(!requests[0].contains("private-fixture"));
+    }
+
+    #[test]
+    fn lost_refresh_response_is_never_replayed() {
+        let (origin,server)=scripted_http(vec![None]);
+        tauri::async_runtime::block_on(async {
+            let mut a=http_fixture(&origin);
+            assert_eq!(a.ensure_access(false).await.unwrap_err(),RECOVERY_REQUIRED);
+            assert!(a.with_vault(read).unwrap().unwrap().refresh_pending);
+            assert_eq!(a.ensure_access(true).await.unwrap_err(),RECOVERY_REQUIRED);
+        });
+        assert_eq!(server.join().unwrap().len(),1);
+    }
+
+    #[test]
+    fn invalid_grant_is_terminal_not_transport_retry() {
+        let (origin,server)=scripted_http(vec![Some(("400 Bad Request",r#"{"error":"invalid_grant"}"#))]);
+        tauri::async_runtime::block_on(async {
+            let mut a=http_fixture(&origin);
+            assert_eq!(a.ensure_access(false).await.unwrap_err(),EXPIRED);
+            assert_eq!(a.ensure_access(true).await.unwrap_err(),EXPIRED);
+            assert_eq!(a.refresh_state,RefreshState::Expired);
+        });
+        assert_eq!(server.join().unwrap().len(),1);
+    }
+
+    #[test]
+    fn connection_failure_does_not_destroy_durable_credential() {
+        let socket=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin=Url::parse(&format!("http://{}/",socket.local_addr().unwrap())).unwrap();
+        drop(socket);
+        tauri::async_runtime::block_on(async {
+            let mut a=http_fixture(&origin);
+            assert_eq!(a.ensure_access(false).await.unwrap_err(),OFFLINE);
+            let saved=a.with_vault(read).unwrap().unwrap();
+            assert!(!saved.refresh_pending);
+            assert_eq!(saved.refresh,"private-fixture");
+            assert_eq!(a.refresh_state,RefreshState::Retry);
+        });
+    }
+
+    #[test]
+    fn diagnostic_projection_contains_only_status_metadata() {
+        let mut a=Account::from_saved(sample()).unwrap();
+        a.access="synthetic.access.secret".into();
+        let session=Session {pending:None,account:Some(a),last_terminal:None};
+        let projection=serde_json::to_value(session.diagnostics()).unwrap();
+        assert_eq!(projection,serde_json::json!({
+            "state":"checking","remembered":true,"lastRefreshAt":null,"profileVerified":false
+        }));
+    }
+
+    #[test]
     fn error_kinds_are_distinct_and_opaque_credentials_are_checked() {
         assert_ne!(rejection(StatusCode::UNAUTHORIZED, false), EXPIRED);
         assert_ne!(
@@ -552,3 +920,4 @@ mod tests {
         assert!(credentials(t("valid")).is_ok());
     }
 }
+
