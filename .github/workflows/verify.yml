@@ -24,12 +24,26 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/ui" --no-save playwright@1.61.1
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright" install --with-deps chromium
           LINGMIAO_PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" node tests/maintenance-ui-smoke.mjs
+      - name: Probe real ChatGPT public landing with sandbox (anonymous baseline only)
+        if: always()
+        continue-on-error: true
+        run: |
+          LINGMIAO_PLAYWRIGHT_MODULE="$RUNNER_TEMP/ui/node_modules/playwright/index.mjs" xvfb-run -a node tests/chatgpt-real-page-smoke.mjs
+      - name: Keep real public landing evidence when available
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-public-baseline
+          path: chatgpt-poc-evidence/
+          retention-days: 14
+          if-no-files-found: warn
       - name: Keep update UI evidence (synthetic data only)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: desktop-channel-acceptance
           path: |
+            maintenance-artifacts/chromium-poc-settings-fixture.png
             maintenance-artifacts/preview-channel.png
             maintenance-artifacts/workbench-channel.png
             maintenance-artifacts/return-to-stable.png

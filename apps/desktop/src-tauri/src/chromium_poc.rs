@@ -126,6 +126,7 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     #[test]
     fn only_full_browser_bundle_is_eligible() {
         assert!(eligible_path(Path::new("/cache/chromium-1200/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")));
@@ -133,6 +134,11 @@ mod tests {
         assert!(!eligible_path(Path::new("/cache/chromium_headless_shell-1/Chromium.app/Contents/MacOS/Chromium")));
         assert!(!eligible_path(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")));
         assert!(!eligible_path(Path::new("Chromium.app/Contents/MacOS/Chromium")));
+    }
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn unsupported_host_blocks_launch() {
+        assert!(Browser::default().open(Path::new("."), Path::new(".")).is_err());
     }
     #[test]
     fn launch_args_isolate_profile_and_never_enable_debug_or_disable_sandbox() {

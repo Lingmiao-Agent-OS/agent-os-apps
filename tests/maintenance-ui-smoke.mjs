@@ -272,12 +272,15 @@ try{
     await visible(page,'#employee-catalog');
     await hidden(page,'#runtime-card');
     await page.reload();
-    await visible(page,'#onboard-remote-steps');
     await visible(page,'#employee-catalog');
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('lingmiao.shell.onboarding.v1')).mode),'remote');
+    await page.locator('#tab-initialize').click();
+    await visible(page,'#onboard-remote-steps');
     assert.equal(await page.evaluate(()=>window.__calls.some(x=>['cloudcli_install','install_node_runtime','local_agent'].includes(x.cmd))),false);
     await page.locator('#onboard-later').click();
     await hidden(page,'#onboarding');
     await page.reload();await hidden(page,'#onboarding');
+    await page.locator('#tab-initialize').click();
     await page.locator('#onboard-reopen').click();await visible(page,'#onboarding');
     assert.deepEqual(errors,[]);
     report.push('first-run remote mode, persistence, defer and reopen without native downloads');
@@ -304,6 +307,7 @@ try{
     await page.locator('#delivery-activate').click();
     await includes(page,'#onboard-auth','已获发行授权');
     await includes(page,'#installRelease','自动准备 Node.js');
+    await page.locator('#tab-initialize').click();
     await page.locator('#onboard-prepare').click();
     await page.waitForFunction(()=>typeof window.__gates.install==='function');
     await page.evaluate(()=>window.__gates.install());
