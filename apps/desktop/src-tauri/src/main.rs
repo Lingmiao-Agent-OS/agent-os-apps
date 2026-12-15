@@ -387,7 +387,7 @@ fn chatgpt_content_navigation(url: &Url) -> bool {
 }
 
 #[tauri::command]
-async fn select_product(webview: Webview, app: AppHandle, product: String) -> Result<bool, String> {
+async fn select_product(webview: Webview, app: AppHandle, product: String, hide_chromium: Option<bool>) -> Result<bool, String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
     let _gate = state.gate.lock().await;
@@ -438,8 +438,10 @@ async fn select_product(webview: Webview, app: AppHandle, product: String) -> Re
     }
     // Explicitly switching back from the external Chromium experiment keeps
     // its profile/process intact and brings the existing workspace forward.
-    if let Ok(mut browser) = state.chromium_poc.lock() {
-        if browser.hide_for_switch() { let _ = window.set_focus(); }
+    if hide_chromium.unwrap_or(true) {
+        if let Ok(mut browser) = state.chromium_poc.lock() {
+            if browser.hide_for_switch() { let _ = window.set_focus(); }
+        }
     }
     if let Some(view) = target.as_ref().and_then(|label| app.get_webview(label)) { let _ = view.set_focus(); }
     Ok(target.is_some())
@@ -1230,20 +1232,55 @@ async fn local_agent(webview:Webview,app:AppHandle,agent:agents::Agent,action:St
 
 // Only the bundled shell can request the human-operated P0 browser.
 #[tauri::command]
-async fn open_chatgpt_chromium_poc(webview: Webview, app: AppHandle, login_mode: Option<bool>) -> Result<chromium_poc::BrowserStatus, String> {
+async fn open_chatgpt_chromium_poc(webview: Webview, app: AppHandle, login_mode: Option<bool>, resource_mode: Option<chromium_poc::ResourceMode>) -> Result<chromium_poc::BrowserStatus, String> {
     trusted(&webview)?;
     tauri::async_runtime::spawn_blocking(move || {
         let home = app.path().home_dir().map_err(error)?;
         let data = app.path().app_data_dir().map_err(error)?;
         let host = app.state::<Host>();
         let mut browser = host.chromium_poc.lock().map_err(error)?;
+        browser.set_mode(resource_mode.unwrap_or_default());
         if login_mode.unwrap_or(false) { browser.open_login(&home, &data) } else { browser.open(&home, &data) }
+    }).await.map_err(error)?
+}
+
+#[tauri::command]
+async fn chatgpt_chromium_resources(webview: Webview, app: AppHandle) -> Result<chromium_poc::Resources, String> {
+    trusted(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<Host>();
+        let result = match host.chromium_poc.try_lock() {
+            Ok(mut browser) => browser.resources(),
+            Err(_) => chromium_poc::Resources::status("busy"),
+        };
+        result
+    }).await.map_err(error)
+}
+
+#[tauri::command]
+async fn close_chatgpt_chromium(webview: Webview, app: AppHandle) -> Result<bool, String> {
+    trusted(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let host = app.state::<Host>();
+        let mut browser = host.chromium_poc.lock().map_err(error)?;
+        Ok(browser.shutdown())
+    }).await.map_err(error)?
+}
+
+#[tauri::command]
+async fn clear_chatgpt_chromium_cache(webview: Webview, app: AppHandle) -> Result<usize, String> {
+    trusted(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = app.path().app_data_dir().map_err(error)?;
+        let host = app.state::<Host>();
+        let mut browser = host.chromium_poc.lock().map_err(error)?;
+        browser.clear_cache(&data)
     }).await.map_err(error)?
 }
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![open_chatgpt_chromium_poc, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("灵妙").inner_size(1200.0, 800.0).min_inner_size(650.0, 450.0);

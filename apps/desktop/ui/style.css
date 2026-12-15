@@ -306,3 +306,18 @@ h2 { font-size: 15px; line-height: 1.45; }
 .environment-status[data-state=ok] { color:#059669; }
 .environment-status[data-state=error], .environment-status[data-state=missing] { color:var(--danger); }
 .environment-status[data-state=checking], .environment-status[data-state=repairing] { color:var(--accent); }
+
+/* ChatGPT Chromium settings: native measurements, not decorative metrics. */
+.chromium-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:12px; }
+.chromium-metrics>div { display:grid; gap:4px; padding:12px; border:1px solid var(--line); border-radius:9px; min-width:0; }
+.chromium-metrics span { font-size:12px; color:var(--muted); }
+.chromium-metrics strong { font-size:20px; font-weight:650; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.chromium-controls { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
+.chromium-setting { display:grid; gap:6px; min-width:0; font-size:13px; }
+.chromium-setting select { width:100%; min-width:0; padding:8px; border-radius:8px; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); }
+.chromium-warning { color:var(--danger); border:1px solid var(--danger); border-radius:8px; padding:10px; font-size:13px; }
+.chromium-toolbar-warning { color:var(--danger); border-color:var(--danger); font-size:12px; }
+.chromium-advanced { border-top:1px solid var(--line); margin-top:12px; padding-top:12px; }
+.chromium-advanced summary { cursor:pointer; font-weight:550; font-size:13px; }
+.chromium-actions { flex-wrap:wrap; }
+@media(max-width:720px) { .chromium-controls { grid-template-columns:1fr; } .chromium-metrics { gap:6px; } .chromium-metrics>div { padding:9px; } .chromium-metrics strong { font-size:17px; } }

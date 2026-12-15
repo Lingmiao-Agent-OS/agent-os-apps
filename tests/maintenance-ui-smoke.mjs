@@ -30,6 +30,7 @@ try{
     const page=await context.newPage();
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.addInitScript(({fixture})=>{
+      if(fixture.platform)Object.defineProperty(navigator,'platform',{configurable:true,get:()=>fixture.platform==='mac'?'MacIntel':'Win32'});
       const remote={id:'team',name:'远程团队',url:'https://team.example.test/'};
       const local={id:'local',name:'本地 CloudCLI',url:'http://127.0.0.1:3001/'};
       const saved=fixture.mode==='remote'?remote:fixture.mode==='local'?local:null;
@@ -43,10 +44,18 @@ try{
         switch(cmd){
           case 'plugin:app|version':return '1.0.0';
           case 'connect':case 'panel':case 'switcher':return;
-          case 'open_chatgpt_chromium_poc':
+          case 'open_chatgpt_chromium_poc': {
             if(window.__flags.pocMissing)throw Error('未发现 Harness Chromium 运行时记录');
-            if(args.loginMode){window.__flags.pocOpened=true;return {state:'launched',message:'已启动 Chromium 完整窗口（登录兼容模式）。'};}
-            return {state:window.__flags.pocOpened?'reused':'launched',message:window.__flags.pocOpened?'Chromium 实验窗口已运行，不会创建第二个窗口。':(window.__flags.pocOpened=true,'已启动 Chromium 独立实验窗口。')};
+            const reused=!!window.__flags.pocOpened;
+            if(!reused||args.loginMode) {window.__flags.pocMode=args.resourceMode;window.__flags.pocLogin=!!args.loginMode;}
+            window.__flags.pocOpened=true;
+            return {state:reused?'reused':'launched',message:args.loginMode?'已启动 Chromium 完整窗口（登录兼容模式）。':reused?'Chromium 实验窗口已运行，不会创建第二个窗口。':'已启动 Chromium 独立实验窗口。'};
+          }
+          case 'chatgpt_chromium_resources':return window.__flags.pocOpened?
+            {state:'running',mode:window.__flags.pocMode,loginMode:window.__flags.pocLogin,rssMib:2304,cpuPercent:25.5,processCount:7}:{state:'idle'};
+          case 'close_chatgpt_chromium':window.__flags.pocOpened=false;return true;
+          case 'clear_chatgpt_chromium_cache':if(window.__flags.pocOpened)throw Error('浏览器仍在运行');return 2;
+          case 'select_product':return true;
           case 'health':return running.health;
           case 'start_local':return running;
           case 'prepare_local_git':return 'git version 2.56.1.windows.2';
@@ -139,25 +148,73 @@ try{
   const hidden=async(page,selector)=>{await page.locator(selector).waitFor({state:'hidden',timeout:10000});};
   const includes=async(page,selector,content)=>{await page.waitForFunction(({selector,content})=>document.querySelector(selector)?.textContent.includes(content),{selector,content});};
   {
-    const {page,context,errors}=await open({mode:'local',restored:true});
-    await hidden(page,'#panel');await page.locator('#settings').click();
+    const {page,context,errors}=await open({mode:'local',restored:true,platform:'mac'});
+    await hidden(page,'#panel');
+    await page.locator('#product').click();
+    await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='switcher'&&c.args.popup?.product));
+    const productRows=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='switcher'&&c.args.popup?.product).at(-1).args.popup.rows);
+    assert.deepEqual(productRows.map(row=>row.name),['CloudCLI','ChatGPT']);
+    assert.match(productRows[1].address,/Chromium/);
+    await page.evaluate(()=>window.__lingmiaoSwitcherAction({action:'select',index:1}));
+    await page.waitForFunction(()=>window.__flags.pocOpened===true);
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='select_product')),false);
+    await page.locator('#settings').click();
     await page.locator('#tab-general').click();await visible(page,'#chromium-poc-open');
-    await page.locator('#chromium-poc-open').click();
-    await includes(page,'#chromium-poc-result','已启动 Chromium 独立实验窗口');
-    await page.locator('#chromium-poc-open').click();
-    await includes(page,'#chromium-poc-result','不会创建第二个窗口');
-    await visible(page,'#chromium-poc-login');
+    await includes(page,'#chromium-memory','2.25 GiB');await includes(page,'#chromium-cpu','25.5%');
+    await includes(page,'#chromium-process-count','7');await visible(page,'#chromium-resource-warning');
+    await visible(page,'#chromium-toolbar-warning');
+    assert.equal(await page.locator('#chromium-memory-limit').inputValue(),'2048');
+    assert.equal(await page.locator('#chromium-auto-cache').isChecked(),false);
+    await page.locator('#chromium-auto-cache').check();
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('lingmiao.shell.chromium-preferences.v1')).nextCacheAt>Date.now()),true);
+    await page.locator('#chromium-auto-cache').uncheck();
+    await page.locator('#chromium-hide-on-switch').uncheck();
+    assert.equal(await page.locator('#chromium-cache-clear').isDisabled(),true);
+    await hidden(page,'#chromium-webview-fallback');await hidden(page,'#chromium-poc-login');
+    await page.locator('#chromium-memory-limit').selectOption('3072');await hidden(page,'#chromium-resource-warning');
+    await page.locator('#chromium-resource-mode').selectOption('saving');
+    await includes(page,'#chromium-mode-active','下次正常启动生效');
+    await page.locator('#chromium-poc-open').click();await includes(page,'#chromium-poc-result','不会创建第二个窗口');
+    assert.equal(await page.evaluate(()=>window.__flags.pocMode),'balanced');
+    await page.locator('#chromium-close').click();await visible(page,'#update-confirm');
+    await page.locator('#update-confirm button[value=accept]').click();
+    await includes(page,'#chromium-resource-state','未运行');
+    await page.locator('#chromium-cache-clear').click();await visible(page,'#update-confirm');
+    await page.locator('#update-confirm button[value=accept]').click();
+    await includes(page,'#chromium-poc-result','已清理 2');
+    await page.locator('#chromium-advanced summary').click();await visible(page,'#chromium-poc-login');
     await page.locator('#chromium-poc-login').click();
     await includes(page,'#chromium-poc-result','登录兼容模式');
-    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='open_chatgpt_chromium_poc'&&c.args.loginMode===true)),true);
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='open_chatgpt_chromium_poc'&&c.args.loginMode===true&&c.args.resourceMode==='saving')),true);
+    await page.locator('#chromium-advanced summary').click();
     await page.evaluate(()=>{window.__flags.pocMissing=true;});
     await page.locator('#chromium-poc-open').click();
     await includes(page,'#chromium-poc-result','可继续使用原有 ChatGPT 系统 WebView');
+    await visible(page,'#chromium-webview-fallback');
     assert.equal(await page.locator('#productName').textContent(),'CloudCLI');
     assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='select_product'||c.cmd==='catalog_logout')),false);
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('lingmiao.shell.chromium-preferences.v1')).warningMib),3072);
     await page.screenshot({path:path.join(out,'chromium-poc-settings-fixture.png')});
+    await page.locator('#chromium-webview-fallback').click();
+    await includes(page,'#productName','WebView');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='select_product'&&c.args.product==='chatgpt'&&c.args.hideChromium===false)),true);
     assert.deepEqual(errors,[]);
-    report.push('Chromium POC entry, reuse feedback and failure fallback (mocked IPC only)');
+    report.push('macOS Chromium default entry, monitored resources, next-start policy, explicit cache/quit and fallback (mocked IPC only)');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'local',restored:true,platform:'windows'});
+    await hidden(page,'#panel');await page.locator('#product').click();
+    await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='switcher'&&c.args.popup?.product));
+    const rows=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='switcher'&&c.args.popup?.product).at(-1).args.popup.rows);
+    assert.deepEqual(rows.map(row=>row.name),['CloudCLI','ChatGPT']);
+    assert.match(rows[1].address,/chatgpt.com/);
+    await page.evaluate(()=>window.__lingmiaoSwitcherAction({action:'select',index:1}));
+    await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='select_product'&&c.args.product==='chatgpt'));
+    await page.locator('#settings').click();await page.locator('#tab-general').click();await hidden(page,'#chromium-settings');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='open_chatgpt_chromium_poc'||c.cmd==='chatgpt_chromium_resources')),false);
+    assert.deepEqual(errors,[]);
+    report.push('Windows keeps the original WebView path without Chromium configuration');
     await context.close();
   }
   {

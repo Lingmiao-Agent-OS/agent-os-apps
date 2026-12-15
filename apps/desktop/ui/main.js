@@ -4,7 +4,8 @@ const invoke = (cmd, args={}) => {
   if (!window.__TAURI__?.core) return Promise.reject(new Error('请从 Tauri 客户端运行，而不是普通浏览器'));
   return window.__TAURI__.core.invoke(cmd,args);
 };
-if (navigator.platform.startsWith('Mac')) document.documentElement.classList.add('mac');
+const isMac=navigator.platform.startsWith('Mac');
+if(isMac)document.documentElement.classList.add('mac');
 const isOwnerTarget=item=>item?.id==='local'&&item.url==='http://127.0.0.1:3001/'&&!item.enterprise;
 const KEY = 'lingmiao.shell.connections.v1';
 function load() {
@@ -14,6 +15,79 @@ function load() {
   } catch { return {items:[],last:null,theme:'dark',appChannel:'stable',autoCheck:true}; }
 }
 const state=load();
+const CHROMIUM_PREFS_KEY='lingmiao.shell.chromium-preferences.v1';
+const chromiumModes={saving:'节能',balanced:'均衡',performance:'性能优先'};
+const chromiumLimits=[0,1024,2048,3072,4096,6144,8192];
+function loadChromiumPrefs(){
+  const defaults={mode:'balanced',warningMib:2048,hideOnSwitch:true,autoCache:false,nextCacheAt:0};
+  try{
+    const saved=JSON.parse(localStorage.getItem(CHROMIUM_PREFS_KEY)||'{}');
+    return {mode:Object.hasOwn(chromiumModes,saved.mode)?saved.mode:defaults.mode,
+      warningMib:chromiumLimits.includes(saved.warningMib)?saved.warningMib:defaults.warningMib,
+      hideOnSwitch:saved.hideOnSwitch!==false,autoCache:saved.autoCache===true,
+      nextCacheAt:Number.isFinite(saved.nextCacheAt)&&saved.nextCacheAt>=0?saved.nextCacheAt:0};
+  }catch{return defaults;}
+}
+const chromiumPrefs=loadChromiumPrefs();
+let chromiumSnapshot=null, chromiumPolling=false,cacheCleanupBusy=false;
+const CACHE_INTERVAL=7*24*60*60*1000;
+function persistChromiumPrefs(){try{localStorage.setItem(CHROMIUM_PREFS_KEY,JSON.stringify(chromiumPrefs));}catch{}}
+function chromiumOverLimit(){
+  return chromiumPrefs.warningMib>0&&chromiumSnapshot?.state==='running'&&Number.isFinite(chromiumSnapshot.rssMib)&&chromiumSnapshot.rssMib>=chromiumPrefs.warningMib;
+}
+function formatChromiumMemory(mib){
+  return Number.isFinite(mib)?(mib>=1024?(mib/1024).toFixed(2)+' GiB':Math.round(mib)+' MiB'):'—';
+}
+function renderChromiumResources(){
+  if(!isMac)return;
+  const sample=chromiumSnapshot;
+  const running=sample?.state==='running';
+  const states={idle:'未运行',pending:'正在启动',busy:'正在处理',unavailable:'暂时无法采集',unsupported:'当前平台不支持'};
+  $('chromium-resource-state').textContent=running?'运行中':states[sample?.state]||'等待采集';
+  $('chromium-memory').textContent=running?formatChromiumMemory(sample.rssMib):'—';
+  $('chromium-cpu').textContent=running&&Number.isFinite(sample.cpuPercent)?sample.cpuPercent.toFixed(1)+'%':'—';
+  $('chromium-process-count').textContent=running&&Number.isInteger(sample.processCount)?String(sample.processCount):'—';
+  const mode=sample?.loginMode?'登录兼容模式（原生默认）':chromiumModes[sample?.mode]||'';
+  $('chromium-mode-active').textContent=running?'当前：'+mode+(sample.loginMode||sample.mode!==chromiumPrefs.mode?' · 所选模式下次正常启动生效':''):'所选模式将在下次启动生效';
+  const exceeds=chromiumOverLimit();
+  $('chromium-resource-warning').hidden=!exceeds;
+  $('chromium-resource-warning').textContent=exceeds?'内存占用已达到预警阈值（'+formatChromiumMemory(chromiumPrefs.warningMib)+'）。可先完成当前任务，再正常退出释放资源。不会自动终止。':'';
+  $('chromium-toolbar-warning').hidden=!exceeds;
+  $('chromium-toolbar-warning').title=exceeds?'Chromium 内存约 '+formatChromiumMemory(sample.rssMib)+'，查看资源管理':'';
+  $('chromium-resource-mode').disabled=busy;
+  $('chromium-memory-limit').disabled=busy;
+  $('chromium-hide-on-switch').disabled=busy;
+  $('chromium-auto-cache').disabled=busy||cacheCleanupBusy;
+  $('chromium-cache-schedule').textContent=chromiumPrefs.autoCache?'每 7 天检查一次，仅在没有受管实例且专用 Profile 未被占用时清理缓存。':'自动清理未开启。';
+  $('chromium-resource-refresh').disabled=busy||chromiumPolling;
+  $('chromium-close').disabled=busy||!(running||sample?.state==='pending'||sample?.mode);
+  $('chromium-cache-clear').disabled=busy||cacheCleanupBusy||sample?.state!=='idle';
+}
+async function refreshChromiumResources(){
+  if(!isMac||chromiumPolling)return;
+  chromiumPolling=true;
+  try{
+    const sample=await invoke('chatgpt_chromium_resources');
+    if(sample?.state==='busy'){
+      // Avoid presenting an old sample as a current reading during a command.
+      chromiumSnapshot={...sample};
+    }else chromiumSnapshot=sample||{state:'unavailable'};
+  }catch{chromiumSnapshot={state:'unavailable'};}
+  finally{chromiumPolling=false;renderChromiumResources();}
+  void maybeAutoCleanChromium();
+}
+async function maybeAutoCleanChromium(){
+  if(!isMac||busy||cacheCleanupBusy||!chromiumPrefs.autoCache||chromiumSnapshot?.state!=='idle'||Date.now()<chromiumPrefs.nextCacheAt)return;
+  cacheCleanupBusy=true;
+  // Defer/retry at most daily if an external instance holds the lock.
+  chromiumPrefs.nextCacheAt=Date.now()+24*60*60*1000;persistChromiumPrefs();renderChromiumResources();
+  try{
+    const count=await invoke('clear_chatgpt_chromium_cache');
+    chromiumPrefs.nextCacheAt=Date.now()+CACHE_INTERVAL;
+    if(count)$('chromium-poc-result').textContent='定期清理：已清理 '+count+' 个可再生成的缓存目录。';
+  }catch(error){$('chromium-poc-result').textContent='定期清理已推迟：'+(error?.message||String(error));}
+  finally{cacheCleanupBusy=false;persistChromiumPrefs();renderChromiumResources();}
+}
 const ONBOARD_KEY='lingmiao.shell.onboarding.v1';
 function readOnboarding(){
   try{
@@ -143,7 +217,7 @@ function render(){
   if(!state.items.length){const p=document.createElement('p');p.className='muted';p.textContent='还没有保存的连接。';root.append(p);}
   $('local-resume').hidden=!state.items.some(isOwnerTarget);
   $('back').hidden=!active&&product!=='chatgpt';
-  $('productName').textContent=product==='chatgpt'?'ChatGPT':'CloudCLI';
+  $('productName').textContent=product==='chatgpt'?(isMac?'ChatGPT · WebView':'ChatGPT'):'CloudCLI';
   $('product').disabled=busy;
   $('product').setAttribute('aria-expanded',String(switcherOpen&&switcherKind==='product'));
   $('current').hidden=product==='chatgpt';
@@ -160,7 +234,7 @@ function render(){
   if(!candidate || installSnapshot?.running || installRequested) $('installRelease').disabled=true;
   for(const field of $('editor').elements) field.disabled=busy;
   connectionDialog.setAttribute('aria-busy',String(busy && connectionDialog.open));
-  showCloudcli();renderMaintenanceControls();catalogControls();renderOnboarding();
+  showCloudcli();renderMaintenanceControls();catalogControls();renderOnboarding();renderChromiumResources();
 }
 async function run(fn){
   if(busy)return;busy=true;render();
@@ -264,7 +338,9 @@ async function toggleSwitcher(kind='environment'){
   if(kind==='product'){
     const anchorX=$('product').getBoundingClientRect().left;
     const popup=$('quick-switcher');popup.dataset.product='true';popup.style.setProperty('--product-anchor',`${anchorX}px`);
-    const rows=[{id:'cloudcli',name:'CloudCLI',address:'AI 编程工作空间'},{id:'chatgpt',name:'ChatGPT',address:'chatgpt.com 官方网页'},{id:'chatgpt-chromium',name:'ChatGPT · Chromium（实验）',address:'独立 Chromium 窗口，保留当前工作区'}].map(row=>({...row,selected:product===row.id}));
+    const rows=[{id:'cloudcli',name:'CloudCLI',address:'AI 编程工作空间'},
+      isMac?{id:'chatgpt-chromium',name:'ChatGPT',address:'独立 Chromium 窗口'}
+        :{id:'chatgpt',name:'ChatGPT',address:'chatgpt.com 官方网页'}].map(row=>({...row,selected:product===row.id}));
     switcherOpen=true;
     nativeSwitcherRows=rows;
     try{
@@ -336,19 +412,62 @@ async function openChromiumPoc(loginMode=false){
   const feedback=$('chromium-poc-result');
   feedback.textContent='正在检查并启动 Harness Chromium…';
   try{
-    const result=await invoke('open_chatgpt_chromium_poc', {loginMode});
+    const result=await invoke('open_chatgpt_chromium_poc', {loginMode,resourceMode:chromiumPrefs.mode});
     feedback.textContent=result.message;
   }catch(error){
     await showPanel('settings');
     selectPane('general');
+    $('chromium-advanced').open=true;
     feedback.textContent=(error?.message||String(error))+' 可继续使用原有 ChatGPT 系统 WebView。';
-  }
+  }finally{void refreshChromiumResources();}
 }
 $('chromium-poc-open').onclick=()=>run(()=>openChromiumPoc());
 $('chromium-poc-login').onclick=()=>run(()=>openChromiumPoc(true));
+$('chromium-webview-fallback').onclick=()=>run(()=>selectProduct('chatgpt'));
+$('chromium-resource-mode').value=chromiumPrefs.mode;
+$('chromium-resource-mode').onchange=()=>{
+  const mode=$('chromium-resource-mode').value;
+  if(Object.hasOwn(chromiumModes,mode)){chromiumPrefs.mode=mode;persistChromiumPrefs();renderChromiumResources();}
+};
+$('chromium-memory-limit').value=String(chromiumPrefs.warningMib);
+$('chromium-memory-limit').onchange=()=>{
+  const limit=Number($('chromium-memory-limit').value);
+  if(chromiumLimits.includes(limit)){chromiumPrefs.warningMib=limit;persistChromiumPrefs();renderChromiumResources();}
+};
+$('chromium-hide-on-switch').checked=chromiumPrefs.hideOnSwitch;
+$('chromium-hide-on-switch').onchange=()=>{
+  chromiumPrefs.hideOnSwitch=$('chromium-hide-on-switch').checked;persistChromiumPrefs();
+};
+$('chromium-auto-cache').checked=chromiumPrefs.autoCache;
+$('chromium-auto-cache').onchange=()=>{
+  chromiumPrefs.autoCache=$('chromium-auto-cache').checked;
+  chromiumPrefs.nextCacheAt=chromiumPrefs.autoCache?Date.now()+CACHE_INTERVAL:0;
+  persistChromiumPrefs();renderChromiumResources();
+};
+$('chromium-resource-refresh').onclick=()=>void refreshChromiumResources();
+$('chromium-toolbar-warning').onclick=()=>run(async()=>{await showPanel('settings');selectPane('general');});
+$('chromium-close').onclick=()=>run(async()=>{
+  if(!await confirmUpdate('退出 ChatGPT Chromium','请先完成正在生成的回复、文件下载等工作。将请求浏览器正常退出，保留登录资料；不会强制终止。','正常退出'))return;
+  const closed=await invoke('close_chatgpt_chromium');
+  $('chromium-poc-result').textContent=closed?'Chromium 已正常退出。':'退出尚未完成，请在 Chromium 中使用 ⌘Q；未强制终止。';
+  await refreshChromiumResources();
+});
+$('chromium-cache-clear').onclick=()=>run(async()=>{
+  if(!await confirmUpdate('清理 Chromium 缓存','仅清理已完全退出的专用 Profile 的可再生成缓存；保留 Cookie、登录资料、历史记录和网站存储。','清理缓存'))return;
+  try{
+    const count=await invoke('clear_chatgpt_chromium_cache');
+    if(chromiumPrefs.autoCache){chromiumPrefs.nextCacheAt=Date.now()+CACHE_INTERVAL;persistChromiumPrefs();}
+    $('chromium-poc-result').textContent=count?'已清理 '+count+' 个可再生成的缓存目录。':'没有需要清理的缓存。';
+  }catch(error){$('chromium-poc-result').textContent=error?.message||String(error);}
+});
+if(isMac){
+  void refreshChromiumResources();
+  setInterval(()=>void refreshChromiumResources(),10000);
+  window.addEventListener('focus',()=>void refreshChromiumResources());
+}
 async function selectProduct(next){
   if(next==='chatgpt-chromium'){await openChromiumPoc();return;}
-  const opened=await invoke('select_product',{product:next});
+  const opened=await invoke('select_product',{product:next,hideChromium:chromiumPrefs.hideOnSwitch});
   product=next;expanded=!opened;hideQuickSwitcher();$('panel').hidden=opened;
   if(next==='cloudcli'&&!opened){active=null;$('currentName').textContent='选择工作环境';status('未连接');await showPanel('connect');}
   render();
@@ -456,7 +575,7 @@ function selectPane(next){
   $('local-agent').hidden=!['claude','codex'].includes(next);
   $('agent-key').value='';
   pane=next;
-  for(const item of document.querySelectorAll('[data-pane]'))item.hidden=item.dataset.pane!==pane;
+  for(const item of document.querySelectorAll('[data-pane]'))item.hidden=item.dataset.pane!==pane||(item.hasAttribute('data-macos-only')&&!isMac);
   for(const item of document.querySelectorAll('[data-tab]')){
     if(item.dataset.tab===pane)item.setAttribute('aria-current','page');
     else item.removeAttribute('aria-current');
@@ -466,6 +585,7 @@ function selectPane(next){
   if(!$('local-agent').hidden)void agentAction('inspect');
   renderOnboarding();
   if(next==='initialize'&&!environmentStarted&&!environmentBusy)queueMicrotask(()=>void checkEnvironment());
+  if(next==='general'&&isMac)void refreshChromiumResources();
 }
 function renderMaintenanceControls(){
   const scope=maintenance.workspaceScope(active);
