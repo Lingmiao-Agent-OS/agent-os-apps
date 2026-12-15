@@ -940,6 +940,13 @@ impl InstallReporter {
         }
     }
 
+    fn locked_install(&self) {
+        crate::diagnostics::note("npm-install", "locked-ci");
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Self::append(p, "lockedInstall");
+        }
+    }
+
     fn npm_attempt(&self, refresh: bool) {
         let kind = if refresh { "registryRefresh" } else { "cacheFirst" };
         crate::diagnostics::note("npm-fetch-policy", kind);
@@ -1289,19 +1296,53 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         if let Some(git) = ["/opt/homebrew/bin/git","/usr/local/bin/git"].iter().find(|p| Path::new(p).is_file()) {
             if env::var_os("npm_config_git").is_none() { npm.env("npm_config_git", *git); }
         }
-        npm.args(["install", "--global", "--prefix"])
-            .arg(stage.path())
-            .args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"])
-            .arg(archive.path())
-            .current_dir(stage.path());
+        // The release digest was verified before any extraction. Use a fresh
+        // temporary directory and keep npm's legacy path for pre-lock releases.
+        let unpack = tempfile::tempdir_in(root).map_err(crate::error)?;
+        let mut tar = Command::new(native_tar()?);
+        tar.arg("-xzf").arg(archive.path()).arg("-C").arg(unpack.path());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            tar.creation_flags(0x08000000);
+        }
+        run(tar, Duration::from_secs(60), "解压已校验的 CloudCLI 安装包").await?;
+        let extracted = unpack.path().join("package");
+        let locked = extracted.join("npm-shrinkwrap.json").is_file();
+        let package = package_dir(stage.path());
+        let mut original = None;
+        if locked {
+            fs::create_dir_all(package.parent().ok_or("安装路径无效")?).map_err(crate::error)?;
+            fs::rename(extracted, &package).map_err(crate::error)?;
+            verify_package(stage.path(), &release.version)?;
+            let manifest = package.join("package.json");
+            let bytes = fs::read(&manifest).map_err(crate::error)?;
+            let mut meta: Value = serde_json::from_slice(&bytes).map_err(crate::error)?;
+            // Root npm ci would otherwise run the repository-only Husky setup.
+            if let Some(obj) = meta.as_object_mut() { obj.remove("devDependencies"); }
+            if let Some(scripts) = meta.get_mut("scripts").and_then(Value::as_object_mut) {
+                scripts.remove("prepare");
+            }
+            fs::write(&manifest, serde_json::to_vec(&meta).map_err(crate::error)?).map_err(crate::error)?;
+            original = Some((manifest, bytes));
+            npm.args(["ci", "--omit=dev", "--global=false"]).current_dir(&package);
+        } else {
+            npm.args(["install", "--global", "--prefix"]).arg(stage.path())
+                .arg(archive.path()).current_dir(stage.path());
+        }
+        npm.args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"]);
         let remaining = Duration::from_secs(600).saturating_sub(started.elapsed());
         if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
         reporter.npm_attempt(refresh);
+        if locked { reporter.locked_install(); }
         match run_install(npm, remaining, reporter, "安装 CloudCLI npm 依赖").await {
-            Ok(()) => break stage,
+            Ok(()) => {
+                if let Some((manifest, bytes)) = original { fs::write(manifest, bytes).map_err(crate::error)?; }
+                break stage;
+            },
             Err(error) => {
                 let code = reporter.snapshot().and_then(|p|p.npm_error_code);
-                if refresh || code != Some("ETARGET") || started.elapsed() >= Duration::from_secs(570) {
+                if locked || refresh || code != Some("ETARGET") || started.elapsed() >= Duration::from_secs(570) {
                     return Err(error);
                 }
                 refresh = true;

@@ -154,7 +154,7 @@ function releaseDetails(prefix,info){
     ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
   $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
 }
-const installLabels={checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 网络请求失败，正在重试',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
+const installLabels={checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 网络请求失败，正在重试',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
 function notice(msg,err=false){$('notice').textContent=String(msg||'');$('notice').dataset.error=String(err);}
