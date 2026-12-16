@@ -437,6 +437,25 @@ fn configure_registry_fetch(npm: &mut Command) {
     ]);
 }
 
+// Scope the limiter to CloudCLI installation, never npm version checks or rebuilds.
+fn install_npm_command(node: &Path, home: &Path, serial: bool) -> Result<Command,String> {
+    if !cfg!(windows) { return npm_command(node, home); }
+    let cli = node.with_file_name("node_modules").join("npm/bin/npm-cli.js");
+    if !cli.is_file() { return Err("未检测到 npm。".into()); }
+    let mut cmd = command_for_node(node)?;
+    cmd.args(["--input-type=commonjs", "-e", include_str!("npm_memory.cjs"), "--"])
+        .arg(cli).arg(if serial { "1" } else { "4" });
+    Ok(cmd)
+}
+
+fn memory_sample(bytes: &[u8]) -> Option<[u32;5]> {
+    let mut fields = std::str::from_utf8(bytes).ok()?.strip_prefix("LM_NPM_MEMORY ")?.split_ascii_whitespace();
+    let mut values = [0u32;5];
+    for v in &mut values { *v = fields.next()?.parse().ok()?; }
+    if fields.next().is_some() || !matches!(values[0],0|1|4) || values[1]>values[0] { return None; }
+    Some(values)
+}
+
 pub(super) fn npm_command(node: &Path, _home: &Path) -> Result<Command, String> {
     let mut node_command = command_for_node(node)?;
     if cfg!(windows) {
@@ -895,6 +914,7 @@ pub struct InstallProgress {
     progress_tick: Option<Instant>,
     pub npm_fetches: u64,
     pub npm_hits: u64,
+    pub npm_memory: Option<[u32;5]>,
     pub npm_failures: u64,
     pub dependency_start: u64,
     pub download_start: u64,
@@ -936,7 +956,7 @@ impl InstallReporter {
             started_at: at, updated_at: at, received_bytes: 0,
             dependency_total: 0, manifests_found: 0, files_changed_at: 0, scanned_at: 0, npm_output_at: 0,
             progress_at: 0, progress_tick: None, idle_limit_secs: DEPENDENCY_IDLE.as_secs(), total_limit_secs: DEPENDENCY_MAX.as_secs(),
-            npm_fetches: 0, npm_hits: 0, npm_failures: 0, dependency_start: 0, download_start: 0,
+            npm_fetches: 0, npm_hits: 0, npm_memory: None, npm_failures: 0, dependency_start: 0, download_start: 0,
             install_mode: None, seed_status: None, seed_matches: 0,
             total_bytes: None, activity: Vec::new(), npm_exit_code: None, npm_failure: None, npm_error_code: None,
         });
@@ -1004,6 +1024,7 @@ impl InstallReporter {
             p.npm_error_code = None;
             p.npm_exit_code = None;
             p.npm_failure = None;
+            p.npm_memory = None;
             Self::made_progress(p);
             Self::append(p, kind);
         }
@@ -1013,7 +1034,14 @@ impl InstallReporter {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.npm_output_at = now_ms();
-            if let Some(reason) = fatal_category(bytes) { p.npm_failure = Some(reason); }
+            if let Some(values) = memory_sample(bytes) {
+                if values[2] > p.npm_memory.map_or(0, |v| v[2]) { Self::made_progress(p); }
+                p.npm_memory = Some(values);
+                return;
+            }
+            if let Some(reason) = fatal_category(bytes) {
+                if p.npm_failure != Some("NODE_OOM") { p.npm_failure = Some(reason); }
+            }
             if npm_completed_work(bytes) { Self::made_progress(p); }
             match kind {
                 "cacheHit" => p.npm_hits += 1,
@@ -1320,6 +1348,9 @@ pub(super) async fn run_install(
     // operation or write to a later operation's progress snapshot.
     read_stdout.abort();
     read_stderr.abort();
+    if let Some([limit,peak,count,heap,rss]) = reporter.snapshot().and_then(|p|p.npm_memory) {
+        crate::diagnostics::note("npm-memory",format!("limit={limit}; peak={peak}; extracted={count}; heapLimitMiB={heap}; sampledRssMiB={rss}"));
+    }
     if let Ok(Ok(status)) = &result {
         crate::diagnostics::note("command-exit", format!("step={step}; success={}; exitCode={}",status.success(),status.code().map(|c|c.to_string()).unwrap_or_else(||"-".into())));
     } else if result.is_err() { crate::diagnostics::note("command-timeout",format!("step={step}")); }
@@ -1706,11 +1737,12 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
     let mut reused = false;
     let mut reuse_key = None;
     let mut isolated_retry = false;
+    let mut memory_retry = false;
     reporter.phase("dependencies");
     let started = Instant::now();
     let mut refresh = false;
     let stage = loop {
-        let mut npm = npm_command(&node, home)?;
+        let mut npm = install_npm_command(&node, home, memory_retry || isolated_retry)?;
         let stage = tempfile::Builder::new().prefix("package-").tempdir_in(root).map_err(crate::error)?;
         if refresh {
             configure_registry_fetch(&mut npm);
@@ -1822,8 +1854,10 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             npm.args(["install", "--global", "--prefix"]).arg(stage.path())
                 .arg(archive.path()).current_dir(stage.path());
         }
-        // Keep the original shared cache by default. A failed Windows npm
-        // process gets one bounded retry in a clean stage with isolated cache.
+        // Preserve verified cache on OOM. Only unknown aborts isolate the cache.
+        if cfg!(windows) && !isolated_retry {
+            npm.arg(if memory_retry { "--maxsockets=1" } else { "--maxsockets=4" });
+        }
         let scratch = if isolated_retry { Some(tempfile::tempdir_in(root).map_err(crate::error)?) } else { None };
         if let Some(tmp) = &scratch {
             npm.arg("--cache").arg(tmp.path()).args(["--maxsockets=2","--update-notifier=false"]);
@@ -1868,12 +1902,19 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                 break stage;
             },
             Err(error) => {
+                if cfg!(windows) && locked && !isolated_retry && !memory_retry
+                    && reporter.snapshot().is_some_and(|p|p.npm_failure==Some("NODE_OOM"))
+                    && started.elapsed() < DEPENDENCY_MAX.saturating_sub(Duration::from_secs(60)) {
+                    memory_retry = true;
+                    reporter.seed_event("npmMemoryRetry");
+                    continue;
+                }
                 if incremental && !error.contains("超时") && started.elapsed()<DEPENDENCY_MAX.saturating_sub(Duration::from_secs(60)) {
                     reporter.seed_event("localTreeFallback");
                     continue;
                 }
                 let code = reporter.snapshot().and_then(|p|p.npm_error_code);
-                if cfg!(windows) && locked && !isolated_retry && code.is_none()
+                if cfg!(windows) && locked && !isolated_retry && !memory_retry && code.is_none()
                     && reporter.snapshot().is_some_and(|p|p.npm_failure==Some("NPM_EXIT_134"))
                     && started.elapsed() < DEPENDENCY_MAX.saturating_sub(Duration::from_secs(60)) {
                     isolated_retry = true;
@@ -1946,6 +1987,20 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_markers_are_numeric_and_oom_survives_followup_output() {
+        assert_eq!(super::memory_sample(b"LM_NPM_MEMORY 4 3 64 2048 120\r\n"), Some([4,3,64,2048,120]));
+        assert!(super::memory_sample(b"LM_NPM_MEMORY 4 5 64 2048 120").is_none());
+        assert!(super::memory_sample(b"LM_NPM_MEMORY 1 1 64 2048 120 extra").is_none());
+        let r = super::InstallReporter::default();
+        r.begin("a".into(),"1".into());
+        r.observe(b"FATAL ERROR: JavaScript heap out of memory");
+        r.observe(b"fatal error: exit");
+        assert_eq!(r.snapshot().unwrap().npm_failure,Some("NODE_OOM"));
+        r.npm_attempt(false);
+        assert!(r.snapshot().unwrap().npm_failure.is_none());
+    }
+
     #[test]
     fn npm_failure_preserves_the_actual_error_category() {
         for (code, expected) in [
