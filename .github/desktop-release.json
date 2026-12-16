@@ -2,7 +2,9 @@
   "version": "1.2.24",
   "channel": "stable",
   "source": "24b8e1d59fc919f64f73e50bd1fb4ce23624f221",
-  "macRun": "49736021711",
+  "macRun": "49735162193",
   "windowsRun": "49736021576",
-  "releaseNotes": "灵妙 APP 1.2.24\n\n- 升级 CloudCLI 时检查已安装的托管依赖。兼容时复用，部分缺失或版本不同时先尝试增量安装，校验失败自动回退。增加清理依赖缓存入口，保留当前版本、登录资料和系统 npm 缓存。\n- 展示依赖清单写入数量、最近有效进展、等待时间及 npm 退出码。依赖阶段连续 10 分钟无进展才超时，总时限 30 分钟。Windows 遇到未分类的 npm 退出码 134 时可自动隔离重试一次。\n- macOS 的 ChatGPT 改用独立资料的标准 Chromium 窗口，让 Dock 可以恢复原窗口，保留地址栏和 Chromium 图标。首次切换请先保存工作，完全退出旧的专用 Chromium 再从灵妙打开。\n- APP 更新后可在工作台设置里单独升级 CloudCLI。"
+  "releaseNotes": "灵妙 APP 1.2.24\n\n- 升级 CloudCLI 时检查已安装的托管依赖。兼容时复用，部分缺失或版本不同时先尝试增量安装，校验失败自动回退。增加清理依赖缓存入口，保留当前版本、登录资料和系统 npm 缓存。\n- 展示依赖清单写入数量、最近有效进展、等待时间及 npm 退出码。依赖阶段连续 10 分钟无进展才超时，总时限 30 分钟。Windows 遇到未分类的 npm 退出码 134 时可自动隔离重试一次。\n- macOS 的 ChatGPT 改用独立资料的标准 Chromium 窗口，让 Dock 可以恢复原窗口，保留地址栏和 Chromium 图标。首次切换请先保存工作，完全退出旧的专用 Chromium 再从灵妙打开。\n- APP 更新后可在工作台设置里单独升级 CloudCLI。",
+  "macSource": "2be240a6f026d90df491aef2ba1c29b72135574a",
+  "macHead": "3b68833c431aafc6260561ebd6ef43238d953831"
 }
