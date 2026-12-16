@@ -13,8 +13,10 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-// Rolling 24 hours can span two UTC journal files.
-const DAYS: u64 = 2;
+pub mod runtime;
+
+// Seven rolling days can span eight UTC journal files.
+const DAYS: u64 = 8;
 const DAY_MS: u64 = 86_400_000;
 const DAY_LIMIT: u64 = 2 * 1024 * 1024;
 const VIEW_LIMIT: usize = 1500;
@@ -28,6 +30,7 @@ fn operation_id() -> String {
 }
 pub fn component(value: &str) -> Result<&'static str, String> {
     match value {
+        "frontend" => Ok("frontend"), "network" => Ok("network"), "service" => Ok("service"),
         "auth" => Ok("auth"), "node" => Ok("node"), "git" => Ok("git"),
         "cloudcli" => Ok("cloudcli"), "claude" => Ok("claude"), "codex" => Ok("codex"),
         "harness" => Ok("harness"), "onboarding" => Ok("onboarding"),
@@ -283,6 +286,10 @@ fn retained(root: &Path, day: u64) -> io::Result<Vec<PathBuf>> {
         if !entry.file_type()?.is_file() { continue; }
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if let Some(number) = name.strip_prefix("service-").and_then(|s|s.strip_suffix(".jsonl")).and_then(|s|s.parse::<u64>().ok()) {
+            if number < day.saturating_sub(DAYS - 1) { let _=fs::remove_file(entry.path()); }
+            continue;
+        }
         let Some(number) = name.strip_prefix("events-").and_then(|s|s.strip_suffix(".jsonl")).and_then(|s|s.parse::<u64>().ok()) else { continue; };
         if number < day.saturating_sub(DAYS - 1) {
             fs::remove_file(entry.path())?;
@@ -297,7 +304,10 @@ fn append(root: &Path, event: &Event) -> io::Result<()> {
     let _lock = open_lock(root)?;
     let day = event.at / DAY_MS;
     retained(root, day)?;
-    let path = day_path(root, day);
+    append_locked(root,event)
+}
+fn append_locked(root: &Path,event:&Event) -> io::Result<()> {
+    let path = day_path(root, event.at / DAY_MS);
     let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
     line.push(b'\n');
     if let Ok(meta) = fs::symlink_metadata(&path) {
@@ -329,10 +339,16 @@ fn select(root: &Path, name: Option<&str>, range: &str) -> Result<Vec<String>, S
     let _lock = open_lock(root).map_err(storage_error)?;
     let mut result = Vec::new();
     let end = now();
-    let cutoff = end.saturating_sub(DAY_MS);
-    let start = if range=="day" || range=="install" { cutoff } else {end.saturating_sub(3_600_000)};
+    let cutoff = end.saturating_sub(7*DAY_MS);
+    let start = match range {
+        "week" => cutoff,
+        "day" | "install" => end.saturating_sub(DAY_MS),
+        _ => end.saturating_sub(3_600_000),
+    };
     let mut operation = String::new();
     for path in retained(root, end / DAY_MS).map_err(storage_error)? {
+        let day = path.file_stem().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("events-")).and_then(|s|s.parse::<u64>().ok());
+        if day.is_some_and(|d| d < start/DAY_MS && d != cutoff/DAY_MS) { continue; }
         let mut kept = Vec::new();
         let mut expired = false;
         let file = File::open(&path).map_err(storage_error)?;
@@ -353,7 +369,7 @@ fn select(root: &Path, name: Option<&str>, range: &str) -> Result<Vec<String>, S
                     }
                     if record.operation_id!=operation {continue;}
                 }
-                result.push(line);
+                result.push((record.at,line));
             }
         }
         if expired {
@@ -362,7 +378,11 @@ fn select(root: &Path, name: Option<&str>, range: &str) -> Result<Vec<String>, S
             tmp.persist(path).map_err(|e|storage_error(e.error))?;
         }
     }
-    Ok(result)
+    if range != "install" && (name.is_none() || name==Some("service")) {
+        runtime::collect(root,start,end,&mut result).map_err(storage_error)?;
+    }
+    result.sort_by_key(|(at,_)|*at);
+    Ok(result.into_iter().map(|(_,line)|line).collect())
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

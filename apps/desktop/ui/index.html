@@ -40,7 +40,28 @@
       <button type="button" id="tab-instance-tools" data-tab="instance-tools">实例工具</button>
       <button type="button" data-tab="claude">Claude Code</button>
       <button type="button" data-tab="codex">Codex</button>
+      <button type="button" id="tab-diagnostics" data-tab="diagnostics">诊断中心</button>
     </nav>
+    <section class="card" data-pane="diagnostics" hidden>
+      <div class="row card-heading"><h2>运行诊断</h2><span class="scope-tag">仅存本机</span></div>
+      <p class="detail">聊天卡住时，先查看近期记录。需要协助时，可导出同一时间段的全部日志，按 http 编号对照网络和服务记录。</p>
+      <div class="row actions">
+        <button type="button" id="runtime-view" class="primary">查看全部日志</button>
+        <button type="button" id="runtime-export">导出近 1 小时 ZIP</button>
+      </div>
+      <p id="runtime-feedback" class="detail" role="status" aria-live="polite"></p>
+      <div class="dependency-row"><div><strong>前端运行</strong><p class="detail">脚本异常、未处理的 Promise、消息解析和页面显示</p></div><button type="button" data-log-scope="frontend">查看前端日志</button></div>
+      <div class="dependency-row"><div><strong>网络请求</strong><p class="detail">会话历史请求、失败和慢请求的状态码与耗时</p></div><button type="button" data-log-scope="network">查看网络日志</button></div>
+      <div class="dependency-row"><div><strong>CloudCLI 服务</strong><p class="detail">本机服务的历史读取、解析耗时和异常。需由新版灵妙启动支持诊断的 CloudCLI，升级后请重启本机服务。</p></div><button type="button" data-log-scope="service">查看服务日志</button></div>
+      <p class="detail">自动滚动保留最近 7 天，达到容量上限会提前轮换。运行记录仅含事件类型、错误分类、计数和耗时等诊断信息，不含聊天正文、请求头或完整地址，不会自动上传。</p>
+    </section>
+    <section class="card" data-pane="diagnostics" hidden>
+      <div class="row card-heading"><h2>开发者工具</h2><span class="scope-tag" id="devtools-shortcut">F12</span></div>
+      <p class="detail" id="devtools-target">请先打开 CloudCLI 工作区。</p>
+      <p class="detail">在 Console 查看报错，在 Network 搜索 /messages。工具内可能显示登录凭据和聊天内容，请勿分享完整截图或原始请求。</p>
+      <div class="row actions"><button type="button" id="workspace-devtools" disabled>打开当前工作区开发者工具</button></div>
+      <p class="detail" id="devtools-feedback" role="status"></p>
+    </section>
     <section class="card" id="environment-center" data-pane="initialize" hidden>
       <div class="row card-heading"><div><h2>本机环境初始化与修复</h2><p class="detail">逐项检测并自动补齐缺失或异常组件，安装后重新验证。正常组件与已有配置不变。</p></div><button id="environment-check" class="primary" type="button">检查并补齐</button></div>
       <p id="environment-summary" role="status" class="detail">尚未检查</p><progress id="environment-progress" max="7" value="0" aria-label="环境检查进度"></progress>
@@ -343,11 +364,12 @@
 </main>
 <dialog id="diagnostics-dialog" aria-labelledby="diagnostics-title">
   <div class="row card-heading"><h2 id="diagnostics-title">诊断日志</h2><button id="diagnostics-close" type="button" aria-label="关闭诊断日志" autofocus>关闭</button></div>
-  <p class="detail">日志打开后自动刷新，可在安装或修复过程中查看。仅保留本机最近 24 小时的诊断，查看和导出使用同一时间范围。敏感信息、原始命令输出和认证地址不会被保存；不会自动上传。</p>
+  <p class="detail">日志每 2 秒自动刷新，最多保留最近 7 天。查看和导出使用同一时间范围。记录保存在本机，不会自动上传。</p>
   <div class="row actions" id="diagnostic-ranges">
     <button type="button" id="logs-install">最近一次安装</button>
     <button type="button" id="logs-hour">最近 1 小时</button>
     <button type="button" id="logs-day">最近 24 小时</button>
+    <button type="button" id="logs-week">最近 7 天</button>
   </div>
   <p class="detail" id="diagnostics-summary" role="status"></p>
   <textarea id="diagnostics-content" readonly rows="14" aria-label="诊断日志内容" spellcheck="false"></textarea>

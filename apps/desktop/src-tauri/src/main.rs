@@ -85,6 +85,59 @@ fn error(e: impl std::fmt::Display) -> String {
 fn diagnostic_root(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(error)?.join("diagnostics-v1"))
 }
+// Pull metrics only from CloudCLI. Never give external WebViews IPC capabilities.
+// A blocked renderer gets one outstanding evaluation and one timeout observation.
+fn observe_workspace(app: AppHandle, label: String, local: bool) {
+    let Ok(root) = diagnostic_root(&app) else { return; };
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let active = app.state::<Host>().layout.lock().ok()
+                .is_some_and(|layout| layout.active.as_ref()==Some(&label));
+            tokio::time::sleep(Duration::from_millis(if active { 1200 } else { 7000 })).await;
+            let Some(view) = app.get_webview(&label) else { break; };
+            let (tx,mut rx) = tokio::sync::mpsc::channel(1);
+            let script = "window.__lmTakeDiagnostics ? window.__lmTakeDiagnostics() : []";
+            if view.eval_with_callback(script, move |raw| { let _=tx.try_send(raw); }).is_err() { continue; }
+            drop(view);
+            let value = match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+                Ok(value) => value,
+                Err(_) => {
+                    if active && app.get_webview(&label).is_some() {
+                        let folder=root.clone();
+                        let _=tokio::task::spawn_blocking(move ||
+                            diagnostics::runtime::record(&folder,local,r#"[{"step":"unresponsive","ms":10000}]"#)
+                        ).await;
+                    }
+                    loop {
+                        if app.get_webview(&label).is_none() { return; }
+                        if let Ok(value)=tokio::time::timeout(Duration::from_secs(5),rx.recv()).await { break value; }
+                    }
+                }
+            };
+            if let Some(raw)=value.filter(|s|s!="[]" && s!="null" && s.len()<=24*1024) {
+                let folder=root.clone();
+                let _=tokio::task::spawn_blocking(move || diagnostics::runtime::record(&folder,local,&raw)).await;
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn workspace_devtools(webview: Webview, app: AppHandle) -> Result<(),String> {
+    trusted(&webview)?;
+    let state=app.state::<Host>();
+    let _gate=state.gate.lock().await;
+    let target={
+        let layout=state.layout.lock().map_err(error)?;
+        layout.workspaces.iter().find(|w|Some(&w.label)==layout.active.as_ref()).cloned()
+            .ok_or("请先打开要检查的 CloudCLI 工作区")?
+    };
+    let view=app.get_webview(&target.label).ok_or("工作区已关闭")?;
+    if view.url().map_err(error)?.origin()!=target.url.origin() { return Err("等待工作区加载后重试".into()); }
+    view.open_devtools();
+    Ok(())
+}
+
 #[tauri::command]
 async fn diagnostic_mark(webview: Webview, app: AppHandle, component: String, action: String, status: String) -> Result<(), String> {
     trusted(&webview)?;
@@ -295,6 +348,8 @@ async fn connect_workspace(
     };
     let initial_url = enterprise.as_ref().map(|(_, wait, _)| wait.clone()).unwrap_or_else(|| target.clone());
     let mut builder = WebviewBuilder::new(&id, WebviewUrl::External(initial_url))
+        .devtools(true)
+        .initialization_script(include_str!("workspace_diagnostics.js"))
         .on_navigation(move |url| url.origin() == origin)
         .on_new_window(|url, _| {
             if cnb_project_link(url.as_str()) {
@@ -324,10 +379,12 @@ async fn connect_workspace(
         }
       }
     }
+    let local=is_loopback(&target);
     if let Err(err) = activate_workspace(&window, &app, target, &view, catalog_instance_id) {
         let _ = view.close();
         return Err(err);
     }
+    observe_workspace(app.clone(),id,local);
     Ok(if recover_only {"restored"} else {"ready"})
 }
 
@@ -429,6 +486,7 @@ async fn select_product(webview: Webview, app: AppHandle, product: String, hide_
                 let size = dimensions(&window).map_err(error)?;
                 let builder = WebviewBuilder::new(CHATGPT, WebviewUrl::External(
                     Url::parse("https://chatgpt.com/").map_err(error)?))
+                    .devtools(false)
                     .data_directory(app.path().app_data_dir().map_err(error)?.join("chatgpt-profile"))
                     .initialization_script(include_str!("chatgpt_links.js"))
                     .on_navigation(chatgpt_content_navigation)
@@ -635,6 +693,7 @@ async fn switcher(webview: Webview, app: AppHandle, open: bool, popup: Option<Sw
         }
         let size = dimensions(&window).map_err(error)?;
         let builder = WebviewBuilder::new(SWITCHER, WebviewUrl::App("switcher.html".into()))
+            .devtools(false)
             .transparent(true)
             .focused(true)
             .initialization_script(init)
@@ -1267,6 +1326,9 @@ async fn launch(app: &AppHandle, root: &Path) -> Result<Local,String> {
         if entry.parent().and_then(Path::parent).is_some_and(|p|p.join("auth/desktop-proof.js").is_file()){
             let _=managed::prepare(&mut command);
         }
+        if let Ok(folder)=diagnostic_root(app) {
+            command.env("LINGMIAO_DESKTOP_DIAGNOSTICS",folder);
+        }
         command.arg(entry);
         command
     } else {
@@ -1367,7 +1429,7 @@ async fn clear_chatgpt_chromium_cache(webview: Webview, app: AppHandle) -> Resul
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![diagnostic_mark, diagnostic_read, diagnostic_export, open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, clear_cloudcli_dependency_cache, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_expire, catalog_diagnostics, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![workspace_devtools, diagnostic_mark, diagnostic_read, diagnostic_export, open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, clear_cloudcli_dependency_cache, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_expire, catalog_diagnostics, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             // Acquire the per-user lease before any window, vault or refresh task.
             match single_instance::InstanceGuard::acquire(&app.path().app_data_dir()?)? {
@@ -1394,6 +1456,7 @@ fn main() {
             let window = window.build()?;
             let size = dimensions(&window)?;
             let builder = WebviewBuilder::new(SHELL, WebviewUrl::App("index.html".into()))
+                .devtools(false)
                 .on_navigation(|url| url.scheme() == "tauri" ||
                     ((url.scheme() == "http" || url.scheme() == "https") && url.host_str() == Some("tauri.localhost")))
                 .on_new_window(|_, _| NewWindowResponse::Deny);
