@@ -122,7 +122,9 @@ fn eligible_path(path: &Path) -> bool {
 fn arguments(profile: &Path, login_mode: bool, mode: ResourceMode) -> Vec<std::ffi::OsString> {
     let mut profile_flag = std::ffi::OsString::from("--user-data-dir=");
     profile_flag.push(profile);
-    let entry = if login_mode { URL.to_owned() } else { format!("--app={URL}") };
+    // Chromium excludes TYPE_APP from macOS Dock reopen handling. A regular
+    // window in our dedicated profile is eligible for focus and deminiaturization.
+    let entry = URL.to_owned();
     let mut args = vec![profile_flag, entry.into(), "--no-first-run".into(),
         "--no-default-browser-check".into(), "--disable-background-mode".into()];
     // Keep compatibility login identical to the successfully verified path.
@@ -361,7 +363,7 @@ impl Browser {
             self.running = None;
             return Err("macOS 已启动 Chromium，但浏览器立即退出；请检查系统诊断报告。".into());
         }
-        let mode = if login_mode { "完整窗口（登录兼容模式）" } else { "独立实验窗口" };
+        let mode = if login_mode { "完整窗口（登录兼容模式）" } else { "ChatGPT 专用窗口" };
         Ok(BrowserStatus { state: "launched", message: format!("{previous_exit} 已通过 macOS 启动 Chromium {} {mode}；请在窗口中正常登录 ChatGPT。", runtime.browser_version) })
     }
 
@@ -666,7 +668,8 @@ mod tests {
         let profile = Path::new("/private/ChatGPT Profile");
         let args = arguments(profile, false, ResourceMode::Balanced);
         assert_eq!(args[0], "--user-data-dir=/private/ChatGPT Profile");
-        assert_eq!(args[1], "--app=https://chatgpt.com/");
+        assert_eq!(args[1], URL);
+        assert!(!args.iter().any(|a| a.to_string_lossy().starts_with("--app=")));
         let login = arguments(profile, true, ResourceMode::Saving);
         assert_eq!(login[0], args[0]);
         assert_eq!(login[1], URL);

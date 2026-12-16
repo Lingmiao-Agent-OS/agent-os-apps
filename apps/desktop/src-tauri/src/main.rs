@@ -6,6 +6,7 @@ mod connection;
 mod catalog;
 mod distribution;
 mod release;
+mod dependency_cache;
 mod diagnostics;
 mod app_update;
 mod chromium_poc;
@@ -1138,6 +1139,15 @@ async fn cloudcli_latest(webview: Webview, app:AppHandle, tenant:Option<String>,
 }
 
 #[tauri::command]
+async fn clear_cloudcli_dependency_cache(webview: Webview, app: AppHandle) -> Result<(),String> {
+    trusted(&webview)?;
+    let state = app.state::<Host>();
+    let _guard = state.install.try_lock().map_err(|_| "CloudCLI 正在安装，请稍候")?;
+    let root = install_root(&app)?;
+    tokio::task::spawn_blocking(move || dependency_cache::clear(&root)).await.map_err(error)?
+}
+
+#[tauri::command]
 async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribution::Selection, reinstall: Option<bool>) -> Result<String, String> {
     trusted(&webview)?;
     diagnostics::operation(diagnostic_root(&app).ok(), "cloudcli", "install", async {
@@ -1357,7 +1367,7 @@ async fn clear_chatgpt_chromium_cache(webview: Webview, app: AppHandle) -> Resul
 
 fn main() {
     tauri::Builder::default().manage(Host::default())
-        .invoke_handler(tauri::generate_handler![diagnostic_mark, diagnostic_read, diagnostic_export, open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_expire, catalog_diagnostics, catalog_maintain, catalog_keepalive, distribution::distribution_account])
+        .invoke_handler(tauri::generate_handler![diagnostic_mark, diagnostic_read, diagnostic_export, open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, clear_cloudcli_dependency_cache, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_expire, catalog_diagnostics, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             // Acquire the per-user lease before any window, vault or refresh task.
             match single_instance::InstanceGuard::acquire(&app.path().app_data_dir()?)? {
