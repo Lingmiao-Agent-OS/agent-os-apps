@@ -877,6 +877,14 @@ pub struct InstallProgress {
     pub updated_at: u64,
     pub received_bytes: u64,
     pub total_bytes: Option<u64>,
+    pub npm_fetches: u64,
+    pub npm_hits: u64,
+    pub npm_failures: u64,
+    pub dependency_start: u64,
+    pub download_start: u64,
+    pub install_mode: Option<&'static str>,
+    pub seed_status: Option<&'static str>,
+    pub seed_matches: usize,
     pub activity: Vec<InstallActivity>,
     pub npm_error_code: Option<&'static str>,
 }
@@ -885,6 +893,7 @@ pub struct InstallProgress {
 #[serde(rename_all = "camelCase")]
 pub struct InstallActivity {
     pub at: u64,
+    pub package: Option<&'static str>,
     pub kind: &'static str,
 }
 
@@ -907,6 +916,8 @@ impl InstallReporter {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(InstallProgress {
             operation_id, version, phase: "checking", running: true,
             started_at: at, updated_at: at, received_bytes: 0,
+            npm_fetches: 0, npm_hits: 0, npm_failures: 0, dependency_start: 0, download_start: 0,
+            install_mode: None, seed_status: None, seed_matches: 0,
             total_bytes: None, activity: Vec::new(), npm_error_code: None,
         });
         self.phase("checking");
@@ -916,24 +927,30 @@ impl InstallReporter {
         crate::diagnostics::note("install-phase", phase);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.phase = phase;
+            if phase == "dependencies" { p.dependency_start = now_ms(); }
             p.running = !matches!(phase, "complete" | "failed");
             Self::append(p, phase);
         }
     }
 
     fn append(p: &mut InstallProgress, kind: &'static str) {
+        Self::record(p, kind, None);
+    }
+
+    fn record(p: &mut InstallProgress, kind: &'static str, package: Option<&'static str>) {
         p.updated_at = now_ms();
         // Consecutive output of the same category is coalesced. No raw text.
-        if p.activity.last().is_some_and(|entry| entry.kind == kind) {
+        if p.activity.last().is_some_and(|entry| entry.kind == kind && entry.package == package) {
             if let Some(entry) = p.activity.last_mut() { entry.at = p.updated_at; }
             return;
         }
-        p.activity.push(InstallActivity { at: p.updated_at, kind });
+        p.activity.push(InstallActivity { at: p.updated_at, kind, package });
         if p.activity.len() > 40 { p.activity.remove(0); }
     }
 
     fn download(&self, received: u64, total: Option<u64>) {
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if received == 0 || p.download_start == 0 { p.download_start = now_ms(); }
             p.received_bytes = received;
             p.total_bytes = total.filter(|n| *n >= received && *n > 0);
             p.updated_at = now_ms();
@@ -942,12 +959,13 @@ impl InstallReporter {
 
     fn seed_event(&self, kind: &'static str) {
         crate::diagnostics::note("npm-cache",kind);
-        if let Some(p)=self.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() { Self::append(p,kind); }
+        if let Some(p)=self.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() { p.seed_status = Some(kind); Self::append(p,kind); }
     }
 
     fn locked_install(&self) {
         crate::diagnostics::note("npm-install", "locked-ci");
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.install_mode = Some("lockedInstall");
             Self::append(p, "lockedInstall");
         }
     }
@@ -964,7 +982,13 @@ impl InstallReporter {
     fn observe(&self, bytes: &[u8]) {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            Self::append(p, kind);
+            match kind {
+                "cacheHit" => p.npm_hits += 1,
+                "fetching" => p.npm_fetches += 1,
+                "networkRetry" => p.npm_failures += 1,
+                _ => {}
+            }
+            Self::record(p, kind, public_package(bytes));
         }
     }
 
@@ -1015,6 +1039,45 @@ fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> St
     format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")
 }
 
+// Only static public names may reach the UI, even for malicious script output.
+fn public_package(bytes: &[u8]) -> Option<&'static str> {
+    let line = std::str::from_utf8(bytes).ok()?;
+    let token = if let Some(run) = line.strip_prefix("npm info run ") {
+        run.split_whitespace().next()?.split('@').next()?
+    } else {
+        let http = line.strip_prefix("npm http ")?;
+        let url = http.split_whitespace().find_map(|word|
+            word.strip_prefix("https://registry.npmjs.org/")
+                .or_else(|| word.strip_prefix("https://registry.npmmirror.com/")))?;
+        url.split(['/', '?', '#']).next()?
+    };
+    ["node-pty", "better-sqlite3", "sharp", "esbuild", "node-gyp", "prebuild-install",
+     "node-addon-api", "typescript", "playwright", "playwright-core", "ws", "express",
+     "axios", "debug", "semver", "tar", "glob", "minimatch", "lodash", "undici",
+     "sqlite3", "bcrypt", "fsevents", "bufferutil", "zod", "uuid", "vite", "rollup"]
+        .into_iter().find(|name| *name == token)
+}
+
+#[derive(Default)]
+struct NpmLines {
+    line: Vec<u8>,
+    overflow: bool,
+}
+
+impl NpmLines {
+    fn feed(&mut self, reporter: &InstallReporter, chunk: &[u8]) {
+        for &byte in chunk {
+            if matches!(byte, b'\r' | b'\n') {
+                if self.overflow { reporter.observe(b""); }
+                else if !self.line.is_empty() { reporter.observe(&self.line); }
+                self.line.clear();
+                self.overflow = false;
+            } else if self.line.len() < 8192 { self.line.push(byte); }
+            else { self.overflow = true; }
+        }
+    }
+}
+
 // Never copy text from npm, a registry, or a lifecycle script into UI logs.
 // A recognized event category is only an observation, not a completed stage.
 fn classify_install_output(bytes: &[u8]) -> &'static str {
@@ -1049,19 +1112,21 @@ pub(super) async fn run_install(
     let out_trace = crate::diagnostics::current();
     let err_trace = out_trace.clone();
     let mut read_stdout = tokio::spawn(async move {
+        let mut lines = NpmLines::default();
         let mut buffer = [0u8; 4096];
         while let Ok(n) = stdout.read(&mut buffer).await {
-            if n == 0 { break; }
-            output_reporter.observe(&buffer[..n]);
+            if n == 0 { lines.feed(&output_reporter, b"\n"); break; }
+            lines.feed(&output_reporter, &buffer[..n]);
             if let Some(trace)=&out_trace { trace.output("stdout", &buffer[..n]); }
         }
     });
     let mut read_stderr = tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
+        let mut lines = NpmLines::default();
         let mut tail = Vec::new();
         while let Ok(n) = stderr.read(&mut buffer).await {
-            if n == 0 { break; }
-            error_reporter.observe(&buffer[..n]);
+            if n == 0 { lines.feed(&error_reporter, b"\n"); break; }
+            lines.feed(&error_reporter, &buffer[..n]);
             if let Some(trace)=&err_trace { trace.output("stderr", &buffer[..n]); }
             // Retain a bounded suffix for npm error codes split across reads.
             tail.extend_from_slice(&buffer[..n]);
@@ -1257,7 +1322,7 @@ pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, rel
 
 // The descriptor and lock are inside the authenticated release. Never read
 // a remote manifest or trust filenames from the downloaded archive.
-async fn seed_dependencies(package: &Path, root: &Path) -> Result<Option<Vec<u8>>, String> {
+async fn seed_dependencies(package: &Path, root: &Path, reporter: &InstallReporter) -> Result<Option<Vec<u8>>, String> {
     use base64::Engine;
     let descriptor = package.join("scripts/release/npm-seed.json");
     if !descriptor.is_file() { return Ok(None); }
@@ -1277,7 +1342,7 @@ async fn seed_dependencies(package: &Path, root: &Path) -> Result<Option<Vec<u8>
         let url = format!("{DEPENDENCY_MIRROR}/npm/{digest}/common.tar");
         let part = temp.path().join("seed.tar");
         tokio::time::timeout(Duration::from_secs(45),fetch_dependency_attempt("npm", DEPENDENCY_MIRROR_HOST,
-            &url, "common.tar", digest, &part, None, true)).await.map_err(|_|"公共缓存超时")??;
+            &url, "common.tar", digest, &part, Some(reporter), true)).await.map_err(|_|"公共缓存超时")??;
         if file.exists() { fs::remove_file(&file).map_err(crate::error)?; }
         fs::rename(&part, &file).map_err(crate::error)?;
     }
@@ -1316,6 +1381,7 @@ async fn seed_dependencies(package: &Path, root: &Path) -> Result<Option<Vec<u8>
     }
     crate::diagnostics::note("npm-seed",format!("cacheHit={valid}; matched={hits}"));
     if hits==0 { return Ok(None); }
+    if let Some(p) = reporter.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() { p.seed_matches = hits; }
     let mut updated = tempfile::NamedTempFile::new_in(package).map_err(crate::error)?;
     serde_json::to_writer(&mut updated,&lock).map_err(crate::error)?;
     updated.persist(lock_path).map_err(crate::error)?;
@@ -1399,8 +1465,9 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             fs::write(&manifest, serde_json::to_vec(&meta).map_err(crate::error)?).map_err(crate::error)?;
             original = Some((manifest, bytes));
             if package.join("scripts/release/npm-seed.json").is_file() {
+                reporter.download(0, None);
                 reporter.seed_event("seedChecking");
-                match seed_dependencies(&package,root).await {
+                match seed_dependencies(&package,root,reporter).await {
                     Ok(Some(bytes)) => { saved_lock=Some(bytes); reporter.seed_event("seedVerified"); },
                     _ => { reporter.seed_event("seedFallback"); }
                 }
@@ -1415,6 +1482,10 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
         reporter.npm_attempt(refresh);
         if locked { reporter.locked_install(); }
+        else if let Some(p) = reporter.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.install_mode = Some("legacyInstall");
+            InstallReporter::append(p, "legacyInstall");
+        }
         match run_install(npm, remaining, reporter, "安装 CloudCLI npm 依赖").await {
             Ok(()) => {
                 if let Some(bytes) = saved_lock {
@@ -1519,6 +1590,22 @@ mod tests {
         assert!(args.contains(&"--fetch-retries=2"));
         assert!(!args.iter().any(|a| a.starts_with("--registry")));
         assert_eq!(npm.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn npm_lines_are_bounded_split_safe_and_redacted() {
+        let reporter = super::InstallReporter::default();
+        reporter.begin("op".into(), "1".into());
+        let mut lines = super::NpmLines::default();
+        lines.feed(&reporter, b"npm http fet");
+        lines.feed(&reporter, b"ch GET 200 https://registry.npmjs.org/sharp?secret 100ms (cache miss)\r\nnpm http cache https://private/secret 0ms (cache hit)\nnpm http fetch GET https://private attempt 1 failed\n");
+        lines.feed(&reporter, &[b'a'; 9000]);
+        lines.feed(&reporter, b"\nnpm info run private@1 postinstall\n");
+        let p = reporter.snapshot().unwrap();
+        assert_eq!((p.npm_fetches, p.npm_hits, p.npm_failures), (1,1,1));
+        assert!(p.activity.iter().any(|e| e.package == Some("sharp")));
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("secret") && !json.contains("private"));
     }
 
     #[test]
