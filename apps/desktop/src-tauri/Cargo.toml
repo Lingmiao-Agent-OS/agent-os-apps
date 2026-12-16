@@ -1,6 +1,6 @@
 [package]
 name = "lingmiao"
-version = "1.2.26"
+version = "1.2.27"
 description = "Thin desktop client for CloudCLI"
 edition = "2021"
 
@@ -8,7 +8,7 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "=2.13.0", features = ["unstable", "tray-icon"] }
+tauri = { version = "=2.13.0", features = ["unstable", "tray-icon", "devtools"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

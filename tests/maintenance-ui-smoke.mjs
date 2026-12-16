@@ -43,7 +43,7 @@ try{
         window.__calls.push({cmd,args});
         switch(cmd){
           case 'plugin:app|version':return '1.0.0';
-          case 'connect':case 'panel':case 'switcher':return;
+          case 'workspace_devtools':case 'connect':case 'panel':case 'switcher':return;
           case 'open_chatgpt_chromium_poc': {
             if(window.__flags.pocMissing)throw Error('未发现 Harness Chromium 运行时记录');
             const reused=!!window.__flags.pocOpened;
@@ -238,6 +238,32 @@ try{
     await context.close();
   }
   {
+    const {page,context,errors}=await open({mode:'local',restored:true,platform:'windows'},{width:780,height:720});
+    await hidden(page,'#panel');await page.locator('#settings').click();await page.locator('#tab-diagnostics').click();
+    await visible(page,'#workspace-devtools');await includes(page,'#devtools-shortcut','F12');
+    await page.evaluate(()=>localStorage.setItem('fixture.diagnostics',JSON.stringify([
+      {at:Date.now(),component:'network',operationId:'http-733',step:'response',action:'local',detail:'route=history status=503'},
+      {at:Date.now(),component:'service',operationId:'http-733',step:'finish',action:'history',detail:'fault=access'}
+    ])));
+    await page.locator('[data-log-scope=network]').click();
+    await page.waitForFunction(()=>document.querySelector('#diagnostics-content').value.includes('http-733'));
+    assert.doesNotMatch(await page.locator('#diagnostics-content').inputValue(),/fault=access/);
+    await page.locator('#logs-week').click();
+    await page.locator('#diagnostics-export').click();
+    await includes(page,'#diagnostics-feedback','lingmiao-diagnostics-network.zip');
+    assert.ok(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='diagnostic_export'&&c.args.component==='network'&&c.args.range==='week')));
+    await page.keyboard.press('Escape');await hidden(page,'#diagnostics-dialog');await visible(page,'#panel');
+    await page.locator('#runtime-view').click();
+    await page.waitForFunction(()=>document.querySelector('#diagnostics-content').value.includes('fault=access'));
+    await page.locator('#diagnostics-close').click();
+    await page.locator('#workspace-devtools').click();await hidden(page,'#panel');
+    await page.keyboard.press('F12');
+    await page.waitForFunction(()=>window.__calls.filter(c=>c.cmd==='workspace_devtools').length===2);
+    assert.deepEqual(errors,[]);
+    report.push('diagnostic center: scoped week ZIP, combined timeline, inspector button and F12 (mock IPC)');
+    await context.close();
+  }
+  {
     const {page,context,errors}=await open({mode:'local',restored:true,platform:'windows'});
     await hidden(page,'#panel');await page.locator('#product').click();
     await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='switcher'&&c.args.popup?.product));
@@ -249,6 +275,8 @@ try{
     await page.locator('#settings').click();await page.locator('#tab-general').click();await hidden(page,'#chromium-settings');
     assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='open_chatgpt_chromium_poc'||c.cmd==='chatgpt_chromium_resources')),false);
     assert.deepEqual(errors,[]);
+    await page.locator('#tab-diagnostics').click();
+    assert.equal(await page.locator('#workspace-devtools').isDisabled(),true);
     report.push('Windows keeps the original WebView path without Chromium configuration');
     await context.close();
   }

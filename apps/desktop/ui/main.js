@@ -575,7 +575,7 @@ $('resume-owner').onclick=()=>run(async()=>{
   catch(error){$('resume-feedback').textContent=error?.message||String(error);}
 });
 function selectPane(next){
-  if(!['initialize','general','maintenance','workbench','instance-tools','connections','claude','codex'].includes(next))return;
+  if(!['initialize','general','maintenance','workbench','instance-tools','connections','claude','codex','diagnostics'].includes(next))return;
   $('local-agent').hidden=!['claude','codex'].includes(next);
   $('agent-key').value='';
   pane=next;
@@ -593,6 +593,12 @@ function selectPane(next){
 }
 function renderMaintenanceControls(){
   const scope=maintenance.workspaceScope(active);
+  const canInspect=Boolean(active && product==='cloudcli');
+  $('workspace-devtools').disabled=busy||!canInspect;
+  $('devtools-shortcut').textContent=isMac?'⌥ ⌘ I':'F12 · Ctrl + Shift + I';
+  $('devtools-target').textContent=canInspect
+    ? '当前工作区 · '+label(active)+'。也可在工作区内按快捷键打开。'
+    : '请先打开 CloudCLI 工作区。开发者工具仅用于检查当前 CloudCLI 页面。';
   if($('navigation-feedback').dataset.target!==active?.url){
     $('navigation-feedback').textContent='';$('navigation-feedback').dataset.target=active?.url||'';
   }
@@ -1106,11 +1112,17 @@ $('manage-connections').onclick=()=>run(()=>showPanel('connect'));
 $('settings').onclick=()=>run(()=>showPanel('settings'));
 $('back').onclick=()=>run(closePanel);
 document.addEventListener('keydown',event=>{
+  if((event.key==='F12'||(event.key.toLowerCase()==='i'&&(isMac?event.altKey&&event.metaKey:event.ctrlKey&&event.shiftKey))) &&
+      !event.repeat && !document.querySelector('dialog[open]') && !$('workspace-devtools').disabled){
+    event.preventDefault();
+    $('workspace-devtools').click();
+    return;
+  }
   if(event.key!=='Escape' || connectionDialog.open || updateDialog.open || $('agent-confirm').open || busy)return;
   if(switcherOpen){
     event.preventDefault();
     run(()=>toggleSwitcher(switcherKind));
-  }else if(expanded && (active||product==='chatgpt')){
+  }else if(expanded && (active||product==='chatgpt') && !$('diagnostics-dialog').open){
     event.preventDefault();
     run(closePanel);
   }
@@ -1531,6 +1543,26 @@ const environmentItems=[
   ['cloudcli','CloudCLI'],['claude','Claude Code'],['codex','Codex'],['harness','Agent-OS Harness']
 ];
 const environmentState=new Map(environmentItems.map(([id])=>[id,{status:'pending',detail:'等待检查'}]));
+const runtimeScopes={frontend:'前端运行',network:'网络请求',service:'CloudCLI 服务'};
+const runtimeStages={exception:'脚本异常',rejection:'未处理的 Promise',console:'Console 错误',asset:'资源加载失败',
+  loading:'正在加载历史',committed:'聊天内容已显示',empty:'暂无消息',failed:'历史加载失败',invalid:'历史响应无效',
+  decoded:'历史响应已解析',request:'开始请求',pending:'等待超过 10 秒',response:'请求结束',
+  unresponsive:'工作区响应超时',dropped:'记录过多，已丢弃部分事件',finish:'请求完成',slow:'慢请求',closed:'连接中断'};
+$('runtime-view').onclick=()=>showDiagnostic();
+$('runtime-export').onclick=()=>void exportDiagnostic(null,'runtime-feedback',$('runtime-export'));
+for(const button of document.querySelectorAll('[data-log-scope]'))button.onclick=()=>showDiagnostic(button.dataset.logScope);
+$('workspace-devtools').onclick=()=>run(async()=>{
+  if(!active||product!=='cloudcli')return;
+  diagnosticFeedback('devtools-feedback','');
+  try{
+    await invoke('workspace_devtools');
+    if(expanded)await closePanel();
+  }catch(e){
+    const message=e?.message||String(e);
+    if(expanded&&pane==='diagnostics')diagnosticFeedback('devtools-feedback',message,true);
+    else notice(message,true);
+  }
+});
 const diagnosticDialog=$('diagnostics-dialog');
 let diagnosticRange='hour',diagnosticComponent=null,diagnosticRevision=0,diagnosticTimer=null,diagnosticReading=null;
 function diagnosticFeedback(id,message,failed=false){
@@ -1545,7 +1577,12 @@ async function recordEnvironment(component,action,status){
 }
 function formatDiagnostic(text){
   return String(text||'').split('\n').filter(Boolean).map(line=>{
-    try{const e=JSON.parse(line);return [new Date(e.at).toLocaleString(),e.component,e.action,e.operationId,e.step,e.detail].filter(Boolean).join('  |  ');}
+    try{
+      const e=JSON.parse(line),runtime=runtimeScopes[e.component];
+      const action=runtime?({local:'本机',remote:'远程',history:'历史',api:'接口'}[e.action]||e.action):e.action;
+      const step=runtime?(runtimeStages[e.step]||e.step):e.step;
+      return [new Date(e.at).toLocaleString(),runtime||e.component,action,e.operationId,step,e.detail].filter(Boolean).join('  |  ');
+    }
     catch{return '无法读取该日志记录';}
   }).join('\n');
 }
@@ -1574,18 +1611,18 @@ async function readDiagnostic(){
     $('diagnostics-summary').textContent='读取失败：'+(e?.message||String(e))+' · 将自动重试';
   }finally{if(diagnosticReading===revision)diagnosticReading=null;}
 }
-for(const range of ['install','hour','day']){
+for(const range of ['install','hour','day','week']){
   $('logs-'+range).onclick=()=>showDiagnostic(diagnosticComponent,range);
 }
 function showDiagnostic(component=null,range='hour'){
   diagnosticRange=range;
   $('logs-install').hidden=component!=='cloudcli';
-  for(const key of ['install','hour','day']){
+  for(const key of ['install','hour','day','week']){
     $('logs-'+key).classList.toggle('primary',key===range);
     $('logs-'+key).setAttribute('aria-pressed',String(key===range));
   }
   diagnosticComponent=component;++diagnosticRevision;
-  $('diagnostics-title').textContent=(environmentItems.find(([id])=>id===component)?.[1]||'全部组件')+' · 实时诊断日志';
+  $('diagnostics-title').textContent=(runtimeScopes[component]||environmentItems.find(([id])=>id===component)?.[1]||'全部组件')+' · 实时诊断日志';
   diagnosticFeedback('diagnostics-feedback','');$('diagnostics-open-downloads').hidden=true;
   $('diagnostics-content').value='';$('diagnostics-copy').disabled=true;
   $('diagnostics-summary').textContent='正在读取本机日志…';
