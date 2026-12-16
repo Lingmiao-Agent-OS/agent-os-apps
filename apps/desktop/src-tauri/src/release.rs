@@ -1694,7 +1694,10 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         // temporary directory and keep npm's legacy path for pre-lock releases.
         let unpack = tempfile::tempdir_in(root).map_err(crate::error)?;
         let mut tar = Command::new(native_tar()?);
-        tar.arg("-xzf").arg(archive.path()).arg("-C").arg(unpack.path());
+        // System tar on Windows can lose Unicode characters in argv. Use
+        // relative ASCII names in the private root, passed as a native cwd.
+        tar.current_dir(root).arg("-xzf").arg(archive.path().file_name().ok_or("临时安装包无效")?)
+            .arg("-C").arg(unpack.path().file_name().ok_or("临时目录无效")?);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

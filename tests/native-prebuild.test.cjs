@@ -145,7 +145,7 @@ function ciPrebuild(pin, root) {
 test('离线 npm ci 和原生模块加载成功，其他安装脚本及根 postinstall 仍运行', {
   skip: !supported || (!process.env.LINGMIAO_TEST_PREBUILD && process.env.GITHUB_ACTIONS!=='true'),
 }, t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite offline 测试 '));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite offline 测试 ')));
   t.after(() => fs.rmSync(root, {recursive:true,force:true}));
   const pkg = path.join(root,'workbench');
   const stage = path.join(root,'stage');
@@ -169,8 +169,9 @@ test('离线 npm ci 和原生模块加载成功，其他安装脚本及根 posti
     const dir = path.join(root, name);
     fs.mkdirSync(path.join(dir,'package'),{recursive:true});
     json(path.join(dir,'package','package.json'),{name,version,scripts});
-    const result = spawnSync(tar, ['-czf',path.join(pkg, name+'.tgz'),'-C',dir,'package'], {cwd:root,env,encoding:'utf8'});
+    const result = spawnSync(tar, ['-czf','-','package'], {cwd:dir,env});
     assert.equal(result.status,0,result.stderr);
+    fs.writeFileSync(path.join(pkg,name+'.tgz'),result.stdout);
     return 'file:'+name+'.tgz';
   }
   const dependencies = {
