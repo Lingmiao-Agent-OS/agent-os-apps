@@ -157,7 +157,7 @@ function releaseDetails(prefix,info){
 const installLabels={lockedTags:'已按发行锁文件固定 react-scan 依赖版本',
   nativeChecking:'检查 SQLite 版本和预编译缓存',nativeDownloading:'下载 SQLite 预编译包',nativeVerifying:'校验并加载 SQLite 原生模块',
   nativeCacheHit:'已复用校验通过的 SQLite 预编译包',nativeRetry:'正在重新下载 SQLite 预编译包',nativeVerified:'SQLite 预编译包校验通过',nativeCacheSkipped:'本次使用临时副本，未能保留 SQLite 缓存',
-inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
+inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmMemoryRetry:'npm 内存不足，保留缓存并改为逐个解包重试一次',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
 function notice(msg,err=false){$('notice').textContent=String(msg||'');$('notice').dataset.error=String(err);}
@@ -1021,6 +1021,7 @@ function renderInstallProgress(p){
   const activity=(e)=>(installLabels[e.kind]||'安装进程活动')+(e.package?' · '+e.package:'');
   const info=[];
   if(p.phase==='dependencies'){
+    if(p.npmMemory?.[0])info.push('已解包 '+p.npmMemory[2]+' 个依赖，并发上限 '+p.npmMemory[0]+'，安装进程采样内存最高 '+p.npmMemory[4]+' MiB');
     if(p.installMode)info.push(installLabels[p.seedStatus==='incrementalInstall'?'incrementalInstall':p.installMode]);
     if(p.seedStatus)info.push(p.seedMatches?'公共缓存匹配 '+p.seedMatches+' 项':installLabels[p.seedStatus]);
     if(p.installMode)info.push('npm 获取记录 '+(p.npmFetches||0)+' 次，缓存命中 '+(p.npmHits||0)+' 次，请求尝试失败 '+(p.npmFailures||0)+' 次');
@@ -1034,7 +1035,7 @@ function renderInstallProgress(p){
     if(Number.isInteger(p.npmExitCode)) info.push('npm 退出码 '+p.npmExitCode);
     if(p.npmErrorCode)info.push(p.npmErrorCode);
     if(p.npmFailure==='LOCK_MISMATCH')info.push('安装包依赖清单与锁文件不一致，请检查发行版本，无需清理缓存');
-    const reasons={NPM_EXIT_134:'安装进程异常退出，具体原因未确认',NODE_OOM:'Node.js 内存不足',NODE_ASSERT:'安装进程断言失败',NODE_FATAL:'Node.js 严重错误',IDLE_TIMEOUT:'连续 10 分钟无进展，安装超时',TOTAL_TIMEOUT:'依赖安装达到 30 分钟上限'};
+    const reasons={NPM_EXIT_134:'安装进程异常退出，具体原因未确认',NODE_OOM:'npm 安装进程内存不足，可关闭占用内存较多的应用后重试，无需清缓存',NODE_ASSERT:'安装进程断言失败',NODE_FATAL:'Node.js 严重错误',IDLE_TIMEOUT:'连续 10 分钟无进展，安装超时',TOTAL_TIMEOUT:'依赖安装达到 30 分钟上限'};
     if(reasons[p.npmFailure])info.push(reasons[p.npmFailure]);
     if(info.length)info.push('未切换版本，请查看诊断日志');
   }
