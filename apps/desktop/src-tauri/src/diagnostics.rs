@@ -88,6 +88,13 @@ impl Trace {
     pub fn output(&self, stream: &'static str, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         for line in text.lines() {
+            // npm cache hits and timing records contain package names and
+            // durations, not authorization/proxy or native build errors.
+            let event = line.trim_start();
+            if event.starts_with("npm timing ") || event.starts_with("npm info ")
+                || event.starts_with("npm http cache ") || event.starts_with("npm http fetch GET 200 ") {
+                continue;
+            }
             let code = classify(line);
             let key = format!("{stream}: {code}");
             if self.observed.lock().map(|mut set| set.insert(key.clone())).unwrap_or(false) {

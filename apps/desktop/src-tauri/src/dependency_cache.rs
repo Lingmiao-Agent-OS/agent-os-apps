@@ -51,8 +51,18 @@ pub fn key(package: &Path, runtime: &str, npm: &str) -> Option<String> {
     lock.as_object_mut()?.remove("version");
     lock["packages"][""].as_object_mut()?.remove("version");
     manifest.as_object_mut()?.remove("version");
-    let input = json!([env::consts::OS, env::consts::ARCH, runtime, npm, manifest, lock]);
-    Some(format!("{:x}", Sha256::digest(serde_json::to_vec(&input).ok()?)))
+    let postinstall = match manifest["scripts"]["postinstall"].as_str() {
+        Some("node scripts/fix-node-pty.js") => Some(hex(&Sha256::digest(fs::read(package.join("scripts/fix-node-pty.js")).ok()?))),
+        Some(_) => return None,
+        None => None,
+    };
+    if ["preinstall","install","prepublish","preprepare","postprepare"].iter().any(|name|manifest["scripts"][*name].is_string()) { return None; }
+    let input = json!([postinstall,env::consts::OS, env::consts::ARCH, runtime, npm, manifest, lock]);
+    Some(hex(&Sha256::digest(serde_json::to_vec(&input).ok()?)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn field(hash: &mut Sha256, bytes: &[u8]) {
@@ -126,7 +136,7 @@ pub fn remember(root: &Path, package: &Path, directory: &str, key: &str) -> Opti
     if !real_directory(&cache) { return None; }
     let mut digest = Sha256::new();
     tree(&package.join("node_modules"), None, 0, &mut digest, &mut vec![0; 65536]).ok()?;
-    let record = json!({"directory":directory,"key":key,"digest":format!("{:x}",digest.finalize())});
+    let record = json!({"directory":directory,"key":key,"digest":hex(&digest.finalize())});
     let mut file = tempfile::NamedTempFile::new_in(&cache).ok()?;
     file.write_all(&serde_json::to_vec(&record).ok()?).ok()?;
     file.persist(cache.join(STAMP)).ok()?;
@@ -142,7 +152,7 @@ pub fn restore(root: &Path, old: &Path, directory: &str, package: &Path, key: &s
     let target = temp.path().join("node_modules");
     let mut digest = Sha256::new();
     tree(&old.join("node_modules"), Some(&target), 0, &mut digest, &mut vec![0; 65536]).ok()?;
-    if record["digest"] != format!("{:x}", digest.finalize()) { return None; }
+    if record["digest"] != hex(&digest.finalize()) { return None; }
     fs::rename(target, package.join("node_modules")).ok()?;
     Some(())
 }

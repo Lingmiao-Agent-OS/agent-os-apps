@@ -2016,7 +2016,7 @@ mod tests {
     // Exercise the normal installer without sharing a private build, a signing
     // key or a tenant profile with public CI. This fixture has no dependencies.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn local_package(version: &str, guarded: bool) -> Vec<u8> {
+    fn local_package(version: &str, guarded: bool, seed: Option<&Path>) -> Vec<u8> {
         let tmp = tempfile::tempdir().unwrap();
         let pkg = tmp.path().join("package");
         fs::create_dir_all(pkg.join(ENTRY).parent().unwrap()).unwrap();
@@ -2027,6 +2027,32 @@ mod tests {
             "name": PACKAGE, "version": version, "bin": {"cloudcli": ENTRY}
         });
         fs::write(pkg.join("package.json"), manifest.to_string()).unwrap();
+        if let Some(root) = seed {
+            use base64::Engine;
+            let dep = tmp.path().join("dep");
+            fs::create_dir_all(dep.join("package")).unwrap();
+            fs::write(dep.join("package/package.json"),br#"{"name":"fixture-dep","version":"1.0.0"}"#).unwrap();
+            assert!(Command::new("tar").current_dir(&dep)
+                .args(["-czf","dep.tgz","package"]).status().unwrap().success());
+            let blob = fs::read(dep.join("dep.tgz")).unwrap();
+            let sri = format!("sha512-{}",base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(&blob)));
+            let mut archive = vec![0u8;512];
+            archive[124..135].copy_from_slice(format!("{:011o}",blob.len()).as_bytes());
+            archive[156]=b'0';
+            archive.extend_from_slice(&blob);
+            archive.resize(archive.len().div_ceil(512)*512+1024,0);
+            let sha = Sha256::digest(&archive).iter().map(|b|format!("{b:02x}")).collect::<String>();
+            fs::create_dir_all(root.join("npm-seeds")).unwrap();
+            fs::write(root.join(format!("npm-seeds/{sha}.tar")),archive).unwrap();
+            fs::create_dir_all(pkg.join("scripts/release")).unwrap();
+            fs::write(pkg.join("scripts/release/npm-seed.json"),json!({"schema":1,"count":1,"sha256":sha}).to_string()).unwrap();
+            let mut meta = manifest.clone();
+            meta["dependencies"]=json!({"fixture-dep":"1.0.0"});
+            fs::write(pkg.join("package.json"),meta.to_string()).unwrap();
+            fs::write(pkg.join("npm-shrinkwrap.json"),json!({"name":PACKAGE,"version":version,"lockfileVersion":3,
+                "packages":{"":meta,"node_modules/fixture-dep":{"version":"1.0.0",
+                "resolved":"https://invalid.invalid/fixture-dep.tgz","integrity":sri}}}).to_string()).unwrap();
+        }
         let cli = r#"#!/usr/bin/env node
 const {version} = require('../../../../package.json');
 if (process.argv[2] === '--version') {
@@ -2052,6 +2078,49 @@ if (process.argv[2] === '--version') {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
+    fn locked_seed_install_upgrade_and_invalid_cache_fallback() {
+        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            && env::var("LINGMIAO_TEST_NATIVE_INSTALL").as_deref() != Ok("1") { return; }
+        tauri::async_runtime::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            // Keep the same integrity across upgrades even if tar metadata changes.
+            let bytes = local_package("1.37.12.10",true,Some(root));
+            let work = tempfile::tempdir().unwrap();
+            fs::write(work.path().join("input.tgz"),bytes).unwrap();
+            assert!(Command::new("tar").current_dir(work.path()).args(["-xzf","input.tgz"]).status().unwrap().success());
+            for (i,version) in ["1.37.12.10","1.37.12.11","1.37.12.12"].into_iter().enumerate() {
+                for name in ["package/package.json","package/npm-shrinkwrap.json"] {
+                    let path = work.path().join(name);
+                    let data = fs::read_to_string(&path).unwrap().replace("1.37.12.10",version).replace("1.37.12.11",version);
+                    fs::write(path,data).unwrap();
+                }
+                assert!(Command::new("tar").current_dir(work.path()).args(["-czf","out.tgz","package"]).status().unwrap().success());
+                let data=fs::read(work.path().join("out.tgz")).unwrap();
+                let release = Release {version:version.into(),sha256:Sha256::digest(&data).iter().map(|b|format!("{b:02x}")).collect::<String>()};
+                let response=reqwest::Response::from(tauri::http::Response::new(data));
+                let reporter=InstallReporter::default();
+                reporter.begin("locked".into(),version.into());
+                let item=install_with_progress(root,root,version,release,response,&reporter,None).await.unwrap();
+                let p=reporter.snapshot().unwrap();
+                if i==1 { assert_eq!(p.seed_status,Some("localTreeReady")); assert!(p.install_mode.is_none()); }
+                else { assert_eq!(p.install_mode,Some("lockedInstall")); assert_eq!(p.seed_matches,1); }
+                let dep=package_dir(&root.join(item.directory)).join("node_modules/fixture-dep/package.json");
+                assert!(fs::read_to_string(&dep).unwrap().contains("fixture-dep"));
+                if i==1 { fs::write(dep,"corrupt").unwrap(); }
+            }
+            let reporter=InstallReporter::default();
+            reporter.begin("exit".into(),"1".into());
+            let mut cmd=node_command(root).await.unwrap();
+            cmd.args(["-e","process.exit(134)"]);
+            let failure=run_install(cmd,Duration::from_secs(10),&reporter,"fixture").await.unwrap_err();
+            assert_eq!(reporter.snapshot().unwrap().npm_exit_code,Some(134));
+            assert_eq!(crate::diagnostics::classify(&failure),"NPM_EXIT_134");
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
     fn native_install_upgrade_and_failed_update_preserve_working_copy() {
         if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             && env::var("LINGMIAO_TEST_NATIVE_INSTALL").as_deref() != Ok("1")
@@ -2059,7 +2128,7 @@ if (process.argv[2] === '--version') {
             return;
         }
         async fn attempt(root: &Path, version: &str, guarded: bool, corrupt: bool) -> Result<Installed, String> {
-            let mut bytes = local_package(version, guarded);
+            let mut bytes = local_package(version, guarded, None);
             let sha256 = Sha256::digest(&bytes).iter()
                 .map(|b| format!("{b:02x}")).collect::<String>();
             if corrupt {
