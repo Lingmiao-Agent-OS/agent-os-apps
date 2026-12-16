@@ -1,8 +1,8 @@
 {
-  "version": "1.2.23",
+  "version": "1.2.24",
   "channel": "stable",
-  "source": "d509d47bafa0179b43f6f15267e9ea613a7de868",
-  "macRun": "49728118247",
-  "windowsRun": "49728118183",
-  "releaseNotes": "灵妙 APP 1.2.23\n\n- Windows 安装 Node.js 和 Git、macOS 安装 Node.js 时优先使用灵妙 OSS 镜像，校验下载文件，必要时回退到官方来源。macOS 补充 Git 检查与安装引导。\n- 安装 CloudCLI 1.37.12.22 等支持锁定依赖的版本时，优先复用经校验的公共依赖缓存。缺失项仍需联网，旧版本保留兼容安装流程。\n- 安装页显示下载平均速度、npm 获取与缓存命中记录、请求尝试失败次数、阶段耗时和最近活动。仅展示可安全识别的公共包名。\n- 更新 APP 后，请在工作台设置中单独检查 CloudCLI 更新。"
+  "source": "24b8e1d59fc919f64f73e50bd1fb4ce23624f221",
+  "macRun": "49736021711",
+  "windowsRun": "49736021576",
+  "releaseNotes": "灵妙 APP 1.2.24\n\n- 升级 CloudCLI 时检查已安装的托管依赖。兼容时复用，部分缺失或版本不同时先尝试增量安装，校验失败自动回退。增加清理依赖缓存入口，保留当前版本、登录资料和系统 npm 缓存。\n- 展示依赖清单写入数量、最近有效进展、等待时间及 npm 退出码。依赖阶段连续 10 分钟无进展才超时，总时限 30 分钟。Windows 遇到未分类的 npm 退出码 134 时可自动隔离重试一次。\n- macOS 的 ChatGPT 改用独立资料的标准 Chromium 窗口，让 Dock 可以恢复原窗口，保留地址栏和 Chromium 图标。首次切换请先保存工作，完全退出旧的专用 Chromium 再从灵妙打开。\n- APP 更新后可在工作台设置里单独升级 CloudCLI。"
 }
