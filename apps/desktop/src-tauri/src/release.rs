@@ -1037,7 +1037,8 @@ impl InstallReporter {
 // Strict allowlist: never forward registry URLs, paths, or subprocess text.
 fn fatal_category(bytes: &[u8]) -> Option<&'static str> {
     let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    if line.contains("heap out of memory") || line.contains("fatal process out of memory") { Some("NODE_OOM") }
+    if line.contains("npm ci") && line.contains("in sync") { Some("LOCK_MISMATCH") }
+    else if line.contains("heap out of memory") || line.contains("fatal process out of memory") { Some("NODE_OOM") }
     else if line.contains("assertion failed") || (line.contains("assertion ") && line.contains(" failed")) { Some("NODE_ASSERT") }
     else if line.contains("fatal error:") { Some("NODE_FATAL") }
     else { None }
@@ -1581,6 +1582,40 @@ async fn seed_dependencies(package: &Path, root: &Path, reporter: &InstallReport
     Ok(Some(original))
 }
 
+// npm can re-resolve a mutable transitive dist-tag against the user's
+// registry even during ci. Freeze only these known edges to their signed
+// lock entries in the candidate. Keep every SRI and resolved URL intact.
+fn pin_scan_tags(lock: &mut Value) -> bool {
+    let mut changed = false;
+    let packages = &mut lock["packages"];
+    for name in ["react-grab", "react-doctor"] {
+        if packages["node_modules/react-scan"]["dependencies"][name] != "latest" { continue; }
+        let nested = format!("node_modules/react-scan/node_modules/{name}");
+        let top = format!("node_modules/{name}");
+        let target = packages.get(&nested).unwrap_or(&packages[&top]);
+        if !target["integrity"].as_str().is_some_and(|s|s.starts_with("sha512-")) {continue;}
+        let Some(v) = target["version"].as_str().map(str::to_owned) else {continue};
+        if v.split('.').count()!=3 || !v.split('.').all(|part|part.parse::<u32>().is_ok()) {continue;}
+        packages["node_modules/react-scan"]["dependencies"][name] = Value::String(v);
+        changed = true;
+    }
+    changed
+}
+
+#[test]
+fn pin_only_locked_scan_tags() {
+    let mut lock=serde_json::json!({"packages":{
+        "node_modules/react-scan":{"dependencies":{"react-grab":"latest","react-doctor":"^1.0.0"}},
+        "node_modules/react-grab":{"version":"0.2.0","integrity":"sha512-fixture","resolved":"file:fixture.tgz"}
+    }});
+    let grab=lock["packages"]["node_modules/react-grab"].clone();
+    assert!(pin_scan_tags(&mut lock));
+    assert!(!pin_scan_tags(&mut lock));
+    assert_eq!(lock["packages"]["node_modules/react-grab"],grab);
+    assert_eq!(lock["packages"]["node_modules/react-scan"]["dependencies"]["react-grab"],"0.2.0");
+    assert_eq!(lock["packages"]["node_modules/react-scan"]["dependencies"]["react-doctor"],"^1.0.0");
+}
+
 // Check actual installed versions and layout, including nested packages.
 // A registry lock from a different installation is insufficient on its own.
 fn matches_locked_modules(pkg: &Path, lock: &Value) -> bool {
@@ -1767,8 +1802,16 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     _ => { reporter.seed_event("seedFallback"); }
                 }
             }
+            let lock_path=package.join("npm-shrinkwrap.json");
+            let candidate=fs::read(&lock_path).map_err(crate::error)?;
+            let mut graph:Value=serde_json::from_slice(&candidate).map_err(crate::error)?;
+            if pin_scan_tags(&mut graph) {
+                if saved_lock.is_none() {saved_lock=Some(candidate);}
+                fs::write(&lock_path,serde_json::to_vec(&graph).map_err(crate::error)?).map_err(crate::error)?;
+                reporter.native_event("lockedTags");
+            }
             if incremental {
-                npm.args(["install","--no-save","--omit=dev","--global=false","--prefix"]).arg(&package).current_dir(&package);
+                npm.args(["install","--no-save","--omit=dev","--global=false"]).current_dir(&package);
             } else {
                 npm.args(["ci", "--omit=dev", "--global=false","--prefix"]).arg(&package).current_dir(&package);
             }
