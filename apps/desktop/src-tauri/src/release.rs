@@ -877,6 +877,11 @@ pub struct InstallProgress {
     pub updated_at: u64,
     pub received_bytes: u64,
     pub total_bytes: Option<u64>,
+    pub dependency_total: usize,
+    pub manifests_found: usize,
+    pub files_changed_at: u64,
+    pub scanned_at: u64,
+    pub npm_output_at: u64,
     pub npm_fetches: u64,
     pub npm_hits: u64,
     pub npm_failures: u64,
@@ -916,6 +921,7 @@ impl InstallReporter {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(InstallProgress {
             operation_id, version, phase: "checking", running: true,
             started_at: at, updated_at: at, received_bytes: 0,
+            dependency_total: 0, manifests_found: 0, files_changed_at: 0, scanned_at: 0, npm_output_at: 0,
             npm_fetches: 0, npm_hits: 0, npm_failures: 0, dependency_start: 0, download_start: 0,
             install_mode: None, seed_status: None, seed_matches: 0,
             total_bytes: None, activity: Vec::new(), npm_error_code: None,
@@ -982,6 +988,7 @@ impl InstallReporter {
     fn observe(&self, bytes: &[u8]) {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.npm_output_at = now_ms();
             match kind {
                 "cacheHit" => p.npm_hits += 1,
                 "fetching" => p.npm_fetches += 1,
@@ -1091,11 +1098,70 @@ fn classify_install_output(bytes: &[u8]) -> &'static str {
     else { "processOutput" }
 }
 
+// A manifest on disk shows extraction, not successful execution of install scripts.
+// Only inspect relative npm package paths in the verified, private staging tree.
+fn dependency_paths(lock: &Value) -> Vec<PathBuf> {
+    let Some(packages) = lock["packages"].as_object() else { return Vec::new() };
+    if packages.len() > 20_000 { return Vec::new(); }
+    let os = match env::consts::OS { "macos" => "darwin", "windows" => "win32", x => x };
+    let cpu = match env::consts::ARCH { "x86_64" => "x64", "aarch64" => "arm64", x => x };
+    let supports = |value: &Value, platform: &str| {
+        let Some(list) = value.as_array() else { return true };
+        let mut positive = false;
+        let mut matched = false;
+        for entry in list.iter().filter_map(Value::as_str) {
+            if let Some(excluded) = entry.strip_prefix('!') {
+                if excluded == platform { return false; }
+            } else {
+                positive = true;
+                matched |= entry == platform || entry == "any";
+            }
+        }
+        !positive || matched
+    };
+    packages.iter().filter_map(|(path, meta)| {
+        if !path.starts_with("node_modules/") || path.len() > 1024
+            || path.split('/').any(|part| part.is_empty() || part.starts_with('.')
+                || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"@-._~".contains(&b)))
+            || meta["dev"] == true || meta["link"] == true
+            || !supports(&meta["os"], os) || !supports(&meta["cpu"], cpu) { return None; }
+        Some(PathBuf::from(path))
+    }).collect()
+}
+
+fn count_manifests(root: &Path, paths: &[PathBuf]) -> usize {
+    paths.iter().filter(|relative| {
+        let mut path = root.to_path_buf();
+        for component in relative.components() {
+            path.push(component);
+            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
+        }
+        path.join("package.json").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+    }).count()
+}
+
+impl InstallReporter {
+    fn sample_manifests(&self, found: usize, total: usize) {
+        if let Some(p) = self.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
+            p.dependency_total = total;
+            p.scanned_at = now_ms();
+            if found != p.manifests_found {
+                p.manifests_found = found;
+                p.files_changed_at = p.scanned_at;
+                Self::append(p, "dependencyFiles");
+            }
+        }
+    }
+}
+
 pub(super) async fn run_install(
     command: Command, timeout: Duration, reporter: &InstallReporter, step: &'static str,
 ) -> Result<(), String> {
     use tokio::io::AsyncReadExt;
     crate::diagnostics::command_start(&command, step);
+    let watch = command.get_current_dir().map(Path::to_owned).filter(|_| {
+        reporter.snapshot().is_some_and(|p| p.install_mode == Some("lockedInstall") && p.phase == "dependencies")
+    });
     let mut command = tokio::process::Command::from(command);
     command.stdin(Stdio::null()).stdout(Stdio::piped())
         .stderr(Stdio::piped()).kill_on_drop(true);
@@ -1137,7 +1203,32 @@ pub(super) async fn run_install(
         }
     });
     let result = tokio::time::timeout(timeout, async {
-        let status = child.wait().await?;
+        let status = if let Some(root) = watch {
+            // Slow filesystem operations stay off the runtime. Only the owning
+            // future publishes samples, so a timeout cannot update the next run.
+            let mut plan = tokio::task::spawn_blocking(move || {
+                let bytes = fs::read(root.join("npm-shrinkwrap.json")).ok()?;
+                let lock: Value = serde_json::from_slice(&bytes).ok()?;
+                let paths = dependency_paths(&lock);
+                (!paths.is_empty()).then_some((root, paths))
+            }).await.ok().flatten();
+            if let Some((_, paths)) = &plan { reporter.sample_manifests(0, paths.len()); }
+            loop {
+                let Some((root, paths)) = plan.take() else { break child.wait().await? };
+                match tokio::time::timeout(Duration::from_secs(4), child.wait()).await {
+                    Ok(result) => break result?,
+                    Err(_) => {
+                        if let Ok((root, paths, found)) = tokio::task::spawn_blocking(move || {
+                            let found = count_manifests(&root, &paths);
+                            (root, paths, found)
+                        }).await {
+                            reporter.sample_manifests(found, paths.len());
+                            plan = Some((root, paths));
+                        }
+                    }
+                }
+            }
+        } else { child.wait().await? };
         let _ = (&mut read_stdout).await;
         let _ = (&mut read_stderr).await;
         Ok::<_, std::io::Error>(status)
@@ -1590,6 +1681,35 @@ mod tests {
         assert!(args.contains(&"--fetch-retries=2"));
         assert!(!args.iter().any(|a| a.starts_with("--registry")));
         assert_eq!(npm.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn dependency_progress_tracks_only_real_manifests() {
+        let lock = serde_json::json!({"packages": {
+            "": {}, "node_modules/@scope/one": {}, "node_modules/two": {"optional":true},
+            "node_modules/dev": {"dev":true}, "node_modules/other": {"os":["other-os"]},
+            "node_modules/link": {"link":true}, "node_modules/../escape": {}
+        }});
+        let paths = super::dependency_paths(&lock);
+        assert_eq!(paths.len(), 2);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("node_modules/@scope/one");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::count_manifests(root.path(), &paths), 0);
+        std::fs::write(dir.join("package.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, root.path().join("node_modules/two")).unwrap();
+        assert_eq!(super::count_manifests(root.path(), &paths), 1);
+        let reporter = super::InstallReporter::default();
+        reporter.begin("op".into(), "1".into());
+        reporter.phase("dependencies");
+        reporter.sample_manifests(1, 2);
+        let p = reporter.snapshot().unwrap();
+        assert_eq!((p.manifests_found, p.dependency_total, p.npm_output_at), (1, 2, 0));
+        reporter.sample_manifests(1, 2);
+        assert_eq!(reporter.snapshot().unwrap().updated_at, p.updated_at);
+        reporter.begin("next".into(), "2".into());
+        assert_eq!(reporter.snapshot().unwrap().manifests_found, 0);
     }
 
     #[test]

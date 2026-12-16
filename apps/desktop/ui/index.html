@@ -220,7 +220,13 @@
       </div>
       <section id="install-progress" class="install-progress" aria-label="安装进度" hidden>
         <div class="row"><strong id="install-phase" role="status"></strong><span id="install-elapsed" class="muted"></span></div>
+        <div id="dependency-coverage" hidden>
+          <div class="row"><strong id="dependency-count"></strong><strong id="dependency-percent"></strong></div>
+          <div class="muted">按本机锁定依赖统计，部分可选包会跳过。写入后还需执行安装脚本和启动验证。</div>
+          <div id="dependency-sample" class="muted"></div>
+        </div>
         <progress id="install-bar" max="100" aria-label="当前阶段进度"></progress>
+        <p id="dependency-warning" role="status" hidden></p>
         <p id="install-detail" class="detail"></p>
         <details><summary>实时安装活动</summary><pre id="install-log"></pre></details>
       </section>
