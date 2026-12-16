@@ -896,6 +896,8 @@ pub struct InstallProgress {
     pub seed_status: Option<&'static str>,
     pub seed_matches: usize,
     pub activity: Vec<InstallActivity>,
+    pub npm_exit_code: Option<i32>,
+    pub npm_failure: Option<&'static str>,
     pub npm_error_code: Option<&'static str>,
 }
 
@@ -930,7 +932,7 @@ impl InstallReporter {
             progress_at: 0, progress_tick: None, idle_limit_secs: DEPENDENCY_IDLE.as_secs(), total_limit_secs: DEPENDENCY_MAX.as_secs(),
             npm_fetches: 0, npm_hits: 0, npm_failures: 0, dependency_start: 0, download_start: 0,
             install_mode: None, seed_status: None, seed_matches: 0,
-            total_bytes: None, activity: Vec::new(), npm_error_code: None,
+            total_bytes: None, activity: Vec::new(), npm_exit_code: None, npm_failure: None, npm_error_code: None,
         });
         self.phase("checking");
     }
@@ -987,6 +989,8 @@ impl InstallReporter {
         crate::diagnostics::note("npm-fetch-policy", kind);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.npm_error_code = None;
+            p.npm_exit_code = None;
+            p.npm_failure = None;
             Self::made_progress(p);
             Self::append(p, kind);
         }
@@ -996,6 +1000,7 @@ impl InstallReporter {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.npm_output_at = now_ms();
+            if let Some(reason) = fatal_category(bytes) { p.npm_failure = Some(reason); }
             if npm_completed_work(bytes) { Self::made_progress(p); }
             match kind {
                 "cacheHit" => p.npm_hits += 1,
@@ -1017,6 +1022,14 @@ impl InstallReporter {
 }
 
 // Strict allowlist: never forward registry URLs, paths, or subprocess text.
+fn fatal_category(bytes: &[u8]) -> Option<&'static str> {
+    let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    if line.contains("heap out of memory") || line.contains("fatal process out of memory") { Some("NODE_OOM") }
+    else if line.contains("assertion failed") || (line.contains("assertion ") && line.contains(" failed")) { Some("NODE_ASSERT") }
+    else if line.contains("fatal error:") { Some("NODE_FATAL") }
+    else { None }
+}
+
 fn npm_error_code(bytes: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(bytes);
     text.lines().filter_map(|line| {
@@ -1024,6 +1037,10 @@ fn npm_error_code(bytes: &[u8]) -> Option<&'static str> {
         let code = line.strip_prefix("npm error code ")
             .or_else(|| line.strip_prefix("npm ERR! code "))?;
         match code.trim() {
+            "EUSAGE" => Some("EUSAGE"),
+            "EBUSY" => Some("EBUSY"),
+            "ENOENT" => Some("ENOENT"),
+            "ENAMETOOLONG" => Some("ENAMETOOLONG"),
             "ETARGET" => Some("ETARGET"),
             "ENOTFOUND" => Some("ENOTFOUND"),
             "EAI_AGAIN" => Some("EAI_AGAIN"),
@@ -1051,7 +1068,7 @@ fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> St
         Some(code) => format!("{status}，{code}"),
         None => status.to_string(),
     };
-    format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")
+    format!("npm 安装失败（{status}），请查看安装诊断日志。")
 }
 
 // Only static public names may reach the UI, even for malicious script output.
@@ -1294,9 +1311,17 @@ pub(super) async fn run_install(
     } else if result.is_err() { crate::diagnostics::note("command-timeout",format!("step={step}")); }
     match result {
         Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(npm_install_failure(
-            status, reporter.snapshot().and_then(|p| p.npm_error_code),
-        )),
+        Ok(Ok(status)) => {
+            let mut guard = reporter.0.lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(p) = guard.as_mut() {
+                p.npm_exit_code = status.code();
+                if p.npm_failure.is_none() && status.code()==Some(134) { p.npm_failure = Some("NPM_EXIT_134"); }
+                crate::diagnostics::note("npm-failure",format!("exit={:?}; code={}; category={}",
+                    status.code(),p.npm_error_code.unwrap_or("-"),p.npm_failure.unwrap_or("-")));
+                return Err(npm_install_failure(status,p.npm_error_code.or(p.npm_failure)));
+            }
+            Err(npm_install_failure(status,None))
+        },
         Ok(Err(_)) => Err("无法确认 npm 安装结果，请重试。".into()),
         Err(_) => {
             #[cfg(unix)]
@@ -1308,6 +1333,9 @@ pub(super) async fn run_install(
             if dependency_job {
                 let reason = if idle_expired { "idle" } else { "total" };
                 crate::diagnostics::note("npm-timeout", reason);
+                if let Some(p) = reporter.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
+                    p.npm_failure = Some(if idle_expired { "IDLE_TIMEOUT" } else { "TOTAL_TIMEOUT" });
+                }
                 if idle_expired {
                     return Err("npm 安装超时，连续 10 分钟未检测到依赖写入或下载、脚本完成。请查看诊断日志。".into());
                 }
@@ -1565,7 +1593,15 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         .map_err(crate::error)?;
     reporter.phase("downloading");
     download(response,&release, archive.as_file_mut(), reporter).await?;
-    let (node, _, _) = ensure_runtime(home, Some(reporter)).await?;
+    let (node, node_version, npm_version) = ensure_runtime(home, Some(reporter)).await?;
+    let mut identity = command_for_node(&node)?;
+    identity.args(["-p", "process.platform+'-'+process.arch+'-'+process.versions.modules"]);
+    let runtime = run(identity,Duration::from_secs(5),"检测 Node.js 模块兼容性").await.ok()
+        .map(|abi|format!("{node_version}-{abi}"));
+    let mut may_restore = changed && !reinstall;
+    let mut reused = false;
+    let mut reuse_key = None;
+    let mut isolated_retry = false;
     reporter.phase("dependencies");
     let started = Instant::now();
     let mut refresh = false;
@@ -1604,7 +1640,29 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         if locked {
             fs::create_dir_all(package.parent().ok_or("安装路径无效")?).map_err(crate::error)?;
             fs::rename(extracted, &package).map_err(crate::error)?;
-            verify_package(stage.path(), &release.version)?;
+            let entry = verify_package(stage.path(), &release.version)?;
+            reuse_key = runtime.as_ref().and_then(|v|crate::dependency_cache::key(&package,v,&npm_version));
+            if may_restore {
+                may_restore = false;
+                if let (Some(previous),Some(key)) = (&active,&reuse_key) {
+                    let old = package_dir(&root.join(&previous.directory));
+                    let dir = previous.directory.clone();
+                    let (base,dst,key) = (root.to_owned(),package.clone(),key.clone());
+                    reporter.seed_event("checkingLocalTree");
+                    if tokio::task::spawn_blocking(move || crate::dependency_cache::restore(&base,&old,&dir,&dst,&key))
+                        .await.ok().flatten().is_some() {
+                        let probe = tempfile::tempdir_in(root).map_err(crate::error)?;
+                        if validate_candidate(&node,probe.path(),&entry,&release.version).await.is_ok() {
+                            reporter.seed_event("localTreeReady");
+                            reused = true;
+                            break stage;
+                        }
+                        reporter.seed_event("localTreeFallback");
+                        continue;
+                    }
+                    reporter.seed_event("localTreeFallback");
+                }
+            }
             let manifest = package.join("package.json");
             let bytes = fs::read(&manifest).map_err(crate::error)?;
             let mut meta: Value = serde_json::from_slice(&bytes).map_err(crate::error)?;
@@ -1628,6 +1686,15 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             npm.args(["install", "--global", "--prefix"]).arg(stage.path())
                 .arg(archive.path()).current_dir(stage.path());
         }
+        // Keep the original shared cache by default. A failed Windows npm
+        // process gets one bounded retry in a clean stage with isolated cache.
+        let scratch = if isolated_retry { Some(tempfile::tempdir_in(root).map_err(crate::error)?) } else { None };
+        if let Some(tmp) = &scratch {
+            npm.arg("--cache").arg(tmp.path()).args(["--maxsockets=2","--update-notifier=false"]);
+            npm.env("UV_THREADPOOL_SIZE","2");
+        } else if let Some(cache) = crate::dependency_cache::local_cache(root) {
+            npm.arg("--cache").arg(cache);
+        }
         npm.args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"]);
         let remaining = DEPENDENCY_MAX.saturating_sub(started.elapsed());
         if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
@@ -1649,7 +1716,14 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             },
             Err(error) => {
                 let code = reporter.snapshot().and_then(|p|p.npm_error_code);
-                if locked || refresh || code != Some("ETARGET") || started.elapsed() >= Duration::from_secs(570) {
+                if cfg!(windows) && locked && !isolated_retry && code.is_none()
+                    && reporter.snapshot().is_some_and(|p|p.npm_failure==Some("NPM_EXIT_134"))
+                    && started.elapsed() < DEPENDENCY_MAX.saturating_sub(Duration::from_secs(60)) {
+                    isolated_retry = true;
+                    reporter.seed_event("npmIsolatedRetry");
+                    continue;
+                }
+                if locked || refresh || code != Some("ETARGET") || started.elapsed() >= DEPENDENCY_MAX.saturating_sub(Duration::from_secs(30)) {
                     return Err(error);
                 }
                 refresh = true;
@@ -1659,8 +1733,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
     reporter.phase("verifying");
     let entry = verify_package(stage.path(), &release.version)?;
     let probe_home = tempfile::tempdir_in(root).map_err(crate::error)?;
-    validate_candidate(&node, probe_home.path(), &entry, &release.version).await?;
-    reporter.phase("activating");
+    if !reused { validate_candidate(&node, probe_home.path(), &entry, &release.version).await?; }
     let active = Installed {
         version: release.version,
         directory: stage
@@ -1670,6 +1743,12 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             .to_string_lossy()
             .into_owned(),
     };
+    if let Some(key) = reuse_key {
+        let (base,dir,package) = (root.to_owned(),active.directory.clone(),package_dir(stage.path()));
+        reporter.phase("indexingDependencies");
+        let _ = tokio::task::spawn_blocking(move || crate::dependency_cache::remember(&base,&package,&dir,&key)).await;
+    }
+    reporter.phase("activating");
     let mut record = tempfile::NamedTempFile::new_in(root).map_err(crate::error)?;
     serde_json::to_writer(&mut record, &active).map_err(crate::error)?;
     record.as_file().sync_all().map_err(crate::error)?;
