@@ -1,3 +1,5 @@
+mod prebuild;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -520,10 +522,14 @@ async fn fetch_dependency_attempt(
             } else { attempt.error("untrusted Git download redirect") }
         })
     } else { reqwest::redirect::Policy::none() };
+    let (limit, seconds) = match component {
+        "better-sqlite3" => (8 * 1024 * 1024, if mirror { 30 } else { 120 }),
+        _ => (DEPENDENCY_LIMIT, if mirror { 600 } else { 900 }),
+    };
     let client = reqwest::Client::builder().redirect(redirects)
         .connect_timeout(Duration::from_secs(if mirror {10} else {20}))
         .read_timeout(Duration::from_secs(90))
-        .timeout(Duration::from_secs(if mirror {600} else {900})).build().map_err(crate::error)?;
+        .timeout(Duration::from_secs(seconds)).build().map_err(crate::error)?;
     crate::diagnostics::note("http-start", format!("source={source}; operation=dependency-download; asset={asset}"));
     if let Some(reporter) = reporter { reporter.download(0, None); }
     let response = client.get(url).send().await.map_err(|e| {
@@ -535,7 +541,7 @@ async fn fetch_dependency_attempt(
     })?;
     if response.status() != reqwest::StatusCode::OK { return Err("依赖下载响应状态不受支持".into()); }
     let total = response.content_length();
-    if total.is_some_and(|n| n == 0 || n > DEPENDENCY_LIMIT) { return Err("依赖安装包大小异常".into()); }
+    if total.is_some_and(|n| n == 0 || n > limit) { return Err("依赖安装包大小异常".into()); }
     // Each attempt truncates the previous partial archive. No mixing sources.
     let mut file = fs::File::create(archive).map_err(crate::error)?;
     let mut hash = Sha256::new();
@@ -550,7 +556,7 @@ async fn fetch_dependency_attempt(
         else { format!("{component} 下载中断，已接收 {size} 字节") }
     })? {
         size += chunk.len() as u64;
-        if size > DEPENDENCY_LIMIT { return Err("依赖安装包超过大小上限".into()); }
+        if size > limit { return Err("依赖安装包超过大小上限".into()); }
         hash.update(&chunk);
         file.write_all(&chunk).map_err(crate::error)?;
         if let Some(reporter) = reporter { reporter.download(size, total); }
@@ -927,7 +933,7 @@ impl InstallReporter {
         crate::diagnostics::note("install-phase", phase);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.phase = phase;
-            if phase == "dependencies" { p.dependency_start = now_ms(); }
+            if phase == "dependencies" && p.dependency_start == 0 { p.dependency_start = now_ms(); }
             p.running = !matches!(phase, "complete" | "failed");
             Self::append(p, phase);
         }
@@ -954,6 +960,13 @@ impl InstallReporter {
             p.received_bytes = received;
             p.total_bytes = total.filter(|n| *n >= received && *n > 0);
             p.updated_at = now_ms();
+        }
+    }
+
+    fn native_event(&self, kind: &'static str) {
+        crate::diagnostics::note("native-prebuild", kind);
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Self::append(p, kind);
         }
     }
 
@@ -1036,7 +1049,7 @@ fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> St
         Some(code) => format!("{status}，{code}"),
         None => status.to_string(),
     };
-    format!("npm 安装失败（{status}），请检查网络、磁盘和安装权限后重试。")
+    format!("npm 安装失败（{status}），请查看依赖安装日志后重试。")
 }
 
 // Only static public names may reach the UI, even for malicious script output.
@@ -1151,9 +1164,12 @@ pub(super) async fn run_install(
     } else if result.is_err() { crate::diagnostics::note("command-timeout",format!("step={step}")); }
     match result {
         Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(status)) => Err(npm_install_failure(
-            status, reporter.snapshot().and_then(|p| p.npm_error_code),
-        )),
+        Ok(Ok(status)) => {
+            let code = reporter.snapshot().and_then(|p| p.npm_error_code);
+            // ETARGET 可能触发重新解析，只在放弃重试时记录。
+            if code != Some("ETARGET") { crate::diagnostics::npm_failure(code); }
+            Err(npm_install_failure(status, code))
+        }
         Ok(Err(_)) => Err("无法确认 npm 安装结果，请重试。".into()),
         Err(_) => {
             #[cfg(unix)]
@@ -1447,6 +1463,12 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         run(tar, Duration::from_secs(60), "解压已校验的 CloudCLI 安装包").await?;
         let extracted = unpack.path().join("package");
         let locked = extracted.join("npm-shrinkwrap.json").is_file();
+        let native = prebuild::Prebuild::prepare(root, &node, home, &extracted, locked, reporter).await?;
+        reporter.phase("dependencies");
+        if native.is_some() {
+            // 先解出依赖，禁止 SQLite 的安装脚本在缓存异常时自行回退到 node-gyp。
+            npm.arg("--ignore-scripts");
+        }
         let package = package_dir(stage.path());
         let mut original = None;
         let mut saved_lock = None;
@@ -1472,7 +1494,8 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     _ => { reporter.seed_event("seedFallback"); }
                 }
             }
-            npm.args(["ci", "--omit=dev", "--global=false"]).current_dir(&package);
+            npm.args(["ci", "--omit=dev", "--global=false", "--prefix"])
+                .arg(&package).current_dir(&package);
         } else {
             npm.args(["install", "--global", "--prefix"]).arg(stage.path())
                 .arg(archive.path()).current_dir(stage.path());
@@ -1488,6 +1511,9 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         }
         match run_install(npm, remaining, reporter, "安装 CloudCLI npm 依赖").await {
             Ok(()) => {
+                if let Some(native) = native {
+                    native.finish(&node, home, &package, reporter, started).await?;
+                }
                 if let Some(bytes) = saved_lock {
                     fs::write(package.join("npm-shrinkwrap.json"),bytes).map_err(crate::error)?;
                 }
@@ -1499,6 +1525,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             Err(error) => {
                 let code = reporter.snapshot().and_then(|p|p.npm_error_code);
                 if locked || refresh || code != Some("ETARGET") || started.elapsed() >= Duration::from_secs(570) {
+                    if code == Some("ETARGET") { crate::diagnostics::npm_failure(code); }
                     return Err(error);
                 }
                 refresh = true;
@@ -1558,6 +1585,20 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn npm_failure_preserves_the_actual_error_category() {
+        for (code, expected) in [
+            (None, "NPM_DEPENDENCY"),
+            (Some("ERESOLVE"), "NPM_DEPENDENCY"),
+            (Some("ENOSPC"), "ENOSPC"),
+            (Some("EACCES"), "EACCES"),
+            (Some("E403"), "AUTHORIZATION"),
+        ] {
+            let message = super::npm_install_failure("exit code: 1", code);
+            assert_eq!(crate::diagnostics::classify(&message), expected);
+        }
+    }
+
     #[test]
     fn npm_cached_retry_does_not_retain_errors_or_urls() {
         let mut cmd = super::Command::new("npm");

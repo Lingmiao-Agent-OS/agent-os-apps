@@ -68,12 +68,13 @@ pub struct Trace {
     component: &'static str,
     action: &'static str,
     observed: Arc<Mutex<HashSet<String>>>,
+    npm_failure: Arc<Mutex<Option<&'static str>>>,
 }
 tokio::task_local! { static TRACE: Trace; }
 
 impl Trace {
     fn new(root: PathBuf, component: &'static str, action: &'static str) -> Self {
-        Self { root, id: operation_id(), component, action, observed: Default::default() }
+        Self { root, id: operation_id(), component, action, observed: Default::default(), npm_failure: Default::default() }
     }
     fn write(&self, step: &str, detail: &str) -> io::Result<()> {
         append(&self.root, &Event {
@@ -102,6 +103,23 @@ pub fn note(step: &'static str, detail: impl AsRef<str>) {
     if let Some(trace) = current() { let _ = trace.write(step, detail.as_ref()); }
 }
 
+// 只记录终止安装的 npm 退出原因。清理警告和提示文案不参与最终归因。
+pub fn npm_failure(code: Option<&str>) {
+    if let Some(trace) = current().filter(|t| t.component == "cloudcli") {
+        let cause = match code {
+            Some("E401" | "E403") => "AUTHORIZATION",
+            Some("E404" | "ETARGET") => "NPM_REGISTRY",
+            Some("EINTEGRITY") => "INTEGRITY",
+            Some(other) => match classify(other) {
+                "unspecified" => "NPM_DEPENDENCY",
+                category => category,
+            },
+            None => "NPM_DEPENDENCY",
+        };
+        *trace.npm_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(cause);
+    }
+}
+
 pub async fn operation<T>(
     root: Option<PathBuf>, component: &'static str, action: &'static str,
     work: impl Future<Output = Result<T, String>>,
@@ -113,7 +131,8 @@ pub async fn operation<T>(
     let result = TRACE.scope(trace.clone(), work).await;
     let outcome = match &result {
         Ok(_) => "completed",
-        Err(e) => classify(e),
+        Err(e) => trace.npm_failure.lock().unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|| classify(e)),
     };
     let _ = trace.write("finish", &format!("{}; outcome={outcome}; elapsedMs={}",
         if result.is_ok() {"ok"} else {"error"}, started.elapsed().as_millis()));
@@ -139,7 +158,7 @@ pub fn classify(text: &str) -> &'static str {
         ("ECONNREFUSED", &["econnrefused", "connection refused", "拒绝连接"][..]),
         ("ECONNRESET", &["econnreset", "connection reset", "socket hang up", "连接重置"][..]),
         ("ENETUNREACH", &["enetunreach", "network is unreachable", "network unreachable"][..]),
-        ("EACCES", &["eacces", "eperm", "permission denied", "access is denied", "os error 5", "权限", "拒绝访问"][..]),
+        ("EACCES", &["eacces", "eperm", "permission denied", "access is denied", "os error 5", "权限不足", "没有权限", "无权限", "拒绝访问"][..]),
         ("ENOSPC", &["enospc", "no space left", "disk full", "磁盘空间"][..]),
         ("ENOENT", &["enoent", "no such file", "not found", "未检测到", "未发现", "未找到", "未安装"][..]),
         ("INTEGRITY", &["sha-256", "checksum", "校验失败", "完整性"][..]),
@@ -379,6 +398,19 @@ mod tests {
         ] { assert_eq!(classify(raw), expected); }
         assert!(component("../../credentials").is_err());
         assert!(status("Bearer secret").is_err());
+    }
+    #[test]
+    fn npm_exit_reason_survives_cleanup_warnings_and_translated_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = tauri::async_runtime::block_on(operation(Some(dir.path().to_owned()), "cloudcli", "install", async {
+            current().unwrap().output("stderr", b"npm warn cleanup EPERM");
+            npm_failure(Some("ENOSPC"));
+            Err::<(), _>("请检查是否有权限或遇到 EACCES".into())
+        }));
+        assert!(result.is_err());
+        let report = read(dir.path(), Some("cloudcli")).unwrap();
+        assert!(report.text.contains("stderr: EACCES"));
+        assert!(report.text.contains("outcome=ENOSPC"));
     }
     #[test]
     fn operation_trace_only_saves_allowlisted_information() {
