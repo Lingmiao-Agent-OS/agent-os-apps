@@ -154,7 +154,7 @@ function releaseDetails(prefix,info){
     ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
   $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
 }
-const installLabels={checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
+const installLabels={inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
 function notice(msg,err=false){$('notice').textContent=String(msg||'');$('notice').dataset.error=String(err);}
@@ -1017,7 +1017,7 @@ function renderInstallProgress(p){
   const activity=(e)=>(installLabels[e.kind]||'安装进程活动')+(e.package?' · '+e.package:'');
   const info=[];
   if(p.phase==='dependencies'){
-    if(p.installMode)info.push(installLabels[p.installMode]);
+    if(p.installMode)info.push(installLabels[p.seedStatus==='incrementalInstall'?'incrementalInstall':p.installMode]);
     if(p.seedStatus)info.push(p.seedMatches?'公共缓存匹配 '+p.seedMatches+' 项':installLabels[p.seedStatus]);
     if(p.installMode)info.push('npm 获取记录 '+(p.npmFetches||0)+' 次，缓存命中 '+(p.npmHits||0)+' 次，请求尝试失败 '+(p.npmFailures||0)+' 次');
     if(last&&last.kind!==p.seedStatus&&last.kind!==p.installMode)info.push('最近活动 '+activity(last));

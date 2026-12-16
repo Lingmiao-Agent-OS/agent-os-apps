@@ -51,6 +51,7 @@ pub fn key(package: &Path, runtime: &str, npm: &str) -> Option<String> {
     lock.as_object_mut()?.remove("version");
     lock["packages"][""].as_object_mut()?.remove("version");
     manifest.as_object_mut()?.remove("version");
+    manifest.as_object_mut()?.remove("files");
     let postinstall = match manifest["scripts"]["postinstall"].as_str() {
         Some("node scripts/fix-node-pty.js") => Some(hex(&Sha256::digest(fs::read(package.join("scripts/fix-node-pty.js")).ok()?))),
         Some(_) => return None,
@@ -143,18 +144,42 @@ pub fn remember(root: &Path, package: &Path, directory: &str, key: &str) -> Opti
     Some(())
 }
 
+#[cfg(test)]
 pub fn restore(root: &Path, old: &Path, directory: &str, package: &Path, key: &str) -> Option<()> {
+    match stage_existing(root,old,directory,package,key,false) {
+        Some(Reuse::Exact) => Some(()),
+        _ => None,
+    }
+}
+
+#[derive(Debug,PartialEq)]
+pub enum Reuse { Exact, Inspect }
+
+// An unstamped tree is only accepted from a managed previous installation.
+// A broken record or a digest mismatch must never downgrade to legacy migration.
+pub fn stage_existing(root: &Path, old: &Path, directory: &str, package: &Path, key: &str, migrate: bool) -> Option<Reuse> {
     let cache = root.join("npm-seeds");
-    if !real_directory(&cache) { return None; }
-    let record: Value = serde_json::from_slice(&fs::read(cache.join(STAMP)).ok()?).ok()?;
-    if record["directory"] != directory || record["key"] != key { return None; }
+    if !real_directory(&old.join("node_modules")) { return None; }
+    let record = match fs::read(cache.join(STAMP)) {
+        Ok(bytes) => {
+            let data: Value = serde_json::from_slice(&bytes).ok()?;
+            if !real_directory(&cache) || data["directory"]!=directory || (!migrate && data["key"]!=key) { return None; }
+            Some(data)
+        }
+        Err(e) if e.kind()==io::ErrorKind::NotFound && migrate && local_cache(root).is_none() => None,
+        _ => return None,
+    };
     let temp = tempfile::tempdir_in(package).ok()?;
     let target = temp.path().join("node_modules");
     let mut digest = Sha256::new();
     tree(&old.join("node_modules"), Some(&target), 0, &mut digest, &mut vec![0; 65536]).ok()?;
-    if record["digest"] != hex(&digest.finalize()) { return None; }
+    let mut kind = Reuse::Inspect;
+    if let Some(record) = record {
+        if record["digest"] != hex(&digest.finalize()) { return None; }
+        if record["key"]==key { kind=Reuse::Exact; }
+    }
     fs::rename(target, package.join("node_modules")).ok()?;
-    Some(())
+    Some(kind)
 }
 
 #[cfg(test)]
@@ -205,4 +230,19 @@ mod tests {
         assert_ne!(k,make("2","2","22"));
         assert_ne!(k,make("2","1","24"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inspect_legacy_only_before_explicit_clear() {
+    let tmp=tempfile::tempdir().unwrap();
+    let root=tmp.path();
+    let old=root.join("old");
+    let dst=root.join("new");
+    fs::create_dir_all(old.join("node_modules/pkg")).unwrap();
+    fs::create_dir(&dst).unwrap();
+    assert_eq!(stage_existing(root,&old,"old",&dst,"new",true),Some(Reuse::Inspect));
+    fs::remove_dir_all(dst.join("node_modules")).unwrap();
+    clear(root).unwrap();
+    assert!(stage_existing(root,&old,"old",&dst,"new",true).is_none());
 }

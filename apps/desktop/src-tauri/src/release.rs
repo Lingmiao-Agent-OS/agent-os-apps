@@ -1567,6 +1567,61 @@ async fn seed_dependencies(package: &Path, root: &Path, reporter: &InstallReport
     Ok(Some(original))
 }
 
+// Check actual installed versions and layout, including nested packages.
+// A registry lock from a different installation is insufficient on its own.
+fn matches_locked_modules(pkg: &Path, lock: &Value) -> bool {
+    use std::collections::HashSet;
+    let planned=dependency_paths(lock);
+    if planned.is_empty() { return false; }
+    let mut expected=HashSet::new();
+    for path in planned {
+        let Some(name)=path.to_str() else {return false};
+        let meta=&lock["packages"][name];
+        let dir=pkg.join(&path);
+        if !dir.exists() && meta["optional"]==true {continue;}
+        let Ok(bytes)=fs::read(dir.join("package.json")) else {return false};
+        let Ok(actual)=serde_json::from_slice::<Value>(&bytes) else {return false};
+        let Some(version)=meta["version"].as_str() else {return false};
+        let module=meta["name"].as_str().unwrap_or_else(||name.rsplit("node_modules/").next().unwrap_or(""));
+        if actual["version"]!=version || actual["name"]!=module {return false;}
+        expected.insert(dir);
+    }
+    let mut dirs=vec![pkg.join("node_modules")];
+    while let Some(dir)=dirs.pop() {
+        let Ok(entries)=fs::read_dir(dir) else {return false};
+        for entry in entries {
+            let Ok(entry)=entry else {return false};
+            let name=entry.file_name();
+            let name=name.to_string_lossy();
+            if name==".bin" || name==".package-lock.json" {continue;}
+            if !entry.file_type().is_ok_and(|t|t.is_dir()) {return false;}
+            let path=entry.path();
+            if name.starts_with('@') {dirs.push(path);continue;}
+            if !expected.remove(&path) {return false;}
+            if path.join("node_modules").exists() { dirs.push(path.join("node_modules")); }
+        }
+    }
+    expected.is_empty()
+}
+
+async fn verify_existing_modules(node:&Path, package:&Path) -> bool {
+    let pkg=package.to_owned();
+    let matched=tokio::task::spawn_blocking(move || {
+        let bytes=fs::read(pkg.join("npm-shrinkwrap.json")).ok()?;
+        let lock=serde_json::from_slice(&bytes).ok()?;
+        Some(matches_locked_modules(&pkg,&lock))
+    }).await.ok().flatten()==Some(true);
+    if !matched {return false;}
+    let Ok(mut probe)=command_for_node(node) else {return false};
+    probe.current_dir(package).args(["-e",r#"
+        const deps=require('./package.json').dependencies || {};
+        if(deps['better-sqlite3']) new (require('better-sqlite3'))(':memory:').close();
+        if(deps['node-pty']) require('node-pty');
+        if(deps.bcrypt) require('bcrypt').hashSync('test',4);
+    "#]);
+    run(probe,Duration::from_secs(15),"验证旧版原生模块兼容性").await.is_ok()
+}
+
 pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>, reinstall: bool) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
@@ -1637,6 +1692,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         let package = package_dir(stage.path());
         let mut original = None;
         let mut saved_lock = None;
+        let mut incremental = false;
         if locked {
             fs::create_dir_all(package.parent().ok_or("安装路径无效")?).map_err(crate::error)?;
             fs::rename(extracted, &package).map_err(crate::error)?;
@@ -1649,8 +1705,12 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     let dir = previous.directory.clone();
                     let (base,dst,key) = (root.to_owned(),package.clone(),key.clone());
                     reporter.seed_event("checkingLocalTree");
-                    if tokio::task::spawn_blocking(move || crate::dependency_cache::restore(&base,&old,&dir,&dst,&key))
-                        .await.ok().flatten().is_some() {
+                    let staged=tokio::task::spawn_blocking(move ||
+                        crate::dependency_cache::stage_existing(&base,&old,&dir,&dst,&key,true)).await.ok().flatten();
+                    let inspect=staged==Some(crate::dependency_cache::Reuse::Inspect);
+                    if inspect { reporter.seed_event("inspectLegacy"); }
+                    if staged==Some(crate::dependency_cache::Reuse::Exact)
+                        || (inspect && verify_existing_modules(&node,&package).await) {
                         let probe = tempfile::tempdir_in(root).map_err(crate::error)?;
                         if validate_candidate(&node,probe.path(),&entry,&release.version).await.is_ok() {
                             reporter.seed_event("localTreeReady");
@@ -1660,7 +1720,11 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                         reporter.seed_event("localTreeFallback");
                         continue;
                     }
-                    reporter.seed_event("localTreeFallback");
+                    if inspect {
+                        incremental=true;
+                        reporter.seed_event("incrementalInstall");
+                        let _=fs::remove_file(package.join("node_modules/.package-lock.json"));
+                    } else { reporter.seed_event("localTreeFallback"); }
                 }
             }
             let manifest = package.join("package.json");
@@ -1681,7 +1745,11 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     _ => { reporter.seed_event("seedFallback"); }
                 }
             }
-            npm.args(["ci", "--omit=dev", "--global=false"]).current_dir(&package);
+            if incremental {
+                npm.args(["install","--no-save","--omit=dev","--global=false"]).current_dir(&package);
+            } else {
+                npm.args(["ci", "--omit=dev", "--global=false"]).current_dir(&package);
+            }
         } else {
             npm.args(["install", "--global", "--prefix"]).arg(stage.path())
                 .arg(archive.path()).current_dir(stage.path());
@@ -1699,7 +1767,10 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         let remaining = DEPENDENCY_MAX.saturating_sub(started.elapsed());
         if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
         reporter.npm_attempt(refresh);
-        if locked { reporter.locked_install(); }
+        if incremental {
+            reporter.locked_install();
+            reporter.seed_event("incrementalInstall");
+        } else if locked { reporter.locked_install(); }
         else if let Some(p) = reporter.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.install_mode = Some("legacyInstall");
             InstallReporter::append(p, "legacyInstall");
@@ -1712,9 +1783,24 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                 let seed_dir=package.join(".verified-seed");
                 if seed_dir.exists() { fs::remove_dir_all(seed_dir).map_err(crate::error)?; }
                 if let Some((manifest, bytes)) = original { fs::write(manifest, bytes).map_err(crate::error)?; }
+                if incremental {
+                    let probe=tempfile::tempdir_in(root).map_err(crate::error)?;
+                    let entry=verify_package(stage.path(),&release.version)?;
+                    if !verify_existing_modules(&node,&package).await ||
+                        validate_candidate(&node,probe.path(),&entry,&release.version).await.is_err() {
+                        reporter.seed_event("localTreeFallback");
+                        continue;
+                    }
+                    reused=true;
+                    reporter.seed_event("incrementalReady");
+                }
                 break stage;
             },
             Err(error) => {
+                if incremental && !error.contains("超时") && started.elapsed()<DEPENDENCY_MAX.saturating_sub(Duration::from_secs(60)) {
+                    reporter.seed_event("localTreeFallback");
+                    continue;
+                }
                 let code = reporter.snapshot().and_then(|p|p.npm_error_code);
                 if cfg!(windows) && locked && !isolated_retry && code.is_none()
                     && reporter.snapshot().is_some_and(|p|p.npm_failure==Some("NPM_EXIT_134"))
@@ -2089,10 +2175,10 @@ if (process.argv[2] === '--version') {
             let work = tempfile::tempdir().unwrap();
             fs::write(work.path().join("input.tgz"),bytes).unwrap();
             assert!(Command::new("tar").current_dir(work.path()).args(["-xzf","input.tgz"]).status().unwrap().success());
-            for (i,version) in ["1.37.12.10","1.37.12.11","1.37.12.12"].into_iter().enumerate() {
+            for (i,version) in ["1.37.12.10","1.37.12.11","1.37.12.12","1.37.12.13","1.37.12.14"].into_iter().enumerate() {
                 for name in ["package/package.json","package/npm-shrinkwrap.json"] {
                     let path = work.path().join(name);
-                    let data = fs::read_to_string(&path).unwrap().replace("1.37.12.10",version).replace("1.37.12.11",version);
+                    let data = fs::read_to_string(&path).unwrap().replace("1.37.12.10",version).replace("1.37.12.11",version).replace("1.37.12.12",version).replace("1.37.12.13",version);
                     fs::write(path,data).unwrap();
                 }
                 assert!(Command::new("tar").current_dir(work.path()).args(["-czf","out.tgz","package"]).status().unwrap().success());
@@ -2103,11 +2189,14 @@ if (process.argv[2] === '--version') {
                 reporter.begin("locked".into(),version.into());
                 let item=install_with_progress(root,root,version,release,response,&reporter,None).await.unwrap();
                 let p=reporter.snapshot().unwrap();
-                if i==1 { assert_eq!(p.seed_status,Some("localTreeReady")); assert!(p.install_mode.is_none()); }
+                if i==1 || i==3 { assert_eq!(p.seed_status,Some("localTreeReady")); assert!(p.install_mode.is_none()); }
+                else if i==4 { assert_eq!(p.seed_status,Some("incrementalReady")); }
                 else { assert_eq!(p.install_mode,Some("lockedInstall")); assert_eq!(p.seed_matches,1); }
                 let dep=package_dir(&root.join(item.directory)).join("node_modules/fixture-dep/package.json");
                 assert!(fs::read_to_string(&dep).unwrap().contains("fixture-dep"));
-                if i==1 { fs::write(dep,"corrupt").unwrap(); }
+                if i==1 { fs::write(&dep,"corrupt").unwrap(); }
+                if i==2 || i==3 { fs::remove_file(root.join("npm-seeds/installed-tree-v1.json")).unwrap(); }
+                if i==3 { fs::remove_dir_all(dep.parent().unwrap()).unwrap(); }
             }
             let reporter=InstallReporter::default();
             reporter.begin("exit".into(),"1".into());

@@ -29,7 +29,7 @@ test('launcher uses dedicated Profile, native LaunchServices, and does not expos
   assert.match(rust, /SingletonLock/);
   assert.match(rust, /exact_application\(&application, &self.executable\)/);
   assert.match(rust, /application\.terminate\(\)/);
-  assert.match(rust, /--app=\{URL\}/);
+  assert.doesNotMatch(rust.split('fn arguments(')[1].split('fn hostname(')[0], /--app=/);
   assert.match(rust, /--user-data-dir=/);
   const args = rust.split('fn arguments(')[1].split('#[derive(Default)]')[0];
   assert.doesNotMatch(args, /--remote-debugging|--no-sandbox|--disable-web-security/);
@@ -45,7 +45,7 @@ test('Harness discovery record is versioned; no hard-coded Playwright cache or v
 });
 
 test('login compatibility mode reuses the same isolated profile without App Mode', () => {
-  assert.match(rust, /if login_mode \{ URL\.to_owned\(\) \} else \{ format!\("--app=\{URL\}"\) \}/);
+  assert.match(rust, /let entry = URL\.to_owned\(\)/);
   assert.match(rust, /current\.login_mode != login_mode/);
   assert.match(rust, /fn application_ended/);
   assert.match(rust, /fn settle_launch/);
