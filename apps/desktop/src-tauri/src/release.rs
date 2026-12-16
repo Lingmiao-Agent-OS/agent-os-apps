@@ -882,6 +882,11 @@ pub struct InstallProgress {
     pub files_changed_at: u64,
     pub scanned_at: u64,
     pub npm_output_at: u64,
+    pub progress_at: u64,
+    pub idle_limit_secs: u64,
+    pub total_limit_secs: u64,
+    #[serde(skip)]
+    progress_tick: Option<Instant>,
     pub npm_fetches: u64,
     pub npm_hits: u64,
     pub npm_failures: u64,
@@ -922,6 +927,7 @@ impl InstallReporter {
             operation_id, version, phase: "checking", running: true,
             started_at: at, updated_at: at, received_bytes: 0,
             dependency_total: 0, manifests_found: 0, files_changed_at: 0, scanned_at: 0, npm_output_at: 0,
+            progress_at: 0, progress_tick: None, idle_limit_secs: DEPENDENCY_IDLE.as_secs(), total_limit_secs: DEPENDENCY_MAX.as_secs(),
             npm_fetches: 0, npm_hits: 0, npm_failures: 0, dependency_start: 0, download_start: 0,
             install_mode: None, seed_status: None, seed_matches: 0,
             total_bytes: None, activity: Vec::new(), npm_error_code: None,
@@ -981,6 +987,7 @@ impl InstallReporter {
         crate::diagnostics::note("npm-fetch-policy", kind);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.npm_error_code = None;
+            Self::made_progress(p);
             Self::append(p, kind);
         }
     }
@@ -989,6 +996,7 @@ impl InstallReporter {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.npm_output_at = now_ms();
+            if npm_completed_work(bytes) { Self::made_progress(p); }
             match kind {
                 "cacheHit" => p.npm_hits += 1,
                 "fetching" => p.npm_fetches += 1,
@@ -1098,6 +1106,23 @@ fn classify_install_output(bytes: &[u8]) -> &'static str {
     else { "processOutput" }
 }
 
+const DEPENDENCY_IDLE: Duration = Duration::from_secs(600);
+const DEPENDENCY_MAX: Duration = Duration::from_secs(1800);
+
+fn npm_completed_work(bytes: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(bytes) else { return false };
+    if let Some(fetch) = line.strip_prefix("npm http fetch GET ") {
+        return matches!(fetch.split_whitespace().next(), Some("200" | "206" | "304"));
+    }
+    (line.starts_with("npm http cache ") && line.contains("cache hit"))
+        || (line.starts_with("npm timing reifyNode:") && line.contains("Completed in"))
+        || (line.starts_with("npm info run ") && line.contains("code: 0"))
+}
+
+fn dependency_budget(total_left: Duration, idle: Duration) -> Duration {
+    total_left.min(DEPENDENCY_IDLE.saturating_sub(idle))
+}
+
 // A manifest on disk shows extraction, not successful execution of install scripts.
 // Only inspect relative npm package paths in the verified, private staging tree.
 fn dependency_paths(lock: &Value) -> Vec<PathBuf> {
@@ -1141,11 +1166,17 @@ fn count_manifests(root: &Path, paths: &[PathBuf]) -> usize {
 }
 
 impl InstallReporter {
+    fn made_progress(p: &mut InstallProgress) {
+        p.progress_at = now_ms();
+        p.progress_tick = Some(Instant::now());
+    }
+
     fn sample_manifests(&self, found: usize, total: usize) {
         if let Some(p) = self.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
             p.dependency_total = total;
             p.scanned_at = now_ms();
             if found != p.manifests_found {
+                if found > p.manifests_found { Self::made_progress(p); }
                 p.manifests_found = found;
                 p.files_changed_at = p.scanned_at;
                 Self::append(p, "dependencyFiles");
@@ -1202,37 +1233,58 @@ pub(super) async fn run_install(
             }
         }
     });
-    let result = tokio::time::timeout(timeout, async {
-        let status = if let Some(root) = watch {
-            // Slow filesystem operations stay off the runtime. Only the owning
-            // future publishes samples, so a timeout cannot update the next run.
-            let mut plan = tokio::task::spawn_blocking(move || {
-                let bytes = fs::read(root.join("npm-shrinkwrap.json")).ok()?;
-                let lock: Value = serde_json::from_slice(&bytes).ok()?;
-                let paths = dependency_paths(&lock);
-                (!paths.is_empty()).then_some((root, paths))
-            }).await.ok().flatten();
-            if let Some((_, paths)) = &plan { reporter.sample_manifests(0, paths.len()); }
-            loop {
-                let Some((root, paths)) = plan.take() else { break child.wait().await? };
-                match tokio::time::timeout(Duration::from_secs(4), child.wait()).await {
-                    Ok(result) => break result?,
-                    Err(_) => {
-                        if let Ok((root, paths, found)) = tokio::task::spawn_blocking(move || {
-                            let found = count_manifests(&root, &paths);
-                            (root, paths, found)
-                        }).await {
-                            reporter.sample_manifests(found, paths.len());
-                            plan = Some((root, paths));
+    let dependency_job = reporter.snapshot().is_some_and(|p| p.phase == "dependencies" && p.install_mode.is_some());
+    let budget_start = Instant::now();
+    let mut idle_expired = false;
+    let result = {
+        let mut wait = Box::pin(async {
+            let status = if let Some(root) = watch {
+                // Slow filesystem operations stay off the runtime. Only the owning
+                // future publishes samples, so a timeout cannot update the next run.
+                let mut plan = tokio::task::spawn_blocking(move || {
+                    let bytes = fs::read(root.join("npm-shrinkwrap.json")).ok()?;
+                    let lock: Value = serde_json::from_slice(&bytes).ok()?;
+                    let paths = dependency_paths(&lock);
+                    (!paths.is_empty()).then_some((root, paths))
+                }).await.ok().flatten();
+                if let Some((_, paths)) = &plan { reporter.sample_manifests(0, paths.len()); }
+                loop {
+                    let Some((root, paths)) = plan.take() else { break child.wait().await? };
+                    match tokio::time::timeout(Duration::from_secs(4), child.wait()).await {
+                        Ok(result) => break result?,
+                        Err(_) => {
+                            if let Ok((root, paths, found)) = tokio::task::spawn_blocking(move || {
+                                let found = count_manifests(&root, &paths);
+                                (root, paths, found)
+                            }).await {
+                                reporter.sample_manifests(found, paths.len());
+                                plan = Some((root, paths));
+                            }
                         }
                     }
                 }
+            } else { child.wait().await? };
+            let _ = (&mut read_stdout).await;
+            let _ = (&mut read_stderr).await;
+            Ok::<_, std::io::Error>(status)
+        });
+        // Reuse the same future across idle checks, including draining both pipes.
+        loop {
+            let left = timeout.saturating_sub(budget_start.elapsed());
+            let budget = if dependency_job {
+                let idle = reporter.snapshot().and_then(|p| p.progress_tick)
+                    .unwrap_or(budget_start).elapsed();
+                dependency_budget(left, idle)
+            } else { left };
+            let result = tokio::time::timeout(budget, wait.as_mut()).await;
+            if result.is_ok() || !dependency_job || budget_start.elapsed() >= timeout { break result; }
+            if reporter.snapshot().and_then(|p| p.progress_tick)
+                .unwrap_or(budget_start).elapsed() >= DEPENDENCY_IDLE {
+                idle_expired = true;
+                break result;
             }
-        } else { child.wait().await? };
-        let _ = (&mut read_stdout).await;
-        let _ = (&mut read_stderr).await;
-        Ok::<_, std::io::Error>(status)
-    }).await;
+        }
+    };
     // If a child has retained the pipes, never let its readers outlive the
     // operation or write to a later operation's progress snapshot.
     read_stdout.abort();
@@ -1253,6 +1305,14 @@ pub(super) async fn run_install(
                 unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
             }
             let _ = child.kill().await;
+            if dependency_job {
+                let reason = if idle_expired { "idle" } else { "total" };
+                crate::diagnostics::note("npm-timeout", reason);
+                if idle_expired {
+                    return Err("npm 安装超时，连续 10 分钟未检测到依赖写入或下载、脚本完成。请查看诊断日志。".into());
+                }
+                return Err("npm 安装超时，依赖阶段已达到 30 分钟上限。请查看诊断日志。".into());
+            }
             Err("npm 安装超时，请检查网络与依赖下载后重试。".into())
         }
     }
@@ -1569,7 +1629,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                 .arg(archive.path()).current_dir(stage.path());
         }
         npm.args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"]);
-        let remaining = Duration::from_secs(600).saturating_sub(started.elapsed());
+        let remaining = DEPENDENCY_MAX.saturating_sub(started.elapsed());
         if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
         reporter.npm_attempt(refresh);
         if locked { reporter.locked_install(); }
@@ -1681,6 +1741,28 @@ mod tests {
         assert!(args.contains(&"--fetch-retries=2"));
         assert!(!args.iter().any(|a| a.starts_with("--registry")));
         assert_eq!(npm.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn progress_extends_idle_window_but_never_total_budget() {
+        use std::time::Duration;
+        // At 600s with a successful response at 444s, 444s of idle allowance remain.
+        let secs = Duration::from_secs;
+        assert_eq!(super::dependency_budget(secs(1200), secs(156)), secs(444));
+        assert_eq!(super::dependency_budget(secs(1200), secs(600)), secs(0));
+        assert_eq!(super::dependency_budget(secs(3), secs(0)), secs(3));
+        assert_eq!(super::dependency_budget(secs(0), secs(0)), secs(0));
+        assert!(super::npm_completed_work(b"npm http fetch GET 200 https://example.test/ 1ms"));
+        assert!(super::npm_completed_work(b"npm http cache pkg 0ms (cache hit)"));
+        assert!(!super::npm_completed_work(b"npm http fetch GET 503 https://example.test/ 1ms"));
+        assert!(!super::npm_completed_work(b"npm http fetch GET https://example.test/ attempt 1 failed"));
+        let r = super::InstallReporter::default();
+        r.begin("test".into(), "1".into());
+        r.npm_attempt(false);
+        let before = r.snapshot().unwrap().progress_tick;
+        r.observe(b"npm notice still waiting");
+        r.sample_manifests(0, 10);
+        assert_eq!(r.snapshot().unwrap().progress_tick, before);
     }
 
     #[test]

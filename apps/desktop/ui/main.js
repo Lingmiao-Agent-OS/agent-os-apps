@@ -1001,12 +1001,14 @@ function renderInstallProgress(p){
   else if(!p.running){bar.value=0;}
   else{bar.removeAttribute('value');}
   const quiet=Math.max(0,Math.floor((Date.now()-p.updatedAt)/1000));
-  if(p.running&&p.phase==='dependencies'&&!transfer&&quiet>=30){
+  const idle=p.progressAt?age(p.progressAt):quiet;
+  const totalLeft=p.dependencyStart&&p.totalLimitSecs?Math.max(0,p.totalLimitSecs-age(p.dependencyStart)):null;
+  if(p.running&&p.phase==='dependencies'&&!transfer&&idle>=30){
     warning.hidden=false;
-    const remaining=p.dependencyStart?Math.max(0,600-age(p.dependencyStart)):null;
-    warning.textContent='已 '+quiet+' 秒未检测到'+(tracked?'清单数量变化或 npm 输出':'新活动')+'。'
-      +(quiet>=120?'可能在等待网络或原生模块编译，可先查看诊断日志，确认下载是否反复失败。':'仍在等待当前步骤。')
-      +(remaining===null?'':remaining?'距依赖阶段超时约 '+remaining+' 秒。':'正在等待安装进程退出。');
+    const remaining=p.progressAt&&p.idleLimitSecs?Math.min(totalLeft??Infinity,Math.max(0,p.idleLimitSecs-idle)):totalLeft;
+    warning.textContent='已 '+idle+' 秒未检测到新的依赖写入、下载或脚本完成。'
+      +(idle>=120?'可能在等待网络或原生模块编译，可先查看诊断日志，确认下载是否反复失败。':'仍在等待当前步骤。')
+      +(remaining===null?'':remaining?'若无新进展，约 '+remaining+' 秒后超时。':'正在等待安装进程退出。');
   }
   const seconds=(end-p.downloadStart)/1000;
   const speed=seconds>=1&&p.receivedBytes?' · 平均 '+(p.receivedBytes/1048576/seconds).toFixed(2)+' MiB/s':'';
@@ -1018,7 +1020,8 @@ function renderInstallProgress(p){
     if(p.seedStatus)info.push(p.seedMatches?'公共缓存匹配 '+p.seedMatches+' 项':installLabels[p.seedStatus]);
     if(p.installMode)info.push('npm 获取记录 '+(p.npmFetches||0)+' 次，缓存命中 '+(p.npmHits||0)+' 次，请求尝试失败 '+(p.npmFailures||0)+' 次');
     if(last&&last.kind!==p.seedStatus&&last.kind!==p.installMode)info.push('最近活动 '+activity(last));
-    if(p.dependencyStart)info.push('依赖阶段已用 '+Math.max(0,Math.floor((end-p.dependencyStart)/1000))+' 秒 / 600 秒');
+    if(p.dependencyStart)info.push('依赖阶段已用 '+age(p.dependencyStart)+' 秒');
+    if(p.idleLimitSecs&&p.totalLimitSecs)info.push('连续 '+p.idleLimitSecs/60+' 分钟无进展超时，整个阶段最多 '+p.totalLimitSecs/60+' 分钟');
   }
   if(transfer&&p.receivedBytes)info.push((p.receivedBytes/1048576).toFixed(1)+' MiB'+(p.totalBytes?' / '+(p.totalBytes/1048576).toFixed(1)+' MiB':'')+speed);
   if(p.running&&(transfer||(p.phase==='dependencies'&&!tracked&&quiet<30)))info.push(quiet>=30?'已 '+quiet+' 秒无新活动，仍在等待当前步骤':'上次活动距今 '+quiet+' 秒');
