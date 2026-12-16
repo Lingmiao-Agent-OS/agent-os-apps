@@ -585,6 +585,15 @@ try{
     await page.evaluate(()=>Object.assign(window.__flags.dependencyFixture,{phase:'failed',running:false,npmExitCode:134,npmFailure:'NPM_EXIT_134'}));
     await includes(page,'#install-detail','npm 退出码 134');
     await includes(page,'#install-detail','具体原因未确认');
+    await page.locator('#install-view-logs').click();
+    await includes(page,'#diagnostics-title','CloudCLI');
+    assert.equal(await page.locator('#logs-install').getAttribute('aria-pressed'),'true');
+    await page.locator('#logs-hour').click();
+    assert.equal(await page.locator('#logs-hour').getAttribute('aria-pressed'),'true');
+    await page.locator('#diagnostics-close').click();
+    await page.locator('#install-export-logs').click();
+    await includes(page,'#install-log-result','已导出');
+    assert.ok(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='diagnostic_export'&&x.args.component==='cloudcli'&&x.args.range==='install')));
     await page.evaluate(()=>delete window.__flags.dependencyFixture);
     await hidden(page,'#dependency-coverage');
     await page.locator('#tab-general').click();await visible(page,'#preferences');

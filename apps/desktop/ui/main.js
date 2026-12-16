@@ -154,7 +154,10 @@ function releaseDetails(prefix,info){
     ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
   $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
 }
-const installLabels={inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
+const installLabels={lockedTags:'已按发行锁文件固定 react-scan 依赖版本',
+  nativeChecking:'检查 SQLite 版本和预编译缓存',nativeDownloading:'下载 SQLite 预编译包',nativeVerifying:'校验并加载 SQLite 原生模块',
+  nativeCacheHit:'已复用校验通过的 SQLite 预编译包',nativeRetry:'正在重新下载 SQLite 预编译包',nativeVerified:'SQLite 预编译包校验通过',nativeCacheSkipped:'本次使用临时副本，未能保留 SQLite 缓存',
+inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
 function notice(msg,err=false){$('notice').textContent=String(msg||'');$('notice').dataset.error=String(err);}
@@ -973,13 +976,14 @@ $('recheck-runtime').onclick=async()=>{
 };
 function renderInstallProgress(p){
   if(!p)return;
+  if(installSnapshot?.operationId!==p.operationId)$('install-log-result').textContent='';
   installSnapshot=p;
   $('install-progress').hidden=false;
   $('install-phase').textContent=(installLabels[p.phase]||'安装状态')+' · '+p.version;
   const end=p.running?Date.now():p.updatedAt;
   $('install-elapsed').textContent=Math.max(0,Math.floor((end-p.startedAt)/1000))+' 秒';
   const bar=$('install-bar');
-  const transfer=['downloading','runtime'].includes(p.phase) || (p.phase==='dependencies' && p.seedStatus==='seedChecking');
+  const transfer=['downloading','runtime','nativeDownloading'].includes(p.phase) || (p.phase==='dependencies' && p.seedStatus==='seedChecking');
   const tracked=p.running&&p.phase==='dependencies'&&!transfer&&p.dependencyTotal>0;
   const age=at=>Math.max(0,Math.floor((end-at)/1000));
   const coverage=$('dependency-coverage');
@@ -1029,11 +1033,12 @@ function renderInstallProgress(p){
   if(p.phase==='failed'){
     if(Number.isInteger(p.npmExitCode)) info.push('npm 退出码 '+p.npmExitCode);
     if(p.npmErrorCode)info.push(p.npmErrorCode);
+    if(p.npmFailure==='LOCK_MISMATCH')info.push('安装包依赖清单与锁文件不一致，请检查发行版本，无需清理缓存');
     const reasons={NPM_EXIT_134:'安装进程异常退出，具体原因未确认',NODE_OOM:'Node.js 内存不足',NODE_ASSERT:'安装进程断言失败',NODE_FATAL:'Node.js 严重错误',IDLE_TIMEOUT:'连续 10 分钟无进展，安装超时',TOTAL_TIMEOUT:'依赖安装达到 30 分钟上限'};
     if(reasons[p.npmFailure])info.push(reasons[p.npmFailure]);
     if(info.length)info.push('未切换版本，请查看诊断日志');
   }
-  $('install-detail').textContent=info.length?info.join(' · '):['downloading','runtime'].includes(p.phase)
+  $('install-detail').textContent=info.length?info.join(' · '):['downloading','runtime','nativeDownloading'].includes(p.phase)
     ? (p.receivedBytes/1048576).toFixed(1)+' MB'+(p.totalBytes?' / '+(p.totalBytes/1048576).toFixed(1)+' MB':'')
     : p.running?(quiet>=30?'最近 '+quiet+' 秒暂无新活动；仍在等待安装进程。':'正在执行当前阶段，依赖安装无法预估总量。')
       : p.phase==='failed'?'安装未通过，保留上一次已激活版本；请检查下方活动和错误提示。':'已通过版本与服务检查。';
@@ -1526,7 +1531,7 @@ const environmentItems=[
 ];
 const environmentState=new Map(environmentItems.map(([id])=>[id,{status:'pending',detail:'等待检查'}]));
 const diagnosticDialog=$('diagnostics-dialog');
-let diagnosticComponent=null,diagnosticRevision=0,diagnosticTimer=null,diagnosticReading=null;
+let diagnosticRange='hour',diagnosticComponent=null,diagnosticRevision=0,diagnosticTimer=null,diagnosticReading=null;
 function diagnosticFeedback(id,message,failed=false){
   const output=$(id);output.textContent=message;output.dataset.error=String(failed);
 }
@@ -1549,7 +1554,7 @@ async function readDiagnostic(){
   diagnosticReading=revision;
   const field=$('diagnostics-content');
   try{
-    const report=await invoke('diagnostic_read',{component});
+    const report=await invoke('diagnostic_read',{component,range:diagnosticRange});
     if(revision!==diagnosticRevision||!diagnosticDialog.open)return;
     const content=formatDiagnostic(report.text);
     if(field.value!==content){
@@ -1561,14 +1566,23 @@ async function readDiagnostic(){
     }
     $('diagnostics-copy').disabled=!report.total;
     $('diagnostics-summary').textContent=report.total
-      ? '共 '+report.total+' 条记录 · 每 2 秒自动刷新'+(report.truncated?' · 仅显示最近 1500 条，导出包含保留期内全部记录':'')
+      ? '共 '+report.total+' 条记录 · 每 2 秒自动刷新'+(report.truncated?' · 仅显示最近 1500 条，导出包含所选范围全部记录':'')
       : '暂无日志，正在自动刷新。';
   }catch(e){
     if(revision!==diagnosticRevision||!diagnosticDialog.open)return;
     $('diagnostics-summary').textContent='读取失败：'+(e?.message||String(e))+' · 将自动重试';
   }finally{if(diagnosticReading===revision)diagnosticReading=null;}
 }
-function showDiagnostic(component=null){
+for(const range of ['install','hour','day']){
+  $('logs-'+range).onclick=()=>showDiagnostic(diagnosticComponent,range);
+}
+function showDiagnostic(component=null,range='hour'){
+  diagnosticRange=range;
+  $('logs-install').hidden=component!=='cloudcli';
+  for(const key of ['install','hour','day']){
+    $('logs-'+key).classList.toggle('primary',key===range);
+    $('logs-'+key).setAttribute('aria-pressed',String(key===range));
+  }
   diagnosticComponent=component;++diagnosticRevision;
   $('diagnostics-title').textContent=(environmentItems.find(([id])=>id===component)?.[1]||'全部组件')+' · 实时诊断日志';
   diagnosticFeedback('diagnostics-feedback','');$('diagnostics-open-downloads').hidden=true;
@@ -1579,11 +1593,11 @@ function showDiagnostic(component=null){
   diagnosticTimer=setInterval(()=>void readDiagnostic(),2000);
   void readDiagnostic();
 }
-async function exportDiagnostic(component=null,target='environment-diagnostics-result',button=null){
+async function exportDiagnostic(component=null,target='environment-diagnostics-result',button=null,range='hour'){
   if(button)button.disabled=true;
   diagnosticFeedback(target,'正在生成诊断 ZIP…');
   try{
-    const path=await invoke('diagnostic_export',{component});
+    const path=await invoke('diagnostic_export',{component,range});
     diagnosticFeedback(target,'已导出至系统下载目录：'+path);
     if(target==='diagnostics-feedback')$('diagnostics-open-downloads').hidden=false;
   }catch(e){diagnosticFeedback(target,'导出失败：'+(e?.message||String(e)),true);}
@@ -1600,10 +1614,12 @@ $('diagnostics-copy').onclick=async()=>{
     diagnosticFeedback('diagnostics-feedback','日志已复制');
   }catch{field.select();diagnosticFeedback('diagnostics-feedback','无法自动复制，已选中日志，请使用系统快捷键复制。',true);}
 };
-$('diagnostics-export').onclick=()=>void exportDiagnostic(diagnosticComponent,'diagnostics-feedback',$('diagnostics-export'));
+$('diagnostics-export').onclick=()=>void exportDiagnostic(diagnosticComponent,'diagnostics-feedback',$('diagnostics-export'),diagnosticRange);
 $('diagnostics-open-downloads').onclick=async()=>{
   try{await invoke('open_downloads');}catch(e){diagnosticFeedback('diagnostics-feedback','无法打开下载目录：'+(e?.message||String(e)),true);}
 };
+$('install-view-logs').onclick=()=>showDiagnostic('cloudcli','install');
+$('install-export-logs').onclick=()=>void exportDiagnostic('cloudcli','install-log-result',$('install-export-logs'),'install');
 $('environment-view-logs').onclick=()=>showDiagnostic();
 $('environment-export-logs').onclick=()=>void exportDiagnostic(null,'environment-diagnostics-result',$('environment-export-logs'));
 $('onboard-view-logs').onclick=()=>showDiagnostic();
@@ -1922,4 +1938,3 @@ $('agent-accept').onclick=()=>{const request=serviceRequest;
   if(request)void run(()=>controlService(request));
   else void agentAction(pendingAction);};
 $('agent-cancel').onclick=()=>$('agent-confirm').close();
-

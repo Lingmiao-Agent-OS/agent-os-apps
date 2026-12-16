@@ -13,7 +13,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-const DAYS: u64 = 7;
+// Rolling 24 hours can span two UTC journal files.
+const DAYS: u64 = 2;
 const DAY_MS: u64 = 86_400_000;
 const DAY_LIMIT: u64 = 2 * 1024 * 1024;
 const VIEW_LIMIT: usize = 1500;
@@ -68,12 +69,13 @@ pub struct Trace {
     component: &'static str,
     action: &'static str,
     observed: Arc<Mutex<HashSet<String>>>,
+    npm_failure: Arc<Mutex<Option<&'static str>>>,
 }
 tokio::task_local! { static TRACE: Trace; }
 
 impl Trace {
     fn new(root: PathBuf, component: &'static str, action: &'static str) -> Self {
-        Self { root, id: operation_id(), component, action, observed: Default::default() }
+        Self { root, id: operation_id(), component, action, observed: Default::default(), npm_failure: Default::default() }
     }
     fn write(&self, step: &str, detail: &str) -> io::Result<()> {
         append(&self.root, &Event {
@@ -109,6 +111,23 @@ pub fn note(step: &'static str, detail: impl AsRef<str>) {
     if let Some(trace) = current() { let _ = trace.write(step, detail.as_ref()); }
 }
 
+// 只记录终止安装的 npm 退出原因。清理警告和提示文案不参与最终归因。
+pub fn npm_failure(code: Option<&str>) {
+    if let Some(trace) = current().filter(|t| t.component == "cloudcli") {
+        let cause = match code {
+            Some("E401" | "E403") => "AUTHORIZATION",
+            Some("E404" | "ETARGET") => "NPM_REGISTRY",
+            Some("EINTEGRITY") => "INTEGRITY",
+            Some(other) => match classify(other) {
+                "unspecified" => "NPM_DEPENDENCY",
+                category => category,
+            },
+            None => "NPM_DEPENDENCY",
+        };
+        *trace.npm_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(cause);
+    }
+}
+
 pub async fn operation<T>(
     root: Option<PathBuf>, component: &'static str, action: &'static str,
     work: impl Future<Output = Result<T, String>>,
@@ -120,7 +139,8 @@ pub async fn operation<T>(
     let result = TRACE.scope(trace.clone(), work).await;
     let outcome = match &result {
         Ok(_) => "completed",
-        Err(e) => classify(e),
+        Err(e) => trace.npm_failure.lock().unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|| classify(e)),
     };
     let _ = trace.write("finish", &format!("{}; outcome={outcome}; elapsedMs={}",
         if result.is_ok() {"ok"} else {"error"}, started.elapsed().as_millis()));
@@ -152,7 +172,7 @@ pub fn classify(text: &str) -> &'static str {
         ("ECONNREFUSED", &["econnrefused", "connection refused", "拒绝连接"][..]),
         ("ECONNRESET", &["econnreset", "connection reset", "socket hang up", "连接重置"][..]),
         ("ENETUNREACH", &["enetunreach", "network is unreachable", "network unreachable"][..]),
-        ("EACCES", &["eacces", "eperm", "permission denied", "access is denied", "os error 5", "权限", "拒绝访问"][..]),
+        ("EACCES", &["eacces", "eperm", "permission denied", "access is denied", "os error 5", "权限不足", "没有权限", "无权限", "拒绝访问"][..]),
         ("ENOSPC", &["enospc", "no space left", "disk full", "磁盘空间"][..]),
         ("ENOENT", &["enoent", "no such file", "not found", "未检测到", "未发现", "未找到", "未安装"][..]),
         ("INTEGRITY", &["sha-256", "checksum", "校验失败", "完整性"][..]),
@@ -304,19 +324,42 @@ fn append(root: &Path, event: &Event) -> io::Result<()> {
     file.write_all(&line)?;
     file.flush()
 }
-fn select(root: &Path, name: Option<&str>) -> Result<Vec<String>, String> {
+fn select(root: &Path, name: Option<&str>, range: &str) -> Result<Vec<String>, String> {
     let name = name.map(component).transpose()?;
     let _lock = open_lock(root).map_err(storage_error)?;
     let mut result = Vec::new();
-    for path in retained(root, now() / DAY_MS).map_err(storage_error)? {
-        let file = File::open(path).map_err(storage_error)?;
+    let end = now();
+    let cutoff = end.saturating_sub(DAY_MS);
+    let start = if range=="day" || range=="install" { cutoff } else {end.saturating_sub(3_600_000)};
+    let mut operation = String::new();
+    for path in retained(root, end / DAY_MS).map_err(storage_error)? {
+        let mut kept = Vec::new();
+        let mut expired = false;
+        let file = File::open(&path).map_err(storage_error)?;
         // Never read a file exceeding the journal limit plus a small record.
         if file.metadata().map_err(storage_error)?.len() > DAY_LIMIT + 4096 { continue; }
         for line in BufReader::new(file).lines() {
             let line = line.map_err(storage_error)?;
             if let Ok(record) = serde_json::from_str::<Event>(&line) {
-                if name.is_none_or(|n|n == record.component) { result.push(line); }
+                if record.at < cutoff { expired=true; continue; }
+                kept.extend_from_slice(line.as_bytes());
+                kept.push(b'\n');
+                if record.at<start || record.at>end || name.is_some_and(|n|n!=record.component) {continue;}
+                if range=="install" {
+                    if record.component!="cloudcli" || record.action!="install" {continue;}
+                    if record.step=="begin" || operation.is_empty() {
+                        operation=record.operation_id.clone();
+                        result.clear();
+                    }
+                    if record.operation_id!=operation {continue;}
+                }
+                result.push(line);
             }
+        }
+        if expired {
+            let mut tmp=tempfile::NamedTempFile::new_in(root).map_err(storage_error)?;
+            tmp.write_all(&kept).map_err(storage_error)?;
+            tmp.persist(path).map_err(|e|storage_error(e.error))?;
         }
     }
     Ok(result)
@@ -324,8 +367,10 @@ fn select(root: &Path, name: Option<&str>) -> Result<Vec<String>, String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report { pub text: String, pub total: usize, pub truncated: bool }
-pub fn read(root: &Path, name: Option<&str>) -> Result<Report, String> {
-    let records = select(root, name)?;
+#[cfg(test)]
+fn read(root: &Path, name: Option<&str>) -> Result<Report,String> { read_range(root,name,"hour") }
+pub fn read_range(root: &Path, name: Option<&str>, range: &str) -> Result<Report, String> {
+    let records = select(root, name, range)?;
     let total = records.len();
     Ok(Report { text: records[total.saturating_sub(VIEW_LIMIT)..].join("\n"), total, truncated: total > VIEW_LIMIT })
 }
@@ -358,9 +403,11 @@ fn zip_bytes(data: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn export(root: &Path, downloads: &Path, name: Option<&str>) -> Result<String, String> {
+#[cfg(test)]
+fn export(root:&Path, downloads:&Path, name:Option<&str>) -> Result<String,String> { export_range(root,downloads,name,"hour") }
+pub fn export_range(root: &Path, downloads: &Path, name: Option<&str>, range: &str) -> Result<String, String> {
     let scope = name.map(component).transpose()?.unwrap_or("all");
-    let records = select(root, name)?;
+    let records = select(root, name, range)?;
     let header = serde_json::json!({"format":"lingmiao-diagnostics-v1","scope":scope,
         "appVersion":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "exportedAt":now(),"eventCount":records.len(),"outputPolicy":"allowlisted codes; no raw command output, URLs, credentials, config or environment values"});
@@ -392,6 +439,19 @@ mod tests {
         ] { assert_eq!(classify(raw), expected); }
         assert!(component("../../credentials").is_err());
         assert!(status("Bearer secret").is_err());
+    }
+    #[test]
+    fn npm_exit_reason_survives_cleanup_warnings_and_translated_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = tauri::async_runtime::block_on(operation(Some(dir.path().to_owned()), "cloudcli", "install", async {
+            current().unwrap().output("stderr", b"npm warn cleanup EPERM");
+            npm_failure(Some("ENOSPC"));
+            Err::<(), _>("请检查是否有权限或遇到 EACCES".into())
+        }));
+        assert!(result.is_err());
+        let report = read(dir.path(), Some("cloudcli")).unwrap();
+        assert!(report.text.contains("stderr: EACCES"));
+        assert!(report.text.contains("outcome=ENOSPC"));
     }
     #[test]
     fn operation_trace_only_saves_allowlisted_information() {
@@ -462,4 +522,26 @@ fn advice_is_not_an_os_error() {
     assert_eq!(classify("npm 安装失败（exit code: 134），请检查网络、磁盘和安装权限后重试。"),"NPM_DEPENDENCY");
     assert_eq!(classify("npm 安装失败（exit code: 134，NPM_EXIT_134）"),"NPM_EXIT_134");
     assert_eq!(classify("npm 安装失败（exit code: 1，EACCES）"),"EACCES");
+}
+
+#[test]
+fn rolling_window_and_last_install_do_not_mix_checks_or_previous_attempts() {
+    let dir=tempfile::tempdir().unwrap();
+    let root=dir.path();
+    let first=Trace::new(root.to_owned(),"cloudcli","install");
+    first.write("begin","first").unwrap();
+    let mut event:Event=serde_json::from_str(read(root,None).unwrap().text.trim()).unwrap();
+    event.at=now()-DAY_MS-10000;
+    append(root,&event).unwrap();
+    event.at=now()-7_200_000;
+    append(root,&event).unwrap();
+    let second=Trace::new(root.to_owned(),"cloudcli","install");
+    second.write("begin","second").unwrap();
+    second.write("finish","done").unwrap();
+    mark(root,"cloudcli","check","ok").unwrap();
+    assert_eq!(read_range(root,None,"day").unwrap().total,5);
+    assert_eq!(read_range(root,None,"hour").unwrap().total,4);
+    let shown=read_range(root,Some("cloudcli"),"install").unwrap();
+    assert_eq!(shown.total,2);
+    assert!(shown.text.contains("second") && !shown.text.contains("first"));
 }

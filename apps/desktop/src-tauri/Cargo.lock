@@ -1859,7 +1859,7 @@ dependencies = [
 
 [[package]]
 name = "lingmiao"
-version = "1.2.24"
+version = "1.2.25"
 dependencies = [
  "base64 0.22.1",
  "block2",

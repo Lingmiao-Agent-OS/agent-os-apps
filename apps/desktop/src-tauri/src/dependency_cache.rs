@@ -22,6 +22,11 @@ pub fn clear(root: &Path) -> Result<(), String> {
     let lock = fs::OpenOptions::new().create(true).write(true).truncate(false)
         .open(root.join("install.lock")).map_err(crate::error)?;
     lock.try_lock().map_err(|_| "正在安装 CloudCLI，请完成后再清理")?;
+    let native = root.join("native-prebuilds");
+    if native.symlink_metadata().is_ok() {
+        if !real_directory(&native) { return Err("原生模块缓存目录异常，未清理".into()); }
+        fs::remove_dir_all(native).map_err(crate::error)?;
+    }
     let dir = root.join("npm-seeds");
     if dir.symlink_metadata().is_ok() {
         if !real_directory(&dir) { return Err("依赖缓存目录异常，未清理".into()); }

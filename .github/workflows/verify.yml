@@ -59,10 +59,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Check out the released Harness runtime contract (3.0.6)
         uses: actions/checkout@v4
         with:
@@ -107,3 +107,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml catalog
       - run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml single_instance
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: 'cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml release::'
+      - run: 'cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml diagnostics::'
+      - run: node --test tests/native-prebuild.test.cjs

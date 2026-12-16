@@ -92,17 +92,17 @@ async fn diagnostic_mark(webview: Webview, app: AppHandle, component: String, ac
     tokio::task::spawn_blocking(move || diagnostics::mark(&root, &component, &action, &status)).await.map_err(error)?
 }
 #[tauri::command]
-async fn diagnostic_read(webview: Webview, app: AppHandle, component: Option<String>) -> Result<diagnostics::Report, String> {
+async fn diagnostic_read(webview: Webview, app: AppHandle, component: Option<String>, range: Option<String>) -> Result<diagnostics::Report, String> {
     trusted(&webview)?;
     let root=diagnostic_root(&app)?;
-    tokio::task::spawn_blocking(move || diagnostics::read(&root, component.as_deref())).await.map_err(error)?
+    tokio::task::spawn_blocking(move || diagnostics::read_range(&root, component.as_deref(),range.as_deref().unwrap_or("hour"))).await.map_err(error)?
 }
 #[tauri::command]
-async fn diagnostic_export(webview: Webview, app: AppHandle, component: Option<String>) -> Result<String, String> {
+async fn diagnostic_export(webview: Webview, app: AppHandle, component: Option<String>, range: Option<String>) -> Result<String, String> {
     trusted(&webview)?;
     let downloads = app.path().download_dir().map_err(error)?;
     let root=diagnostic_root(&app)?;
-    tokio::task::spawn_blocking(move || diagnostics::export(&root, &downloads, component.as_deref())).await.map_err(error)?
+    tokio::task::spawn_blocking(move || diagnostics::export_range(&root, &downloads, component.as_deref(),range.as_deref().unwrap_or("hour"))).await.map_err(error)?
 }
 fn dimensions(window: &Window) -> tauri::Result<LogicalSize<f64>> {
     Ok(window.inner_size()?.to_logical::<f64>(window.scale_factor()?))

@@ -1,3 +1,5 @@
+mod prebuild;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -520,10 +522,14 @@ async fn fetch_dependency_attempt(
             } else { attempt.error("untrusted Git download redirect") }
         })
     } else { reqwest::redirect::Policy::none() };
+    let (limit, seconds) = match component {
+        "better-sqlite3" => (8 * 1024 * 1024, if mirror { 30 } else { 120 }),
+        _ => (DEPENDENCY_LIMIT, if mirror { 600 } else { 900 }),
+    };
     let client = reqwest::Client::builder().redirect(redirects)
         .connect_timeout(Duration::from_secs(if mirror {10} else {20}))
         .read_timeout(Duration::from_secs(90))
-        .timeout(Duration::from_secs(if mirror {600} else {900})).build().map_err(crate::error)?;
+        .timeout(Duration::from_secs(seconds)).build().map_err(crate::error)?;
     crate::diagnostics::note("http-start", format!("source={source}; operation=dependency-download; asset={asset}"));
     if let Some(reporter) = reporter { reporter.download(0, None); }
     let response = client.get(url).send().await.map_err(|e| {
@@ -535,7 +541,7 @@ async fn fetch_dependency_attempt(
     })?;
     if response.status() != reqwest::StatusCode::OK { return Err("依赖下载响应状态不受支持".into()); }
     let total = response.content_length();
-    if total.is_some_and(|n| n == 0 || n > DEPENDENCY_LIMIT) { return Err("依赖安装包大小异常".into()); }
+    if total.is_some_and(|n| n == 0 || n > limit) { return Err("依赖安装包大小异常".into()); }
     // Each attempt truncates the previous partial archive. No mixing sources.
     let mut file = fs::File::create(archive).map_err(crate::error)?;
     let mut hash = Sha256::new();
@@ -550,7 +556,7 @@ async fn fetch_dependency_attempt(
         else { format!("{component} 下载中断，已接收 {size} 字节") }
     })? {
         size += chunk.len() as u64;
-        if size > DEPENDENCY_LIMIT { return Err("依赖安装包超过大小上限".into()); }
+        if size > limit { return Err("依赖安装包超过大小上限".into()); }
         hash.update(&chunk);
         file.write_all(&chunk).map_err(crate::error)?;
         if let Some(reporter) = reporter { reporter.download(size, total); }
@@ -941,7 +947,7 @@ impl InstallReporter {
         crate::diagnostics::note("install-phase", phase);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.phase = phase;
-            if phase == "dependencies" { p.dependency_start = now_ms(); }
+            if phase == "dependencies" && p.dependency_start == 0 { p.dependency_start = now_ms(); }
             p.running = !matches!(phase, "complete" | "failed");
             Self::append(p, phase);
         }
@@ -968,6 +974,13 @@ impl InstallReporter {
             p.received_bytes = received;
             p.total_bytes = total.filter(|n| *n >= received && *n > 0);
             p.updated_at = now_ms();
+        }
+    }
+
+    fn native_event(&self, kind: &'static str) {
+        crate::diagnostics::note("native-prebuild", kind);
+        if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Self::append(p, kind);
         }
     }
 
@@ -1024,7 +1037,8 @@ impl InstallReporter {
 // Strict allowlist: never forward registry URLs, paths, or subprocess text.
 fn fatal_category(bytes: &[u8]) -> Option<&'static str> {
     let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    if line.contains("heap out of memory") || line.contains("fatal process out of memory") { Some("NODE_OOM") }
+    if line.contains("npm ci") && line.contains("in sync") { Some("LOCK_MISMATCH") }
+    else if line.contains("heap out of memory") || line.contains("fatal process out of memory") { Some("NODE_OOM") }
     else if line.contains("assertion failed") || (line.contains("assertion ") && line.contains(" failed")) { Some("NODE_ASSERT") }
     else if line.contains("fatal error:") { Some("NODE_FATAL") }
     else { None }
@@ -1318,6 +1332,7 @@ pub(super) async fn run_install(
                 if p.npm_failure.is_none() && status.code()==Some(134) { p.npm_failure = Some("NPM_EXIT_134"); }
                 crate::diagnostics::note("npm-failure",format!("exit={:?}; code={}; category={}",
                     status.code(),p.npm_error_code.unwrap_or("-"),p.npm_failure.unwrap_or("-")));
+                if !dependency_job && p.npm_error_code.is_some() { crate::diagnostics::npm_failure(p.npm_error_code); }
                 return Err(npm_install_failure(status,p.npm_error_code.or(p.npm_failure)));
             }
             Err(npm_install_failure(status,None))
@@ -1567,6 +1582,40 @@ async fn seed_dependencies(package: &Path, root: &Path, reporter: &InstallReport
     Ok(Some(original))
 }
 
+// npm can re-resolve a mutable transitive dist-tag against the user's
+// registry even during ci. Freeze only these known edges to their signed
+// lock entries in the candidate. Keep every SRI and resolved URL intact.
+fn pin_scan_tags(lock: &mut Value) -> bool {
+    let mut changed = false;
+    let packages = &mut lock["packages"];
+    for name in ["react-grab", "react-doctor"] {
+        if packages["node_modules/react-scan"]["dependencies"][name] != "latest" { continue; }
+        let nested = format!("node_modules/react-scan/node_modules/{name}");
+        let top = format!("node_modules/{name}");
+        let target = packages.get(&nested).unwrap_or(&packages[&top]);
+        if !target["integrity"].as_str().is_some_and(|s|s.starts_with("sha512-")) {continue;}
+        let Some(v) = target["version"].as_str().map(str::to_owned) else {continue};
+        if v.split('.').count()!=3 || !v.split('.').all(|part|part.parse::<u32>().is_ok()) {continue;}
+        packages["node_modules/react-scan"]["dependencies"][name] = Value::String(v);
+        changed = true;
+    }
+    changed
+}
+
+#[test]
+fn pin_only_locked_scan_tags() {
+    let mut lock=serde_json::json!({"packages":{
+        "node_modules/react-scan":{"dependencies":{"react-grab":"latest","react-doctor":"^1.0.0"}},
+        "node_modules/react-grab":{"version":"0.2.0","integrity":"sha512-fixture","resolved":"file:fixture.tgz"}
+    }});
+    let grab=lock["packages"]["node_modules/react-grab"].clone();
+    assert!(pin_scan_tags(&mut lock));
+    assert!(!pin_scan_tags(&mut lock));
+    assert_eq!(lock["packages"]["node_modules/react-grab"],grab);
+    assert_eq!(lock["packages"]["node_modules/react-scan"]["dependencies"]["react-grab"],"0.2.0");
+    assert_eq!(lock["packages"]["node_modules/react-scan"]["dependencies"]["react-doctor"],"^1.0.0");
+}
+
 // Check actual installed versions and layout, including nested packages.
 // A registry lock from a different installation is insufficient on its own.
 fn matches_locked_modules(pkg: &Path, lock: &Value) -> bool {
@@ -1680,7 +1729,10 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         // temporary directory and keep npm's legacy path for pre-lock releases.
         let unpack = tempfile::tempdir_in(root).map_err(crate::error)?;
         let mut tar = Command::new(native_tar()?);
-        tar.arg("-xzf").arg(archive.path()).arg("-C").arg(unpack.path());
+        // System tar on Windows can lose Unicode characters in argv. Use
+        // relative ASCII names in the private root, passed as a native cwd.
+        tar.current_dir(root).arg("-xzf").arg(archive.path().file_name().ok_or("临时安装包无效")?)
+            .arg("-C").arg(unpack.path().file_name().ok_or("临时目录无效")?);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1689,6 +1741,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         run(tar, Duration::from_secs(60), "解压已校验的 CloudCLI 安装包").await?;
         let extracted = unpack.path().join("package");
         let locked = extracted.join("npm-shrinkwrap.json").is_file();
+        let native;
         let package = package_dir(stage.path());
         let mut original = None;
         let mut saved_lock = None;
@@ -1727,6 +1780,10 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     } else { reporter.seed_event("localTreeFallback"); }
                 }
             }
+            // Never contact a prebuild source on a fully reusable upgrade.
+            native = prebuild::Prebuild::prepare(root, &node, home, &package, true, reporter).await?;
+            reporter.phase("dependencies");
+            if native.is_some() { npm.arg("--ignore-scripts"); }
             let manifest = package.join("package.json");
             let bytes = fs::read(&manifest).map_err(crate::error)?;
             let mut meta: Value = serde_json::from_slice(&bytes).map_err(crate::error)?;
@@ -1745,12 +1802,23 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     _ => { reporter.seed_event("seedFallback"); }
                 }
             }
+            let lock_path=package.join("npm-shrinkwrap.json");
+            let candidate=fs::read(&lock_path).map_err(crate::error)?;
+            let mut graph:Value=serde_json::from_slice(&candidate).map_err(crate::error)?;
+            if pin_scan_tags(&mut graph) {
+                if saved_lock.is_none() {saved_lock=Some(candidate);}
+                fs::write(&lock_path,serde_json::to_vec(&graph).map_err(crate::error)?).map_err(crate::error)?;
+                reporter.native_event("lockedTags");
+            }
             if incremental {
                 npm.args(["install","--no-save","--omit=dev","--global=false"]).current_dir(&package);
             } else {
-                npm.args(["ci", "--omit=dev", "--global=false"]).current_dir(&package);
+                npm.args(["ci", "--omit=dev", "--global=false","--prefix"]).arg(&package).current_dir(&package);
             }
         } else {
+            native = prebuild::Prebuild::prepare(root, &node, home, &extracted, false, reporter).await?;
+            reporter.phase("dependencies");
+            if native.is_some() { npm.arg("--ignore-scripts"); }
             npm.args(["install", "--global", "--prefix"]).arg(stage.path())
                 .arg(archive.path()).current_dir(stage.path());
         }
@@ -1777,6 +1845,9 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         }
         match run_install(npm, remaining, reporter, "安装 CloudCLI npm 依赖").await {
             Ok(()) => {
+                if let Some(native) = native {
+                    native.finish(&node, home, &package, reporter, started).await?;
+                }
                 if let Some(bytes) = saved_lock {
                     fs::write(package.join("npm-shrinkwrap.json"),bytes).map_err(crate::error)?;
                 }
@@ -1810,6 +1881,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     continue;
                 }
                 if locked || refresh || code != Some("ETARGET") || started.elapsed() >= DEPENDENCY_MAX.saturating_sub(Duration::from_secs(30)) {
+                    if code.is_some() { crate::diagnostics::npm_failure(code); }
                     return Err(error);
                 }
                 refresh = true;
@@ -1874,6 +1946,20 @@ async fn install(root: &Path, home: &Path, expected: &str) -> Result<Installed, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn npm_failure_preserves_the_actual_error_category() {
+        for (code, expected) in [
+            (None, "NPM_DEPENDENCY"),
+            (Some("ERESOLVE"), "ERESOLVE"),
+            (Some("ENOSPC"), "ENOSPC"),
+            (Some("EACCES"), "EACCES"),
+            (Some("E403"), "E403"),
+        ] {
+            let message = super::npm_install_failure("exit code: 1", code);
+            assert_eq!(crate::diagnostics::classify(&message), expected);
+        }
+    }
+
     #[test]
     fn npm_cached_retry_does_not_retain_errors_or_urls() {
         let mut cmd = super::Command::new("npm");
