@@ -100,7 +100,9 @@ test('正式安装器在锁定和旧版两条路径接入预检，依赖脚本�
   const legacy = install.indexOf('npm.args(["install", "--global"');
   const execute = install.indexOf('run_install(npm');
   const finish = install.indexOf('native.finish(');
-  const activate = install.indexOf('validate_candidate(');
+  const activate = install.indexOf('validate_candidate(',finish);
+  assert.ok(install.indexOf('stage_existing(') < prepare && install.indexOf('stage_existing(') > 0);
+  assert.ok(install.indexOf('prebuild::Prebuild::prepare(',ci)>ci);
   assert.ok(prepare > 0 && prepare < disable && disable < ci && ci < legacy && legacy < execute);
   assert.ok(execute < finish && finish < activate);
 });
@@ -124,9 +126,24 @@ test('缓存损坏时请求下载，候选文件被替换时阻止加载并保�
   assert.ok(!fs.existsSync(path.join(sqlite,'build')));
 });
 
-// 通过显式的本地文件输入运行实测。测试不会访问网络、用户 npm 目录或已安装的工作台。
+// CI obtains the pinned asset once; the install itself must work offline.
+function ciPrebuild(pin, root) {
+  const dest=path.join(root,pin.asset);
+  const urls=[
+    'https://cloud-cli.oss-cn-beijing.aliyuncs.com/dependencies/better-sqlite3/v'+pin.version+'/'+pin.asset,
+    'https://github.com/WiseLibs/better-sqlite3/releases/download/v'+pin.version+'/'+pin.asset,
+  ];
+  for (const url of urls) {
+    const get=spawnSync('curl',['-q','--proto','=https','--proto-redir','=https','-fsSL','--max-time','45','--max-filesize','8388608','--retry','1','-o',dest,url],{timeout:100000});
+    console.log('SQLite prebuild',pin.asset,new URL(url).hostname,'curl status',get.status);
+    if(get.status!==0)continue;
+    require(helper).verifiedBytes(dest,pin);
+    return dest;
+  }
+  assert.fail('No verified SQLite prebuild available for '+pin.asset);
+}
 test('离线 npm ci 和原生模块加载成功，其他安装脚本及根 postinstall 仍运行', {
-  skip: !supported || !process.env.LINGMIAO_TEST_PREBUILD,
+  skip: !supported || (!process.env.LINGMIAO_TEST_PREBUILD && process.env.GITHUB_ACTIONS!=='true'),
 }, t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite offline 测试 '));
   t.after(() => fs.rmSync(root, {recursive:true,force:true}));
@@ -164,7 +181,7 @@ test('离线 npm ci 和原生模块加载成功，其他安装脚本及根 posti
   run('install','--ignore-scripts','--package-lock-only');
   fs.renameSync(path.join(pkg,'package-lock.json'),path.join(pkg,'npm-shrinkwrap.json'));
   const pin = require(helper).select(pkg,'locked');
-  fs.copyFileSync(process.env.LINGMIAO_TEST_PREBUILD,path.join(cache,pin.asset));
+  fs.copyFileSync(process.env.LINGMIAO_TEST_PREBUILD || ciPrebuild(pin,root),path.join(cache,pin.asset));
   assert.equal(embedded(stage,'locked',pkg,cache,stage).state,'cached');
   run('ci','--omit=dev','--ignore-scripts');
   assert.ok(!fs.existsSync(path.join(pkg,'root-ran')));

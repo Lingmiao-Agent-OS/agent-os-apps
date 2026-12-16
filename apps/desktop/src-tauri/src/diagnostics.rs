@@ -89,6 +89,13 @@ impl Trace {
     pub fn output(&self, stream: &'static str, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         for line in text.lines() {
+            // npm cache hits and timing records contain package names and
+            // durations, not authorization/proxy or native build errors.
+            let event = line.trim_start();
+            if event.starts_with("npm timing ") || event.starts_with("npm info ")
+                || event.starts_with("npm http cache ") || event.starts_with("npm http fetch GET 200 ") {
+                continue;
+            }
             let code = classify(line);
             let key = format!("{stream}: {code}");
             if self.observed.lock().map(|mut set| set.insert(key.clone())).unwrap_or(false) {
@@ -148,6 +155,12 @@ pub fn mark(root: &Path, name: &str, verb: &str, result: &str) -> Result<(), Str
 // redactor: tokens and secrets can have arbitrary formats. Only constants
 // are returned, even when an error includes a malicious URL or secret.
 pub fn classify(text: &str) -> &'static str {
+    if text.starts_with("npm 安装失败（") {
+        for tag in ["NODE_OOM","NODE_ASSERT","NODE_FATAL","NPM_EXIT_134","ETARGET","EUSAGE","EBUSY","ENAMETOOLONG","EPERM","EACCES","ENOSPC","EINTEGRITY","ERESOLVE","ENOENT","E401","E403","E404","ENOTFOUND","EAI_AGAIN","ECONNRESET","ETIMEDOUT","ECONNREFUSED"] {
+            if text.contains(&format!("，{tag}）")) { return tag; }
+        }
+        return "NPM_DEPENDENCY";
+    }
     let low = text.to_ascii_lowercase();
     for (code, needles) in [
         ("DNS", &["enotfound", "eai_again", "dns error", "dns lookup", "name resolution", "failed to lookup address", "no such host"][..]),
@@ -474,4 +487,11 @@ mod tests {
         assert!(text.contains("\"eventCount\":2"));
         assert!(!text.contains("\"component\":\"node\""));
     }
+}
+
+#[test]
+fn advice_is_not_an_os_error() {
+    assert_eq!(classify("npm 安装失败（exit code: 134），请检查网络、磁盘和安装权限后重试。"),"NPM_DEPENDENCY");
+    assert_eq!(classify("npm 安装失败（exit code: 134，NPM_EXIT_134）"),"NPM_EXIT_134");
+    assert_eq!(classify("npm 安装失败（exit code: 1，EACCES）"),"EACCES");
 }

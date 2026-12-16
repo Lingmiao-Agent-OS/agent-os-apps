@@ -883,6 +883,16 @@ pub struct InstallProgress {
     pub updated_at: u64,
     pub received_bytes: u64,
     pub total_bytes: Option<u64>,
+    pub dependency_total: usize,
+    pub manifests_found: usize,
+    pub files_changed_at: u64,
+    pub scanned_at: u64,
+    pub npm_output_at: u64,
+    pub progress_at: u64,
+    pub idle_limit_secs: u64,
+    pub total_limit_secs: u64,
+    #[serde(skip)]
+    progress_tick: Option<Instant>,
     pub npm_fetches: u64,
     pub npm_hits: u64,
     pub npm_failures: u64,
@@ -892,6 +902,8 @@ pub struct InstallProgress {
     pub seed_status: Option<&'static str>,
     pub seed_matches: usize,
     pub activity: Vec<InstallActivity>,
+    pub npm_exit_code: Option<i32>,
+    pub npm_failure: Option<&'static str>,
     pub npm_error_code: Option<&'static str>,
 }
 
@@ -922,9 +934,11 @@ impl InstallReporter {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(InstallProgress {
             operation_id, version, phase: "checking", running: true,
             started_at: at, updated_at: at, received_bytes: 0,
+            dependency_total: 0, manifests_found: 0, files_changed_at: 0, scanned_at: 0, npm_output_at: 0,
+            progress_at: 0, progress_tick: None, idle_limit_secs: DEPENDENCY_IDLE.as_secs(), total_limit_secs: DEPENDENCY_MAX.as_secs(),
             npm_fetches: 0, npm_hits: 0, npm_failures: 0, dependency_start: 0, download_start: 0,
             install_mode: None, seed_status: None, seed_matches: 0,
-            total_bytes: None, activity: Vec::new(), npm_error_code: None,
+            total_bytes: None, activity: Vec::new(), npm_exit_code: None, npm_failure: None, npm_error_code: None,
         });
         self.phase("checking");
     }
@@ -988,6 +1002,9 @@ impl InstallReporter {
         crate::diagnostics::note("npm-fetch-policy", kind);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.npm_error_code = None;
+            p.npm_exit_code = None;
+            p.npm_failure = None;
+            Self::made_progress(p);
             Self::append(p, kind);
         }
     }
@@ -995,6 +1012,9 @@ impl InstallReporter {
     fn observe(&self, bytes: &[u8]) {
         let kind = classify_install_output(bytes);
         if let Some(p) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            p.npm_output_at = now_ms();
+            if let Some(reason) = fatal_category(bytes) { p.npm_failure = Some(reason); }
+            if npm_completed_work(bytes) { Self::made_progress(p); }
             match kind {
                 "cacheHit" => p.npm_hits += 1,
                 "fetching" => p.npm_fetches += 1,
@@ -1015,6 +1035,14 @@ impl InstallReporter {
 }
 
 // Strict allowlist: never forward registry URLs, paths, or subprocess text.
+fn fatal_category(bytes: &[u8]) -> Option<&'static str> {
+    let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    if line.contains("heap out of memory") || line.contains("fatal process out of memory") { Some("NODE_OOM") }
+    else if line.contains("assertion failed") || (line.contains("assertion ") && line.contains(" failed")) { Some("NODE_ASSERT") }
+    else if line.contains("fatal error:") { Some("NODE_FATAL") }
+    else { None }
+}
+
 fn npm_error_code(bytes: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(bytes);
     text.lines().filter_map(|line| {
@@ -1022,6 +1050,10 @@ fn npm_error_code(bytes: &[u8]) -> Option<&'static str> {
         let code = line.strip_prefix("npm error code ")
             .or_else(|| line.strip_prefix("npm ERR! code "))?;
         match code.trim() {
+            "EUSAGE" => Some("EUSAGE"),
+            "EBUSY" => Some("EBUSY"),
+            "ENOENT" => Some("ENOENT"),
+            "ENAMETOOLONG" => Some("ENAMETOOLONG"),
             "ETARGET" => Some("ETARGET"),
             "ENOTFOUND" => Some("ENOTFOUND"),
             "EAI_AGAIN" => Some("EAI_AGAIN"),
@@ -1049,7 +1081,7 @@ fn npm_install_failure(status: impl std::fmt::Display, code: Option<&str>) -> St
         Some(code) => format!("{status}，{code}"),
         None => status.to_string(),
     };
-    format!("npm 安装失败（{status}），请查看依赖安装日志后重试。")
+    format!("npm 安装失败（{status}），请查看安装诊断日志。")
 }
 
 // Only static public names may reach the UI, even for malicious script output.
@@ -1104,11 +1136,93 @@ fn classify_install_output(bytes: &[u8]) -> &'static str {
     else { "processOutput" }
 }
 
+const DEPENDENCY_IDLE: Duration = Duration::from_secs(600);
+const DEPENDENCY_MAX: Duration = Duration::from_secs(1800);
+
+fn npm_completed_work(bytes: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(bytes) else { return false };
+    if let Some(fetch) = line.strip_prefix("npm http fetch GET ") {
+        return matches!(fetch.split_whitespace().next(), Some("200" | "206" | "304"));
+    }
+    (line.starts_with("npm http cache ") && line.contains("cache hit"))
+        || (line.starts_with("npm timing reifyNode:") && line.contains("Completed in"))
+        || (line.starts_with("npm info run ") && line.contains("code: 0"))
+}
+
+fn dependency_budget(total_left: Duration, idle: Duration) -> Duration {
+    total_left.min(DEPENDENCY_IDLE.saturating_sub(idle))
+}
+
+// A manifest on disk shows extraction, not successful execution of install scripts.
+// Only inspect relative npm package paths in the verified, private staging tree.
+fn dependency_paths(lock: &Value) -> Vec<PathBuf> {
+    let Some(packages) = lock["packages"].as_object() else { return Vec::new() };
+    if packages.len() > 20_000 { return Vec::new(); }
+    let os = match env::consts::OS { "macos" => "darwin", "windows" => "win32", x => x };
+    let cpu = match env::consts::ARCH { "x86_64" => "x64", "aarch64" => "arm64", x => x };
+    let supports = |value: &Value, platform: &str| {
+        let Some(list) = value.as_array() else { return true };
+        let mut positive = false;
+        let mut matched = false;
+        for entry in list.iter().filter_map(Value::as_str) {
+            if let Some(excluded) = entry.strip_prefix('!') {
+                if excluded == platform { return false; }
+            } else {
+                positive = true;
+                matched |= entry == platform || entry == "any";
+            }
+        }
+        !positive || matched
+    };
+    packages.iter().filter_map(|(path, meta)| {
+        if !path.starts_with("node_modules/") || path.len() > 1024
+            || path.split('/').any(|part| part.is_empty() || part.starts_with('.')
+                || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"@-._~".contains(&b)))
+            || meta["dev"] == true || meta["link"] == true
+            || !supports(&meta["os"], os) || !supports(&meta["cpu"], cpu) { return None; }
+        Some(PathBuf::from(path))
+    }).collect()
+}
+
+fn count_manifests(root: &Path, paths: &[PathBuf]) -> usize {
+    paths.iter().filter(|relative| {
+        let mut path = root.to_path_buf();
+        for component in relative.components() {
+            path.push(component);
+            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) { return false; }
+        }
+        path.join("package.json").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+    }).count()
+}
+
+impl InstallReporter {
+    fn made_progress(p: &mut InstallProgress) {
+        p.progress_at = now_ms();
+        p.progress_tick = Some(Instant::now());
+    }
+
+    fn sample_manifests(&self, found: usize, total: usize) {
+        if let Some(p) = self.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
+            p.dependency_total = total;
+            p.scanned_at = now_ms();
+            if found != p.manifests_found {
+                if found > p.manifests_found { Self::made_progress(p); }
+                p.manifests_found = found;
+                p.files_changed_at = p.scanned_at;
+                Self::append(p, "dependencyFiles");
+            }
+        }
+    }
+}
+
 pub(super) async fn run_install(
     command: Command, timeout: Duration, reporter: &InstallReporter, step: &'static str,
 ) -> Result<(), String> {
     use tokio::io::AsyncReadExt;
     crate::diagnostics::command_start(&command, step);
+    let watch = command.get_current_dir().map(Path::to_owned).filter(|_| {
+        reporter.snapshot().is_some_and(|p| p.install_mode == Some("lockedInstall") && p.phase == "dependencies")
+    });
     let mut command = tokio::process::Command::from(command);
     command.stdin(Stdio::null()).stdout(Stdio::piped())
         .stderr(Stdio::piped()).kill_on_drop(true);
@@ -1149,12 +1263,58 @@ pub(super) async fn run_install(
             }
         }
     });
-    let result = tokio::time::timeout(timeout, async {
-        let status = child.wait().await?;
-        let _ = (&mut read_stdout).await;
-        let _ = (&mut read_stderr).await;
-        Ok::<_, std::io::Error>(status)
-    }).await;
+    let dependency_job = reporter.snapshot().is_some_and(|p| p.phase == "dependencies" && p.install_mode.is_some());
+    let budget_start = Instant::now();
+    let mut idle_expired = false;
+    let result = {
+        let mut wait = Box::pin(async {
+            let status = if let Some(root) = watch {
+                // Slow filesystem operations stay off the runtime. Only the owning
+                // future publishes samples, so a timeout cannot update the next run.
+                let mut plan = tokio::task::spawn_blocking(move || {
+                    let bytes = fs::read(root.join("npm-shrinkwrap.json")).ok()?;
+                    let lock: Value = serde_json::from_slice(&bytes).ok()?;
+                    let paths = dependency_paths(&lock);
+                    (!paths.is_empty()).then_some((root, paths))
+                }).await.ok().flatten();
+                if let Some((_, paths)) = &plan { reporter.sample_manifests(0, paths.len()); }
+                loop {
+                    let Some((root, paths)) = plan.take() else { break child.wait().await? };
+                    match tokio::time::timeout(Duration::from_secs(4), child.wait()).await {
+                        Ok(result) => break result?,
+                        Err(_) => {
+                            if let Ok((root, paths, found)) = tokio::task::spawn_blocking(move || {
+                                let found = count_manifests(&root, &paths);
+                                (root, paths, found)
+                            }).await {
+                                reporter.sample_manifests(found, paths.len());
+                                plan = Some((root, paths));
+                            }
+                        }
+                    }
+                }
+            } else { child.wait().await? };
+            let _ = (&mut read_stdout).await;
+            let _ = (&mut read_stderr).await;
+            Ok::<_, std::io::Error>(status)
+        });
+        // Reuse the same future across idle checks, including draining both pipes.
+        loop {
+            let left = timeout.saturating_sub(budget_start.elapsed());
+            let budget = if dependency_job {
+                let idle = reporter.snapshot().and_then(|p| p.progress_tick)
+                    .unwrap_or(budget_start).elapsed();
+                dependency_budget(left, idle)
+            } else { left };
+            let result = tokio::time::timeout(budget, wait.as_mut()).await;
+            if result.is_ok() || !dependency_job || budget_start.elapsed() >= timeout { break result; }
+            if reporter.snapshot().and_then(|p| p.progress_tick)
+                .unwrap_or(budget_start).elapsed() >= DEPENDENCY_IDLE {
+                idle_expired = true;
+                break result;
+            }
+        }
+    };
     // If a child has retained the pipes, never let its readers outlive the
     // operation or write to a later operation's progress snapshot.
     read_stdout.abort();
@@ -1165,11 +1325,17 @@ pub(super) async fn run_install(
     match result {
         Ok(Ok(status)) if status.success() => Ok(()),
         Ok(Ok(status)) => {
-            let code = reporter.snapshot().and_then(|p| p.npm_error_code);
-            // ETARGET 可能触发重新解析，只在放弃重试时记录。
-            if code != Some("ETARGET") { crate::diagnostics::npm_failure(code); }
-            Err(npm_install_failure(status, code))
-        }
+            let mut guard = reporter.0.lock().unwrap_or_else(|e|e.into_inner());
+            if let Some(p) = guard.as_mut() {
+                p.npm_exit_code = status.code();
+                if p.npm_failure.is_none() && status.code()==Some(134) { p.npm_failure = Some("NPM_EXIT_134"); }
+                crate::diagnostics::note("npm-failure",format!("exit={:?}; code={}; category={}",
+                    status.code(),p.npm_error_code.unwrap_or("-"),p.npm_failure.unwrap_or("-")));
+                if !dependency_job && p.npm_error_code.is_some() { crate::diagnostics::npm_failure(p.npm_error_code); }
+                return Err(npm_install_failure(status,p.npm_error_code.or(p.npm_failure)));
+            }
+            Err(npm_install_failure(status,None))
+        },
         Ok(Err(_)) => Err("无法确认 npm 安装结果，请重试。".into()),
         Err(_) => {
             #[cfg(unix)]
@@ -1178,6 +1344,17 @@ pub(super) async fn run_install(
                 unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
             }
             let _ = child.kill().await;
+            if dependency_job {
+                let reason = if idle_expired { "idle" } else { "total" };
+                crate::diagnostics::note("npm-timeout", reason);
+                if let Some(p) = reporter.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() {
+                    p.npm_failure = Some(if idle_expired { "IDLE_TIMEOUT" } else { "TOTAL_TIMEOUT" });
+                }
+                if idle_expired {
+                    return Err("npm 安装超时，连续 10 分钟未检测到依赖写入或下载、脚本完成。请查看诊断日志。".into());
+                }
+                return Err("npm 安装超时，依赖阶段已达到 30 分钟上限。请查看诊断日志。".into());
+            }
             Err("npm 安装超时，请检查网络与依赖下载后重试。".into())
         }
     }
@@ -1404,6 +1581,61 @@ async fn seed_dependencies(package: &Path, root: &Path, reporter: &InstallReport
     Ok(Some(original))
 }
 
+// Check actual installed versions and layout, including nested packages.
+// A registry lock from a different installation is insufficient on its own.
+fn matches_locked_modules(pkg: &Path, lock: &Value) -> bool {
+    use std::collections::HashSet;
+    let planned=dependency_paths(lock);
+    if planned.is_empty() { return false; }
+    let mut expected=HashSet::new();
+    for path in planned {
+        let Some(name)=path.to_str() else {return false};
+        let meta=&lock["packages"][name];
+        let dir=pkg.join(&path);
+        if !dir.exists() && meta["optional"]==true {continue;}
+        let Ok(bytes)=fs::read(dir.join("package.json")) else {return false};
+        let Ok(actual)=serde_json::from_slice::<Value>(&bytes) else {return false};
+        let Some(version)=meta["version"].as_str() else {return false};
+        let module=meta["name"].as_str().unwrap_or_else(||name.rsplit("node_modules/").next().unwrap_or(""));
+        if actual["version"]!=version || actual["name"]!=module {return false;}
+        expected.insert(dir);
+    }
+    let mut dirs=vec![pkg.join("node_modules")];
+    while let Some(dir)=dirs.pop() {
+        let Ok(entries)=fs::read_dir(dir) else {return false};
+        for entry in entries {
+            let Ok(entry)=entry else {return false};
+            let name=entry.file_name();
+            let name=name.to_string_lossy();
+            if name==".bin" || name==".package-lock.json" {continue;}
+            if !entry.file_type().is_ok_and(|t|t.is_dir()) {return false;}
+            let path=entry.path();
+            if name.starts_with('@') {dirs.push(path);continue;}
+            if !expected.remove(&path) {return false;}
+            if path.join("node_modules").exists() { dirs.push(path.join("node_modules")); }
+        }
+    }
+    expected.is_empty()
+}
+
+async fn verify_existing_modules(node:&Path, package:&Path) -> bool {
+    let pkg=package.to_owned();
+    let matched=tokio::task::spawn_blocking(move || {
+        let bytes=fs::read(pkg.join("npm-shrinkwrap.json")).ok()?;
+        let lock=serde_json::from_slice(&bytes).ok()?;
+        Some(matches_locked_modules(&pkg,&lock))
+    }).await.ok().flatten()==Some(true);
+    if !matched {return false;}
+    let Ok(mut probe)=command_for_node(node) else {return false};
+    probe.current_dir(package).args(["-e",r#"
+        const deps=require('./package.json').dependencies || {};
+        if(deps['better-sqlite3']) new (require('better-sqlite3'))(':memory:').close();
+        if(deps['node-pty']) require('node-pty');
+        if(deps.bcrypt) require('bcrypt').hashSync('test',4);
+    "#]);
+    run(probe,Duration::from_secs(15),"验证旧版原生模块兼容性").await.is_ok()
+}
+
 pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>, reinstall: bool) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
@@ -1430,7 +1662,15 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         .map_err(crate::error)?;
     reporter.phase("downloading");
     download(response,&release, archive.as_file_mut(), reporter).await?;
-    let (node, _, _) = ensure_runtime(home, Some(reporter)).await?;
+    let (node, node_version, npm_version) = ensure_runtime(home, Some(reporter)).await?;
+    let mut identity = command_for_node(&node)?;
+    identity.args(["-p", "process.platform+'-'+process.arch+'-'+process.versions.modules"]);
+    let runtime = run(identity,Duration::from_secs(5),"检测 Node.js 模块兼容性").await.ok()
+        .map(|abi|format!("{node_version}-{abi}"));
+    let mut may_restore = changed && !reinstall;
+    let mut reused = false;
+    let mut reuse_key = None;
+    let mut isolated_retry = false;
     reporter.phase("dependencies");
     let started = Instant::now();
     let mut refresh = false;
@@ -1463,19 +1703,49 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         run(tar, Duration::from_secs(60), "解压已校验的 CloudCLI 安装包").await?;
         let extracted = unpack.path().join("package");
         let locked = extracted.join("npm-shrinkwrap.json").is_file();
-        let native = prebuild::Prebuild::prepare(root, &node, home, &extracted, locked, reporter).await?;
-        reporter.phase("dependencies");
-        if native.is_some() {
-            // 先解出依赖，禁止 SQLite 的安装脚本在缓存异常时自行回退到 node-gyp。
-            npm.arg("--ignore-scripts");
-        }
+        let native;
         let package = package_dir(stage.path());
         let mut original = None;
         let mut saved_lock = None;
+        let mut incremental = false;
         if locked {
             fs::create_dir_all(package.parent().ok_or("安装路径无效")?).map_err(crate::error)?;
             fs::rename(extracted, &package).map_err(crate::error)?;
-            verify_package(stage.path(), &release.version)?;
+            let entry = verify_package(stage.path(), &release.version)?;
+            reuse_key = runtime.as_ref().and_then(|v|crate::dependency_cache::key(&package,v,&npm_version));
+            if may_restore {
+                may_restore = false;
+                if let (Some(previous),Some(key)) = (&active,&reuse_key) {
+                    let old = package_dir(&root.join(&previous.directory));
+                    let dir = previous.directory.clone();
+                    let (base,dst,key) = (root.to_owned(),package.clone(),key.clone());
+                    reporter.seed_event("checkingLocalTree");
+                    let staged=tokio::task::spawn_blocking(move ||
+                        crate::dependency_cache::stage_existing(&base,&old,&dir,&dst,&key,true)).await.ok().flatten();
+                    let inspect=staged==Some(crate::dependency_cache::Reuse::Inspect);
+                    if inspect { reporter.seed_event("inspectLegacy"); }
+                    if staged==Some(crate::dependency_cache::Reuse::Exact)
+                        || (inspect && verify_existing_modules(&node,&package).await) {
+                        let probe = tempfile::tempdir_in(root).map_err(crate::error)?;
+                        if validate_candidate(&node,probe.path(),&entry,&release.version).await.is_ok() {
+                            reporter.seed_event("localTreeReady");
+                            reused = true;
+                            break stage;
+                        }
+                        reporter.seed_event("localTreeFallback");
+                        continue;
+                    }
+                    if inspect {
+                        incremental=true;
+                        reporter.seed_event("incrementalInstall");
+                        let _=fs::remove_file(package.join("node_modules/.package-lock.json"));
+                    } else { reporter.seed_event("localTreeFallback"); }
+                }
+            }
+            // Never contact a prebuild source on a fully reusable upgrade.
+            native = prebuild::Prebuild::prepare(root, &node, home, &package, true, reporter).await?;
+            reporter.phase("dependencies");
+            if native.is_some() { npm.arg("--ignore-scripts"); }
             let manifest = package.join("package.json");
             let bytes = fs::read(&manifest).map_err(crate::error)?;
             let mut meta: Value = serde_json::from_slice(&bytes).map_err(crate::error)?;
@@ -1494,17 +1764,35 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     _ => { reporter.seed_event("seedFallback"); }
                 }
             }
-            npm.args(["ci", "--omit=dev", "--global=false", "--prefix"])
-                .arg(&package).current_dir(&package);
+            if incremental {
+                npm.args(["install","--no-save","--omit=dev","--global=false","--prefix"]).arg(&package).current_dir(&package);
+            } else {
+                npm.args(["ci", "--omit=dev", "--global=false","--prefix"]).arg(&package).current_dir(&package);
+            }
         } else {
+            native = prebuild::Prebuild::prepare(root, &node, home, &extracted, false, reporter).await?;
+            reporter.phase("dependencies");
+            if native.is_some() { npm.arg("--ignore-scripts"); }
             npm.args(["install", "--global", "--prefix"]).arg(stage.path())
                 .arg(archive.path()).current_dir(stage.path());
         }
+        // Keep the original shared cache by default. A failed Windows npm
+        // process gets one bounded retry in a clean stage with isolated cache.
+        let scratch = if isolated_retry { Some(tempfile::tempdir_in(root).map_err(crate::error)?) } else { None };
+        if let Some(tmp) = &scratch {
+            npm.arg("--cache").arg(tmp.path()).args(["--maxsockets=2","--update-notifier=false"]);
+            npm.env("UV_THREADPOOL_SIZE","2");
+        } else if let Some(cache) = crate::dependency_cache::local_cache(root) {
+            npm.arg("--cache").arg(cache);
+        }
         npm.args(["--no-audit", "--no-fund", "--loglevel=info", "--foreground-scripts", "--timing"]);
-        let remaining = Duration::from_secs(600).saturating_sub(started.elapsed());
+        let remaining = DEPENDENCY_MAX.saturating_sub(started.elapsed());
         if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
         reporter.npm_attempt(refresh);
-        if locked { reporter.locked_install(); }
+        if incremental {
+            reporter.locked_install();
+            reporter.seed_event("incrementalInstall");
+        } else if locked { reporter.locked_install(); }
         else if let Some(p) = reporter.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.install_mode = Some("legacyInstall");
             InstallReporter::append(p, "legacyInstall");
@@ -1520,12 +1808,34 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                 let seed_dir=package.join(".verified-seed");
                 if seed_dir.exists() { fs::remove_dir_all(seed_dir).map_err(crate::error)?; }
                 if let Some((manifest, bytes)) = original { fs::write(manifest, bytes).map_err(crate::error)?; }
+                if incremental {
+                    let probe=tempfile::tempdir_in(root).map_err(crate::error)?;
+                    let entry=verify_package(stage.path(),&release.version)?;
+                    if !verify_existing_modules(&node,&package).await ||
+                        validate_candidate(&node,probe.path(),&entry,&release.version).await.is_err() {
+                        reporter.seed_event("localTreeFallback");
+                        continue;
+                    }
+                    reused=true;
+                    reporter.seed_event("incrementalReady");
+                }
                 break stage;
             },
             Err(error) => {
+                if incremental && !error.contains("超时") && started.elapsed()<DEPENDENCY_MAX.saturating_sub(Duration::from_secs(60)) {
+                    reporter.seed_event("localTreeFallback");
+                    continue;
+                }
                 let code = reporter.snapshot().and_then(|p|p.npm_error_code);
-                if locked || refresh || code != Some("ETARGET") || started.elapsed() >= Duration::from_secs(570) {
-                    if code == Some("ETARGET") { crate::diagnostics::npm_failure(code); }
+                if cfg!(windows) && locked && !isolated_retry && code.is_none()
+                    && reporter.snapshot().is_some_and(|p|p.npm_failure==Some("NPM_EXIT_134"))
+                    && started.elapsed() < DEPENDENCY_MAX.saturating_sub(Duration::from_secs(60)) {
+                    isolated_retry = true;
+                    reporter.seed_event("npmIsolatedRetry");
+                    continue;
+                }
+                if locked || refresh || code != Some("ETARGET") || started.elapsed() >= DEPENDENCY_MAX.saturating_sub(Duration::from_secs(30)) {
+                    if code.is_some() { crate::diagnostics::npm_failure(code); }
                     return Err(error);
                 }
                 refresh = true;
@@ -1535,8 +1845,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
     reporter.phase("verifying");
     let entry = verify_package(stage.path(), &release.version)?;
     let probe_home = tempfile::tempdir_in(root).map_err(crate::error)?;
-    validate_candidate(&node, probe_home.path(), &entry, &release.version).await?;
-    reporter.phase("activating");
+    if !reused { validate_candidate(&node, probe_home.path(), &entry, &release.version).await?; }
     let active = Installed {
         version: release.version,
         directory: stage
@@ -1546,6 +1855,12 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             .to_string_lossy()
             .into_owned(),
     };
+    if let Some(key) = reuse_key {
+        let (base,dir,package) = (root.to_owned(),active.directory.clone(),package_dir(stage.path()));
+        reporter.phase("indexingDependencies");
+        let _ = tokio::task::spawn_blocking(move || crate::dependency_cache::remember(&base,&package,&dir,&key)).await;
+    }
+    reporter.phase("activating");
     let mut record = tempfile::NamedTempFile::new_in(root).map_err(crate::error)?;
     serde_json::to_writer(&mut record, &active).map_err(crate::error)?;
     record.as_file().sync_all().map_err(crate::error)?;
@@ -1589,10 +1904,10 @@ mod tests {
     fn npm_failure_preserves_the_actual_error_category() {
         for (code, expected) in [
             (None, "NPM_DEPENDENCY"),
-            (Some("ERESOLVE"), "NPM_DEPENDENCY"),
+            (Some("ERESOLVE"), "ERESOLVE"),
             (Some("ENOSPC"), "ENOSPC"),
             (Some("EACCES"), "EACCES"),
-            (Some("E403"), "AUTHORIZATION"),
+            (Some("E403"), "E403"),
         ] {
             let message = super::npm_install_failure("exit code: 1", code);
             assert_eq!(crate::diagnostics::classify(&message), expected);
@@ -1631,6 +1946,57 @@ mod tests {
         assert!(args.contains(&"--fetch-retries=2"));
         assert!(!args.iter().any(|a| a.starts_with("--registry")));
         assert_eq!(npm.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn progress_extends_idle_window_but_never_total_budget() {
+        use std::time::Duration;
+        // At 600s with a successful response at 444s, 444s of idle allowance remain.
+        let secs = Duration::from_secs;
+        assert_eq!(super::dependency_budget(secs(1200), secs(156)), secs(444));
+        assert_eq!(super::dependency_budget(secs(1200), secs(600)), secs(0));
+        assert_eq!(super::dependency_budget(secs(3), secs(0)), secs(3));
+        assert_eq!(super::dependency_budget(secs(0), secs(0)), secs(0));
+        assert!(super::npm_completed_work(b"npm http fetch GET 200 https://example.test/ 1ms"));
+        assert!(super::npm_completed_work(b"npm http cache pkg 0ms (cache hit)"));
+        assert!(!super::npm_completed_work(b"npm http fetch GET 503 https://example.test/ 1ms"));
+        assert!(!super::npm_completed_work(b"npm http fetch GET https://example.test/ attempt 1 failed"));
+        let r = super::InstallReporter::default();
+        r.begin("test".into(), "1".into());
+        r.npm_attempt(false);
+        let before = r.snapshot().unwrap().progress_tick;
+        r.observe(b"npm notice still waiting");
+        r.sample_manifests(0, 10);
+        assert_eq!(r.snapshot().unwrap().progress_tick, before);
+    }
+
+    #[test]
+    fn dependency_progress_tracks_only_real_manifests() {
+        let lock = serde_json::json!({"packages": {
+            "": {}, "node_modules/@scope/one": {}, "node_modules/two": {"optional":true},
+            "node_modules/dev": {"dev":true}, "node_modules/other": {"os":["other-os"]},
+            "node_modules/link": {"link":true}, "node_modules/../escape": {}
+        }});
+        let paths = super::dependency_paths(&lock);
+        assert_eq!(paths.len(), 2);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("node_modules/@scope/one");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::count_manifests(root.path(), &paths), 0);
+        std::fs::write(dir.join("package.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, root.path().join("node_modules/two")).unwrap();
+        assert_eq!(super::count_manifests(root.path(), &paths), 1);
+        let reporter = super::InstallReporter::default();
+        reporter.begin("op".into(), "1".into());
+        reporter.phase("dependencies");
+        reporter.sample_manifests(1, 2);
+        let p = reporter.snapshot().unwrap();
+        assert_eq!((p.manifests_found, p.dependency_total, p.npm_output_at), (1, 2, 0));
+        reporter.sample_manifests(1, 2);
+        assert_eq!(reporter.snapshot().unwrap().updated_at, p.updated_at);
+        reporter.begin("next".into(), "2".into());
+        assert_eq!(reporter.snapshot().unwrap().manifests_found, 0);
     }
 
     #[test]
@@ -1776,7 +2142,7 @@ mod tests {
     // Exercise the normal installer without sharing a private build, a signing
     // key or a tenant profile with public CI. This fixture has no dependencies.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn local_package(version: &str, guarded: bool) -> Vec<u8> {
+    fn local_package(version: &str, guarded: bool, seed: Option<&Path>) -> Vec<u8> {
         let tmp = tempfile::tempdir().unwrap();
         let pkg = tmp.path().join("package");
         fs::create_dir_all(pkg.join(ENTRY).parent().unwrap()).unwrap();
@@ -1787,6 +2153,32 @@ mod tests {
             "name": PACKAGE, "version": version, "bin": {"cloudcli": ENTRY}
         });
         fs::write(pkg.join("package.json"), manifest.to_string()).unwrap();
+        if let Some(root) = seed {
+            use base64::Engine;
+            let dep = tmp.path().join("dep");
+            fs::create_dir_all(dep.join("package")).unwrap();
+            fs::write(dep.join("package/package.json"),br#"{"name":"fixture-dep","version":"1.0.0"}"#).unwrap();
+            assert!(Command::new("tar").current_dir(&dep)
+                .args(["-czf","dep.tgz","package"]).status().unwrap().success());
+            let blob = fs::read(dep.join("dep.tgz")).unwrap();
+            let sri = format!("sha512-{}",base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(&blob)));
+            let mut archive = vec![0u8;512];
+            archive[124..135].copy_from_slice(format!("{:011o}",blob.len()).as_bytes());
+            archive[156]=b'0';
+            archive.extend_from_slice(&blob);
+            archive.resize(archive.len().div_ceil(512)*512+1024,0);
+            let sha = Sha256::digest(&archive).iter().map(|b|format!("{b:02x}")).collect::<String>();
+            fs::create_dir_all(root.join("npm-seeds")).unwrap();
+            fs::write(root.join(format!("npm-seeds/{sha}.tar")),archive).unwrap();
+            fs::create_dir_all(pkg.join("scripts/release")).unwrap();
+            fs::write(pkg.join("scripts/release/npm-seed.json"),json!({"schema":1,"count":1,"sha256":sha}).to_string()).unwrap();
+            let mut meta = manifest.clone();
+            meta["dependencies"]=json!({"fixture-dep":"1.0.0"});
+            fs::write(pkg.join("package.json"),meta.to_string()).unwrap();
+            fs::write(pkg.join("npm-shrinkwrap.json"),json!({"name":PACKAGE,"version":version,"lockfileVersion":3,
+                "packages":{"":meta,"node_modules/fixture-dep":{"version":"1.0.0",
+                "resolved":"https://invalid.invalid/fixture-dep.tgz","integrity":sri}}}).to_string()).unwrap();
+        }
         let cli = r#"#!/usr/bin/env node
 const {version} = require('../../../../package.json');
 if (process.argv[2] === '--version') {
@@ -1812,6 +2204,52 @@ if (process.argv[2] === '--version') {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
+    fn locked_seed_install_upgrade_and_invalid_cache_fallback() {
+        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            && env::var("LINGMIAO_TEST_NATIVE_INSTALL").as_deref() != Ok("1") { return; }
+        tauri::async_runtime::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            // Keep the same integrity across upgrades even if tar metadata changes.
+            let bytes = local_package("1.37.12.10",true,Some(root));
+            let work = tempfile::tempdir().unwrap();
+            fs::write(work.path().join("input.tgz"),bytes).unwrap();
+            assert!(Command::new("tar").current_dir(work.path()).args(["-xzf","input.tgz"]).status().unwrap().success());
+            for (i,version) in ["1.37.12.10","1.37.12.11","1.37.12.12","1.37.12.13","1.37.12.14"].into_iter().enumerate() {
+                for name in ["package/package.json","package/npm-shrinkwrap.json"] {
+                    let path = work.path().join(name);
+                    let data = fs::read_to_string(&path).unwrap().replace("1.37.12.10",version).replace("1.37.12.11",version).replace("1.37.12.12",version).replace("1.37.12.13",version);
+                    fs::write(path,data).unwrap();
+                }
+                assert!(Command::new("tar").current_dir(work.path()).args(["-czf","out.tgz","package"]).status().unwrap().success());
+                let data=fs::read(work.path().join("out.tgz")).unwrap();
+                let release = Release {version:version.into(),sha256:Sha256::digest(&data).iter().map(|b|format!("{b:02x}")).collect::<String>()};
+                let response=reqwest::Response::from(tauri::http::Response::new(data));
+                let reporter=InstallReporter::default();
+                reporter.begin("locked".into(),version.into());
+                let item=install_with_progress(root,root,version,release,response,&reporter,None).await.unwrap();
+                let p=reporter.snapshot().unwrap();
+                if i==1 || i==3 { assert_eq!(p.seed_status,Some("localTreeReady")); assert!(p.install_mode.is_none()); }
+                else if i==4 { assert_eq!(p.seed_status,Some("incrementalReady")); }
+                else { assert_eq!(p.install_mode,Some("lockedInstall")); assert_eq!(p.seed_matches,1); }
+                let dep=package_dir(&root.join(item.directory)).join("node_modules/fixture-dep/package.json");
+                assert!(fs::read_to_string(&dep).unwrap().contains("fixture-dep"));
+                if i==1 { fs::write(&dep,"corrupt").unwrap(); }
+                if i==2 || i==3 { fs::remove_file(root.join("npm-seeds/installed-tree-v1.json")).unwrap(); }
+                if i==3 { fs::remove_dir_all(dep.parent().unwrap()).unwrap(); }
+            }
+            let reporter=InstallReporter::default();
+            reporter.begin("exit".into(),"1".into());
+            let mut cmd=node_command(root).await.unwrap();
+            cmd.args(["-e","process.exit(134)"]);
+            let failure=run_install(cmd,Duration::from_secs(10),&reporter,"fixture").await.unwrap_err();
+            assert_eq!(reporter.snapshot().unwrap().npm_exit_code,Some(134));
+            assert_eq!(crate::diagnostics::classify(&failure),"NPM_EXIT_134");
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
     fn native_install_upgrade_and_failed_update_preserve_working_copy() {
         if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
             && env::var("LINGMIAO_TEST_NATIVE_INSTALL").as_deref() != Ok("1")
@@ -1819,7 +2257,7 @@ if (process.argv[2] === '--version') {
             return;
         }
         async fn attempt(root: &Path, version: &str, guarded: bool, corrupt: bool) -> Result<Installed, String> {
-            let mut bytes = local_package(version, guarded);
+            let mut bytes = local_package(version, guarded, None);
             let sha256 = Sha256::digest(&bytes).iter()
                 .map(|b| format!("{b:02x}")).collect::<String>();
             if corrupt {

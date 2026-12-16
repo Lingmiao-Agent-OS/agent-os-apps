@@ -147,8 +147,10 @@ try{
             }
             if(args.channel==='preview')return {currentVersion:'1.0.0',latestVersion:null,available:false,supported:true,platform:'Windows x64'};
             return {currentVersion:'1.0.0',latestVersion:'1.1.0',available:true,supported:true,platform:'macOS ARM64',size:6291456,sha256:'a'.repeat(64)};
-          case 'cloudcli_install_progress':return window.__flags.installing
-            ?{version:'1.37.12.1',phase:'downloading',running:true,startedAt:Date.now()-1000,updatedAt:Date.now(),receivedBytes:20,totalBytes:100,activity:[]}:null;
+          case 'clear_cloudcli_dependency_cache':return null;
+          case 'cloudcli_install_progress':return window.__flags.dependencyFixture || (window.__flags.installing
+            ?{version:'1.37.12.1',phase:'downloading',running:true,startedAt:Date.now()-1000,updatedAt:Date.now(),receivedBytes:20,totalBytes:100,activity:[]}
+            :window.__flags.installed?{version:'1.37.12.1',phase:'complete',running:false,startedAt:Date.now()-1000,updatedAt:Date.now(),activity:[]}:null);
           case 'cloudcli_install':
             window.__flags.installing=true;await gate('install');window.__flags.installing=false;window.__flags.installed=true;window.__flags.runtimeReady=true;return '1.37.12.1';
           case 'desktop_update_progress':return window.__flags.downloading
@@ -348,6 +350,10 @@ try{
     await visible(page,'#delivery-form');
     await page.locator('#delivery-serial').fill('synthetic-serial');
     await page.locator('#delivery-activate').click();
+    await page.locator('#clear-cloudcli-cache').click({timeout:5000});
+    await includes(page,'#update-warning','系统 npm 缓存');
+    await page.locator('#update-accept').click();
+    await includes(page,'#cloudcli-cache-result','依赖缓存已清理');
     await includes(page,'#installRelease','自动准备 Node.js');
     assert.equal(await page.locator('#installRelease').isDisabled(),false);
     await page.locator('#installRelease').click();
@@ -565,6 +571,22 @@ try{
     await page.locator('#installRelease').click();
     await page.waitForFunction(()=>typeof window.__gates.install==='function');
     await visible(page,'#install-progress');
+    await page.evaluate(()=>{const now=Date.now();window.__flags.dependencyFixture={
+      phase:'dependencies',version:'1.37.12.22',running:true,startedAt:now-392000,dependencyStart:now-383000,
+      updatedAt:now-242000,filesChangedAt:now-242000,npmOutputAt:now-242000,scannedAt:now,progressAt:now-242000,idleLimitSecs:600,totalLimitSecs:1800,
+      manifestsFound:375,dependencyTotal:500,installMode:'lockedInstall',activity:[]};});
+    await includes(page,'#dependency-count','375 / 500');
+    await includes(page,'#dependency-warning','诊断日志');
+    await includes(page,'#install-detail','整个阶段最多 30 分钟');
+    assert.equal(await page.locator('#install-bar').evaluate(n=>n.value),75);
+    await page.evaluate(()=>Object.assign(window.__flags.dependencyFixture,{manifestsFound:400,progressAt:Date.now(),updatedAt:Date.now(),filesChangedAt:Date.now()}));
+    await includes(page,'#dependency-count','400 / 500');
+    await hidden(page,'#dependency-warning');
+    await page.evaluate(()=>Object.assign(window.__flags.dependencyFixture,{phase:'failed',running:false,npmExitCode:134,npmFailure:'NPM_EXIT_134'}));
+    await includes(page,'#install-detail','npm 退出码 134');
+    await includes(page,'#install-detail','具体原因未确认');
+    await page.evaluate(()=>delete window.__flags.dependencyFixture);
+    await hidden(page,'#dependency-coverage');
     await page.locator('#tab-general').click();await visible(page,'#preferences');
     await page.locator('#tab-workbench').click();await visible(page,'#install-progress');
     await page.locator('#back').click();await hidden(page,'#panel');

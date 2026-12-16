@@ -50,7 +50,7 @@ impl Prebuild {
             .arg(package).arg(&self.cache).arg(self.stage.path());
         if mode == "stage" {
             cmd.arg(native_tar()?);
-        } else {
+        } else if !self.cache.parent().is_some_and(|base|crate::dependency_cache::local_cache(base).is_some()) {
             cmd.args(npm_caches(home));
         }
         let output = run(cmd, Duration::from_secs(25), "核对 SQLite 预编译包").await
@@ -140,9 +140,12 @@ impl Prebuild {
                 "--loglevel=info", "--foreground-scripts", "--prefix"])
             .arg(package);
         reporter.phase("dependencies");
-        let remaining = Duration::from_secs(600).saturating_sub(started.elapsed());
+        let remaining = DEPENDENCY_MAX.saturating_sub(started.elapsed());
         if remaining.is_zero() { return Err("npm 安装超时，已保留下载缓存，请重试。".into()); }
-        run_install(npm, remaining, reporter, "完成 CloudCLI 依赖安装").await?;
+        if let Err(e) = run_install(npm, remaining, reporter, "完成 CloudCLI 依赖安装").await {
+            if let Some(code)=reporter.snapshot().and_then(|p|p.npm_error_code) { crate::diagnostics::npm_failure(Some(code)); }
+            return Err(e);
+        }
         fs::write(manifest, original).map_err(crate::error)
     }
 }

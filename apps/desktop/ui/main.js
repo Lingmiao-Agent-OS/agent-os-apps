@@ -154,10 +154,10 @@ function releaseDetails(prefix,info){
     ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
   $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
 }
-const installLabels={legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',
+const installLabels={
   nativeChecking:'检查 SQLite 版本和预编译缓存',nativeDownloading:'下载 SQLite 预编译包',nativeVerifying:'校验并加载 SQLite 原生模块',
   nativeCacheHit:'已复用校验通过的 SQLite 预编译包',nativeRetry:'正在重新下载 SQLite 预编译包',nativeVerified:'SQLite 预编译包校验通过',nativeCacheSkipped:'本次使用临时副本，未能保留 SQLite 缓存',
-  dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
+inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
 function notice(msg,err=false){$('notice').textContent=String(msg||'');$('notice').dataset.error=String(err);}
@@ -672,6 +672,7 @@ function showCloudcli(){
   $('start').textContent=running?'连接本机':'启动本机';
   $('start').disabled=busy||(!installedVersion&&!externalDetected&&!running);
   $('checkRelease').disabled=busy||checkingCloudcli||installRequested;
+  $('clear-cloudcli-cache').disabled=busy||Boolean(installSnapshot?.running)||installRequested;
   $('installRelease').disabled=!candidate||busy||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
   $('installRelease').textContent=candidate?(candidate.downgradeFrom?'回退至正式版 ':installedVersion?'更新至 ':externalDetected||running?'安装托管版 ':'安装 ')+candidate.version+(runtime.problem?'（自动准备 Node.js）':''):installedVersion?'更新 CloudCLI':externalDetected||running?'安装托管版':'安装 CloudCLI';
 }
@@ -982,26 +983,59 @@ function renderInstallProgress(p){
   $('install-elapsed').textContent=Math.max(0,Math.floor((end-p.startedAt)/1000))+' 秒';
   const bar=$('install-bar');
   const transfer=['downloading','runtime','nativeDownloading'].includes(p.phase) || (p.phase==='dependencies' && p.seedStatus==='seedChecking');
-  if(transfer && p.totalBytes>0){
+  const tracked=p.running&&p.phase==='dependencies'&&!transfer&&p.dependencyTotal>0;
+  const age=at=>Math.max(0,Math.floor((end-at)/1000));
+  const coverage=$('dependency-coverage');
+  const warning=$('dependency-warning');
+  coverage.hidden=!tracked;
+  warning.hidden=true;
+  bar.setAttribute('aria-label',tracked?'依赖清单写入比例':'当前阶段进度');
+  if(tracked){
+    const found=p.manifestsFound||0;
+    const percent=Math.min(100,100*found/p.dependencyTotal);
+    bar.value=percent;
+    $('dependency-count').textContent='已检测到 '+found+' / '+p.dependencyTotal+' 个依赖清单';
+    $('dependency-percent').textContent=Math.floor(percent)+'%';
+    const files=p.filesChangedAt?'文件数量上次变化在 '+age(p.filesChangedAt)+' 秒前':'尚未检测到依赖清单写入';
+    const output=p.npmOutputAt?'npm 上次输出在 '+age(p.npmOutputAt)+' 秒前':'等待 npm 首次输出';
+    $('dependency-sample').textContent=files+' · '+output+(p.scannedAt&&age(p.scannedAt)>15?' · 文件扫描延迟':'');
+  }else if(transfer && p.totalBytes>0){
     bar.value=Math.min(100,100*p.receivedBytes/p.totalBytes);
   }else if(p.phase==='complete'){bar.value=100;}
   else if(!p.running){bar.value=0;}
   else{bar.removeAttribute('value');}
   const quiet=Math.max(0,Math.floor((Date.now()-p.updatedAt)/1000));
+  const idle=p.progressAt?age(p.progressAt):quiet;
+  const totalLeft=p.dependencyStart&&p.totalLimitSecs?Math.max(0,p.totalLimitSecs-age(p.dependencyStart)):null;
+  if(p.running&&p.phase==='dependencies'&&!transfer&&idle>=30){
+    warning.hidden=false;
+    const remaining=p.progressAt&&p.idleLimitSecs?Math.min(totalLeft??Infinity,Math.max(0,p.idleLimitSecs-idle)):totalLeft;
+    warning.textContent='已 '+idle+' 秒未检测到新的依赖写入、下载或脚本完成。'
+      +(idle>=120?'可能在等待网络或原生模块编译，可先查看诊断日志，确认下载是否反复失败。':'仍在等待当前步骤。')
+      +(remaining===null?'':remaining?'若无新进展，约 '+remaining+' 秒后超时。':'正在等待安装进程退出。');
+  }
   const seconds=(end-p.downloadStart)/1000;
   const speed=seconds>=1&&p.receivedBytes?' · 平均 '+(p.receivedBytes/1048576/seconds).toFixed(2)+' MiB/s':'';
   const last=p.activity?.at(-1);
   const activity=(e)=>(installLabels[e.kind]||'安装进程活动')+(e.package?' · '+e.package:'');
   const info=[];
   if(p.phase==='dependencies'){
-    if(p.installMode)info.push(installLabels[p.installMode]);
+    if(p.installMode)info.push(installLabels[p.seedStatus==='incrementalInstall'?'incrementalInstall':p.installMode]);
     if(p.seedStatus)info.push(p.seedMatches?'公共缓存匹配 '+p.seedMatches+' 项':installLabels[p.seedStatus]);
     if(p.installMode)info.push('npm 获取记录 '+(p.npmFetches||0)+' 次，缓存命中 '+(p.npmHits||0)+' 次，请求尝试失败 '+(p.npmFailures||0)+' 次');
     if(last&&last.kind!==p.seedStatus&&last.kind!==p.installMode)info.push('最近活动 '+activity(last));
-    if(p.dependencyStart)info.push('依赖阶段已用 '+Math.max(0,Math.floor((end-p.dependencyStart)/1000))+' 秒 / 600 秒');
+    if(p.dependencyStart)info.push('依赖阶段已用 '+age(p.dependencyStart)+' 秒');
+    if(p.idleLimitSecs&&p.totalLimitSecs)info.push('连续 '+p.idleLimitSecs/60+' 分钟无进展超时，整个阶段最多 '+p.totalLimitSecs/60+' 分钟');
   }
   if(transfer&&p.receivedBytes)info.push((p.receivedBytes/1048576).toFixed(1)+' MiB'+(p.totalBytes?' / '+(p.totalBytes/1048576).toFixed(1)+' MiB':'')+speed);
-  if(p.running&&(transfer||p.phase==='dependencies'))info.push(quiet>=30?'已 '+quiet+' 秒无新活动，仍在等待当前步骤':'上次活动距今 '+quiet+' 秒');
+  if(p.running&&(transfer||(p.phase==='dependencies'&&!tracked&&quiet<30)))info.push(quiet>=30?'已 '+quiet+' 秒无新活动，仍在等待当前步骤':'上次活动距今 '+quiet+' 秒');
+  if(p.phase==='failed'){
+    if(Number.isInteger(p.npmExitCode)) info.push('npm 退出码 '+p.npmExitCode);
+    if(p.npmErrorCode)info.push(p.npmErrorCode);
+    const reasons={NPM_EXIT_134:'安装进程异常退出，具体原因未确认',NODE_OOM:'Node.js 内存不足',NODE_ASSERT:'安装进程断言失败',NODE_FATAL:'Node.js 严重错误',IDLE_TIMEOUT:'连续 10 分钟无进展，安装超时',TOTAL_TIMEOUT:'依赖安装达到 30 分钟上限'};
+    if(reasons[p.npmFailure])info.push(reasons[p.npmFailure]);
+    if(info.length)info.push('未切换版本，请查看诊断日志');
+  }
   $('install-detail').textContent=info.length?info.join(' · '):['downloading','runtime','nativeDownloading'].includes(p.phase)
     ? (p.receivedBytes/1048576).toFixed(1)+' MB'+(p.totalBytes?' / '+(p.totalBytes/1048576).toFixed(1)+' MB':'')
     : p.running?(quiet>=30?'最近 '+quiet+' 秒暂无新活动；仍在等待安装进程。':'正在执行当前阶段，依赖安装无法预估总量。')
@@ -1028,6 +1062,8 @@ async function installWorkbench(fromWizard=false,reinstall=false){
   installRequested=true;
   $('install-progress').hidden=false;
   $('install-phase').textContent='检查环境与版本';
+  $('dependency-coverage').hidden=true;
+  $('dependency-warning').hidden=true;
   $('install-bar').removeAttribute('value');showCloudcli();renderMaintenanceControls();
   try{
     const version=await invoke('cloudcli_install',reinstall?{selection,reinstall:true}:{selection});
@@ -1045,6 +1081,15 @@ async function installWorkbench(fromWizard=false,reinstall=false){
   }
 }
 $('installRelease').onclick=()=>void installWorkbench();
+$('clear-cloudcli-cache').onclick=()=>run(async()=>{
+  if(!await confirmUpdate('清理 CloudCLI 依赖缓存','删除灵妙专用的依赖下载缓存和复用记录。保留已安装版本、项目、配置和系统 npm 缓存。下次安装将重新下载依赖。','清理缓存'))return;
+  const status=$('cloudcli-cache-result');
+  status.textContent='正在清理…';
+  try{
+    await invoke('clear_cloudcli_dependency_cache');
+    status.textContent='依赖缓存已清理。需要重装时，请在本机环境中选择 CloudCLI 重装。';
+  }catch(e){status.textContent='清理失败，请确认当前没有正在运行的安装任务。';}
+});
 async function local(cmd){
   notice(cmd==='start_local'?'正在启动本机服务……':'正在查找本机实例……');
   $('service-result').textContent='';
@@ -1880,4 +1925,3 @@ $('agent-accept').onclick=()=>{const request=serviceRequest;
   if(request)void run(()=>controlService(request));
   else void agentAction(pendingAction);};
 $('agent-cancel').onclick=()=>$('agent-confirm').close();
-

@@ -101,6 +101,13 @@ function stageBinary(pkg, stage, tar) {
     fs.mkdirSync(directory, {recursive: true});
     if (fs.realpathSync(directory) !== directory) throw Error('lock');
   }
+  // Incremental installs can already have a binary in the private stage.
+  let existing;
+  try { existing=fs.lstatSync(target); } catch(e) { if(e.code!=='ENOENT') throw e; }
+  if (existing) {
+    if (!existing.isFile()) throw Error('lock');
+    fs.unlinkSync(target);
+  }
   fs.writeFileSync(target, binary, {flag: 'wx'});
   require(target);
   // 保留显式 install，删除该字段会触发 npm 针对 binding.gyp 的隐式编译。
