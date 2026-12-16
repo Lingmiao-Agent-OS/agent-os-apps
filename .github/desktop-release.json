@@ -1,10 +1,8 @@
 {
-  "version": "1.2.24",
+  "version": "1.2.25",
   "channel": "stable",
-  "source": "24b8e1d59fc919f64f73e50bd1fb4ce23624f221",
-  "macRun": "49735162193",
-  "windowsRun": "49736021576",
-  "releaseNotes": "灵妙 APP 1.2.24\n\n- 升级 CloudCLI 时检查已安装的托管依赖。兼容时复用，部分缺失或版本不同时先尝试增量安装，校验失败自动回退。增加清理依赖缓存入口，保留当前版本、登录资料和系统 npm 缓存。\n- 展示依赖清单写入数量、最近有效进展、等待时间及 npm 退出码。依赖阶段连续 10 分钟无进展才超时，总时限 30 分钟。Windows 遇到未分类的 npm 退出码 134 时可自动隔离重试一次。\n- macOS 的 ChatGPT 改用独立资料的标准 Chromium 窗口，让 Dock 可以恢复原窗口，保留地址栏和 Chromium 图标。首次切换请先保存工作，完全退出旧的专用 Chromium 再从灵妙打开。\n- APP 更新后可在工作台设置里单独升级 CloudCLI。",
-  "macSource": "2be240a6f026d90df491aef2ba1c29b72135574a",
-  "macHead": "3b68833c431aafc6260561ebd6ef43238d953831"
+  "source": "3c1696a5e39446de803ccddc52c0787b993c0641",
+  "macRun": "49741307163",
+  "windowsRun": "49741307071",
+  "releaseNotes": "灵妙 APP 1.2.25\n\n- 修复 CloudCLI 1.37.12.22 使用公共缓存时可能重新解析 react-grab 等依赖、导致 npm EUSAGE 的问题。沿用发行锁文件中的版本与校验值，保留现有依赖复用及增量安装。\n- Windows 和 macOS 按运行环境选择受支持的 SQLite 预编译文件，校验并加载后再启用新版本。需要时自动尝试官方源，失败保留旧版本。\n- 在 CloudCLI 安装进度旁直接查看、导出最近一次安装的诊断日志。环境初始化默认查看最近 1 小时，可切换到最近 24 小时。自动清理过期的本机诊断记录。\n- 更新灵妙后，请从工作台设置重新检查 CloudCLI 更新，无需先清缓存。"
 }
