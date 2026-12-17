@@ -1,11 +1,14 @@
 //! The shell can request an account or the current directory, never a token.
-//! Refresh credentials are bound to one IAM + Console pair inside the OS vault.
+//! Refresh credentials are bound to one IAM + Console pair inside the encrypted employee file.
+mod store;
+use store::Store;
 use super::*;
 use reqwest::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::de::DeserializeOwned;
 
-const STORAGE: &str = "无法访问系统凭据库，请解锁后重试。";
+const STORAGE: &str = "无法读取或保存本机企业凭据文件。";
+const MIGRATION: &str = "无法迁移旧版企业登录凭据。";
 const ACCESS_REJECTED: &str = "企业服务未接受当前访问凭证，请重试验证。";
 const EXPIRED: &str = "企业登录已失效，请重新登录。";
 pub(super) const RECOVERY_REQUIRED: &str = "企业续期结果无法确认，为保护账号安全，请重新验证企业账号。";
@@ -40,7 +43,7 @@ impl Profile {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     issuer: String,
@@ -53,62 +56,16 @@ struct Saved {
     refresh_pending: bool,
 }
 
-const SERVICE: &str = "com.lingmiaoai.cloudcli.shell.employee";
-const ACCOUNT: &str = "catalog-v1";
-
-fn vault() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, ACCOUNT)
-        .map_err(|_| STORAGE.into())
-}
-
-fn read(entry: &keyring::Entry) -> Result<Option<Saved>, String> {
-    match entry.get_secret() {
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err(STORAGE.into()),
-        Ok(raw) => serde_json::from_slice(&raw)
-            .map(Some)
-            .map_err(|_| STORAGE.into()),
-    }
-}
-// A single refresh transaction owns this handle. Never cache it between
-// rotations: the next transaction must reconcile with the latest durable grant.
-enum RotationTarget {
-    Entry,
-    #[cfg(target_os = "macos")]
-    Mac(security_framework::os::macos::keychain_item::SecKeychainItem),
-}
-
-fn load_for_rotation(entry: &keyring::Entry) -> Result<Option<(Saved, RotationTarget)>, String> {
-    #[cfg(target_os = "macos")]
-    if entry.get_credential().is::<keyring::macos::MacCredential>() {
-        use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
-        // Match keyring's default user domain and exact service/account. Its
-        // set_generic_password would read the secret again before EVERY write.
-        let chain = SecKeychain::default_for_domain(SecPreferencesDomain::User)
-            .map_err(|_| STORAGE)?;
-        return mac_rotation_record(&chain);
-    }
-    Ok(read(entry)?.map(|saved| (saved, RotationTarget::Entry)))
-}
-
-#[cfg(target_os = "macos")]
-fn mac_rotation_record(
-    chain: &security_framework::os::macos::keychain::SecKeychain,
-) -> Result<Option<(Saved, RotationTarget)>, String> {
-    match chain.find_generic_password(SERVICE, ACCOUNT) {
-        Ok((bytes, item)) => {
-            let saved = serde_json::from_slice(bytes.as_ref()).map_err(|_| STORAGE)?;
-            Ok(Some((saved, RotationTarget::Mac(item))))
+impl Saved {
+    fn validate(&self) -> Result<(Url, Url), String> {
+        let issuer = exact_https(&self.issuer, REALM)?;
+        let console = exact_https(&self.console, "/")?;
+        if issuer.origin() == console.origin() || !opaque(&self.refresh, 32768)
+            || self.username.trim().is_empty() || self.username.chars().count() > 255
+            || self.username.chars().any(char::is_control) {
+            return Err(EXPIRED.into());
         }
-        Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
-        Err(_) => Err(STORAGE.into()),
-    }
-}
-
-fn forget(entry: &keyring::Entry) -> Result<(), String> {
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err("企业凭据未能从系统凭据库移除，请解锁凭据库后重试退出。".into()),
+        Ok((issuer, console))
     }
 }
 
@@ -141,6 +98,7 @@ pub struct Diagnostics {
     remembered: bool,
     last_refresh_at: Option<u64>,
     profile_verified: bool,
+    legacy_cleanup: bool,
 }
 
 fn unix_seconds() -> Option<u64> {
@@ -163,8 +121,7 @@ struct Account {
     storage_paused: bool,
     offline_access: bool,
     last_demand: std::time::SystemTime,
-    #[cfg(test)]
-    test_vault: Option<keyring::Entry>,
+    store: Store,
     #[cfg(test)]
     fail_rotation_write_once: bool,
 }
@@ -208,12 +165,8 @@ fn rejection(status: StatusCode, profile: bool) -> &'static str {
 }
 
 impl Account {
-    fn from_saved(saved: Saved) -> Result<Self, String> {
-        let issuer = exact_https(&saved.issuer, REALM)?;
-        let console = exact_https(&saved.console, "/")?;
-        if issuer.origin() == console.origin() || !opaque(&saved.refresh, 32768) {
-            return Err(EXPIRED.into());
-        }
+    fn from_saved(saved: Saved, store: Store) -> Result<Self, String> {
+        let (issuer, console) = saved.validate()?;
         Ok(Self {
             client: http_client()?,
             issuer,
@@ -233,23 +186,13 @@ impl Account {
             storage_paused: false,
             offline_access: false,
             last_demand: std::time::SystemTime::now(),
-            #[cfg(test)]
-            test_vault: None,
+            store,
             #[cfg(test)]
             fail_rotation_write_once: false,
         })
     }
-    fn with_vault<T>(&self, action: impl FnOnce(&keyring::Entry) -> Result<T, String>) -> Result<T, String> {
-        #[cfg(test)]
-        if let Some(entry) = &self.test_vault { return action(entry); }
-        action(&vault()?)
-    }
 
     fn persist(&mut self, pending: bool) -> Result<(), String> {
-        self.persist_to(pending, &mut RotationTarget::Entry)
-    }
-
-    fn persist_to(&mut self, pending: bool, target: &mut RotationTarget) -> Result<(), String> {
         #[cfg(test)]
         if !pending && self.refresh_state == RefreshState::Persist && self.fail_rotation_write_once {
             self.fail_rotation_write_once = false;
@@ -266,21 +209,14 @@ impl Account {
             refresh: refresh.clone(),
             refresh_pending: pending,
         };
-        let bytes = serde_json::to_vec(&saved).map_err(|_| STORAGE)?;
-        // Never erase the last durable record on a write failure. In particular,
-        // keep the pending marker if a rotation succeeded but cannot be saved.
-        match target {
-            RotationTarget::Entry => self.with_vault(|entry| entry.set_secret(&bytes).map_err(|_| STORAGE.into()))?,
-            #[cfg(target_os = "macos")]
-            RotationTarget::Mac(item) => item.set_password(&bytes).map_err(|_| STORAGE)?,
-        }
+        self.store.write(&saved)?;
         self.remembered = true;
         Ok(())
     }
 
-    fn reconcile_vault(&mut self) -> Result<RotationTarget, String> {
-        if !self.remembered { return Ok(RotationTarget::Entry); }
-        let Some((saved, target)) = self.with_vault(load_for_rotation)? else {
+    fn reconcile_file(&mut self) -> Result<(), String> {
+        if !self.remembered { return Ok(()); }
+        let Some(saved) = self.store.read()? else {
             self.refresh_state = RefreshState::Expired;
             return Err(EXPIRED.into());
         };
@@ -298,7 +234,7 @@ impl Account {
         if self.refresh.as_deref() != Some(saved.refresh.as_str()) {
             self.refresh = Some(saved.refresh);
         }
-        Ok(target)
+        Ok(())
     }
 
     fn retry_later(&mut self) {
@@ -356,10 +292,10 @@ impl Account {
         Ok(())
     }
     async fn renew(&mut self) -> Result<(), String> {
-        self.renew_from(None).await
+        self.renew_from(false).await
     }
 
-    async fn renew_from(&mut self, fresh: Option<RotationTarget>) -> Result<(), String> {
+    async fn renew_from(&mut self, fresh: bool) -> Result<(), String> {
         if self.storage_paused { return Err(STORAGE.into()); }
         let result = self.rotate(fresh).await;
         if result.as_ref().err().map(String::as_str) == Some(STORAGE) {
@@ -368,7 +304,7 @@ impl Account {
         result
     }
 
-    async fn rotate(&mut self, fresh: Option<RotationTarget>) -> Result<(), String> {
+    async fn rotate(&mut self, fresh: bool) -> Result<(), String> {
         if let Some(err) = self.refresh_state.terminal() { return Err(err.into()); }
         if self.retry_after.is_some_and(|until| Instant::now() < until) {
             return Err(OFFLINE.into());
@@ -376,7 +312,7 @@ impl Account {
         self.retry_after = None;
         if self.refresh_state == RefreshState::Persist {
             // A network response already rotated the credential. Retry only
-            // the vault write, never the refresh request with the old token.
+            // the file write, never the refresh request with the old token.
             self.persist(false)?;
             self.refresh_state = RefreshState::Ready;
             self.last_refresh_at = unix_seconds();
@@ -391,17 +327,14 @@ impl Account {
         }
         // A cold restore has just validated this record under Host.catalog,
         // with no await or intervening operation. Later renewals always reload.
-        let mut target = match fresh {
-            Some(target) => target,
-            None => self.reconcile_vault()?,
-        };
+        if !fresh { self.reconcile_file()?; }
         let Some(refresh) = self.refresh.clone() else {
             self.refresh_state = RefreshState::Expired;
             return Err(EXPIRED.into());
         };
         // Journal BEFORE dispatch. If the process crashes after IAM consumes
         // the old grant, a future process must not replay it.
-        self.persist_to(true, &mut target)?;
+        self.persist(true)?;
         self.refresh_state = RefreshState::Uncertain;
         let endpoint = format!("{}/protocol/openid-connect/token", self.issuer);
         let response = match self.client.post(endpoint).form(&[
@@ -414,7 +347,7 @@ impl Account {
                 // Establishing the connection failed, so no grant was sent.
                 // Clear the journal durably before permitting any retry.
                 self.refresh_state = RefreshState::Persist;
-                self.persist_to(false, &mut target)?;
+                self.persist(false)?;
                 self.retry_later();
                 return Err(OFFLINE.into());
             }
@@ -439,7 +372,7 @@ impl Account {
         self.profile_pending = true;
         self.refresh_state = RefreshState::Persist;
         // Save the replacement before the independently fallible profile API.
-        self.persist_to(false, &mut target)?;
+        self.persist(false)?;
         self.refresh_state = RefreshState::Ready;
         self.last_refresh_at = unix_seconds();
         self.verify().await?;
@@ -476,6 +409,7 @@ pub struct Session {
     pub pending: Option<(Pending, String)>,
     account: Option<Account>,
     last_terminal: Option<Diagnostics>,
+    store: Store,
 }
 #[derive(Serialize)]
 pub struct Listing {
@@ -484,6 +418,10 @@ pub struct Listing {
 }
 
 impl Session {
+    pub(crate) fn new(local_data: &std::path::Path) -> Self {
+        Self { store: Store::new(local_data), ..Self::default() }
+    }
+
     pub fn signed_in(&self) -> bool {
         self.account.is_some()
     }
@@ -519,8 +457,7 @@ impl Session {
             storage_paused: false,
             offline_access,
             last_demand: std::time::SystemTime::now(),
-            #[cfg(test)]
-            test_vault: None,
+            store: self.store.clone(),
             #[cfg(test)]
             fail_rotation_write_once: false,
         };
@@ -539,19 +476,24 @@ impl Session {
             a.storage_paused = false;
             a.ensure_access(false).await.map(|_| a.signed_in())
         } else {
-            let loaded = vault().and_then(|entry| load_for_rotation(&entry));
-            let (saved, target) = match loaded {
-                Ok(Some(record)) => record,
+            let loaded = self.store.restore().and_then(|v|
+                v.map(|saved| Account::from_saved(saved, self.store.clone()).map_err(|_| STORAGE.to_string())).transpose());
+            let a = match loaded {
+                Ok(Some(account)) => self.account.insert(account),
                 other => {
                     self.last_terminal = Some(Diagnostics {
-                        state: if other.is_err() { "locked" } else { "missing" },
+                        state: match &other {
+                            Err(e) if e == MIGRATION => "migration",
+                            Err(_) => "locked",
+                            Ok(_) => "missing",
+                        },
                         remembered: false, last_refresh_at: None, profile_verified: false,
+                        legacy_cleanup: self.store.cleanup_needed(),
                     });
                     return other.map(|_| None);
                 }
             };
-            let a = self.account.insert(Account::from_saved(saved)?);
-            a.renew_from(Some(target)).await.map(|_| a.signed_in())
+            a.renew_from(true).await.map(|_| a.signed_in())
         };
         match result {
             Ok(poll) => { self.last_terminal = None; Ok(Some(poll)) },
@@ -621,12 +563,13 @@ impl Session {
     }
 
     pub fn diagnostics(&self) -> Diagnostics {
+        let legacy_cleanup = self.store.cleanup_needed();
         match self.account.as_ref() {
             Some(a) => Diagnostics {
                 state: if a.storage_paused { "locked" } else if a.refresh_state == RefreshState::Ready && a.profile_pending { "checking" } else { a.refresh_state.label() }, remembered: a.remembered,
-                last_refresh_at: a.last_refresh_at, profile_verified: !a.profile_pending,
+                last_refresh_at: a.last_refresh_at, profile_verified: !a.profile_pending, legacy_cleanup,
             },
-            None => self.last_terminal.clone().unwrap_or(Diagnostics { state: "inactive", remembered: false, last_refresh_at: None, profile_verified: false }),
+            None => self.last_terminal.clone().unwrap_or(Diagnostics { state: "inactive", remembered: false, last_refresh_at: None, profile_verified: false, legacy_cleanup }),
         }
     }
 
@@ -642,18 +585,19 @@ impl Session {
         // Never submit it to IAM again, or delete a newer credential over it.
         let uncertain = a.refresh_state == RefreshState::Uncertain;
         if !uncertain {
-            a.with_vault(|entry| {
-                if let Some(saved) = read(entry)? {
-                    if saved.issuer == a.issuer.as_str() && saved.console == a.console.as_str()
-                        && saved.username.eq_ignore_ascii_case(&a.profile.username)
-                        && Some(saved.refresh.as_str()) == a.refresh.as_deref() {
-                        forget(entry)?;
-                    }
+            if let Some(saved) = a.store.read()? {
+                if saved.issuer == a.issuer.as_str() && saved.console == a.console.as_str()
+                    && saved.username.eq_ignore_ascii_case(&a.profile.username)
+                    && Some(saved.refresh.as_str()) == a.refresh.as_deref() {
+                    a.store.clear()?;
                 }
-                Ok(())
-            })?;
+            }
         }
-        self.last_terminal = Some(Diagnostics { state: a.refresh_state.label(), remembered: uncertain && a.remembered, last_refresh_at: a.last_refresh_at, profile_verified: false });
+        self.last_terminal = Some(Diagnostics {
+            state: a.refresh_state.label(), remembered: uncertain && a.remembered,
+            last_refresh_at: a.last_refresh_at, profile_verified: false,
+            legacy_cleanup: self.store.cleanup_needed(),
+        });
         self.account = None;
         self.pending = None;
         Ok(())
@@ -686,17 +630,16 @@ impl Session {
     pub async fn logout(&mut self) -> Result<(), String> {
         self.pending = None;
         self.last_terminal = None;
-        let entry = vault()?;
         let saved = if self.account.is_none() {
-            read(&entry).ok().flatten()
+            self.store.read().ok().flatten()
         } else {
             None
         };
-        forget(&entry)?;
+        self.store.clear()?;
         if let Some(a) = self
             .account
             .take()
-            .or_else(|| saved.and_then(|s| Account::from_saved(s).ok()))
+            .or_else(|| saved.and_then(|s| Account::from_saved(s, self.store.clone()).ok()))
         {
             a.revoke().await;
         }
@@ -777,29 +720,26 @@ mod tests {
     }
 
     #[test]
-    fn vault_roundtrip_deletion_and_binding() {
-        let entry =
-            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
-        assert!(read(&entry).unwrap().is_none());
-        entry
-            .set_secret(&serde_json::to_vec(&sample()).unwrap())
-            .unwrap();
-        let mut saved = read(&entry).unwrap().unwrap();
+    fn encrypted_file_roundtrip_deletion_and_binding() {
+        let store = Store::fixture();
+        assert!(store.read().unwrap().is_none());
+        store.write(&sample()).unwrap();
+        let mut saved = store.read().unwrap().unwrap();
         assert_eq!(saved.refresh, "private-fixture");
         saved.console = "https://iam.test".into();
-        assert!(Account::from_saved(saved).is_err());
+        assert!(Account::from_saved(saved, store.clone()).is_err());
         let mut saved = sample();
         saved.issuer = "http://iam.test/realms/agent-os".into();
-        assert!(Account::from_saved(saved).is_err());
-        forget(&entry).unwrap();
-        forget(&entry).unwrap();
-        assert!(read(&entry).unwrap().is_none());
+        assert!(Account::from_saved(saved, store.clone()).is_err());
+        store.clear().unwrap();
+        store.clear().unwrap();
+        assert!(store.read().unwrap().is_none());
     }
 
     #[test]
     fn webview_projection_never_contains_credentials_or_directory() {
         tauri::async_runtime::block_on(async {
-            let mut a = Account::from_saved(sample()).unwrap();
+            let mut a = Account::from_saved(sample(), Store::fixture()).unwrap();
             a.access = "sensitive.session.token".into();
             a.profile.display_name = "李明".into();
             let result = serde_json::to_value(a.signed_in()).unwrap();
@@ -819,7 +759,7 @@ mod tests {
         let mut saved = legacy;
         saved.refresh_pending = true;
         tauri::async_runtime::block_on(async {
-            let mut a = Account::from_saved(saved).unwrap();
+            let mut a = Account::from_saved(saved, Store::fixture()).unwrap();
             // No network or real vault access before returning recovery_required.
             assert_eq!(a.ensure_access(true).await.unwrap_err(), RECOVERY_REQUIRED);
             assert_eq!(a.refresh_state, RefreshState::Uncertain);
@@ -828,7 +768,7 @@ mod tests {
     }
 
     // Scripted loopback HTTP server. Production issuer validation remains HTTPS;
-    // only the account fixture below replaces its URL and vault under cfg(test).
+    // only the account fixture below replaces its URL and storage under cfg(test).
     fn scripted_http(responses: Vec<Option<(&'static str, &'static str)>>) -> (Url, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
@@ -877,12 +817,11 @@ mod tests {
     }
 
     fn http_fixture(origin: &Url) -> Account {
-        let mut a=Account::from_saved(sample()).unwrap();
+        let mut a=Account::from_saved(sample(), Store::fixture()).unwrap();
         a.issuer=origin.join("realms/agent-os").unwrap();
         a.console=origin.clone();
         a.client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5))
             .retry(reqwest::retry::never()).build().unwrap();
-        a.test_vault=Some(keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default())));
         a.persist(false).unwrap();
         a
     }
@@ -897,7 +836,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let mut a=http_fixture(&origin);
             assert!(a.ensure_access(false).await.is_err());
-            let saved=a.with_vault(read).unwrap().unwrap();
+            let saved=a.store.read().unwrap().unwrap();
             assert_eq!(saved.refresh,"new-fixture");
             assert!(!saved.refresh_pending);
             assert!(a.profile_pending);
@@ -914,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn rotated_grant_after_vault_write_failure_is_saved_without_replaying_old_grant() {
+    fn rotated_grant_after_file_write_failure_is_saved_without_replaying_old_grant() {
         let (origin, server)=scripted_http(vec![
             Some(("200 OK",r#"{"access_token":"a.b.c","refresh_token":"new-fixture","expires_in":300,"token_type":"Bearer"}"#)),
             Some(("200 OK",r#"{"username":"staff01","displayName":"员工"}"#)),
@@ -923,16 +862,16 @@ mod tests {
             let mut a=http_fixture(&origin);
             a.fail_rotation_write_once=true;
             assert_eq!(a.ensure_access(false).await.unwrap_err(),STORAGE);
-            let saved=a.with_vault(read).unwrap().unwrap();
+            let saved=a.store.read().unwrap().unwrap();
             assert_eq!(saved.refresh,"private-fixture");
             assert!(saved.refresh_pending);
             assert_eq!(a.refresh.as_deref(),Some("new-fixture"));
-            let mut session=Session { account: Some(a), ..Session::default() };
+            let mut session=Session { store: a.store.clone(), account: Some(a), ..Session::default() };
             assert_eq!(session.keepalive().await.unwrap_err(), STORAGE);
             assert_eq!(session.diagnostics().state, "locked");
             assert!(session.listing(false).await.is_err());
             session.restore().await.unwrap().unwrap();
-            let saved=session.account.as_ref().unwrap().with_vault(read).unwrap().unwrap();
+            let saved=session.account.as_ref().unwrap().store.read().unwrap().unwrap();
             assert_eq!(saved.refresh,"new-fixture");
             assert!(!saved.refresh_pending);
         });
@@ -949,9 +888,9 @@ mod tests {
         ]);
         tauri::async_runtime::block_on(async {
             let mut a=http_fixture(&origin);
-            let mut saved=a.with_vault(read).unwrap().unwrap();
+            let mut saved=a.store.read().unwrap().unwrap();
             saved.refresh="latest-fixture".into();
-            a.with_vault(|entry|entry.set_secret(&serde_json::to_vec(&saved).unwrap()).map_err(|_|STORAGE.into())).unwrap();
+            a.store.write(&saved).unwrap();
             a.ensure_access(false).await.unwrap();
         });
         let requests=server.join().unwrap();
@@ -966,39 +905,10 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let mut a=http_fixture(&origin);
             assert_eq!(a.ensure_access(false).await.unwrap_err(),RECOVERY_REQUIRED);
-            assert!(a.with_vault(read).unwrap().unwrap().refresh_pending);
+            assert!(a.store.read().unwrap().unwrap().refresh_pending);
             assert_eq!(a.ensure_access(true).await.unwrap_err(),RECOVERY_REQUIRED);
         });
         assert_eq!(server.join().unwrap().len(),1);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn mac_keychain_cold_rotation_updates_the_original_item_without_rereading() {
-        use security_framework::os::macos::keychain::CreateOptions;
-        let dir = tempfile::tempdir().unwrap();
-        let chain = CreateOptions::new().password("temporary-test-only")
-            .create(dir.path().join("fixture.keychain")).unwrap();
-        assert!(mac_rotation_record(&chain).unwrap().is_none());
-        chain.add_generic_password(SERVICE, ACCOUNT, &serde_json::to_vec(&sample()).unwrap()).unwrap();
-        let (saved, target) = mac_rotation_record(&chain).unwrap().unwrap();
-        let (origin, server) = scripted_http(vec![
-            Some(("200 OK",r#"{"access_token":"a.b.c","refresh_token":"changed","token_type":"Bearer"}"#)),
-            Some(("200 OK",r#"{"username":"staff01","displayName":"员工"}"#)),
-        ]);
-        tauri::async_runtime::block_on(async {
-            let mut a = http_fixture(&origin);
-            // An empty mock ensures a second reconcile fails, and fallback
-            // writes cannot accidentally reach the user's login keychain.
-            a.test_vault = Some(keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default())));
-            a.refresh = Some(saved.refresh);
-            a.renew_from(Some(target)).await.unwrap();
-            assert!(a.with_vault(read).unwrap().is_none());
-        });
-        let (updated, _) = mac_rotation_record(&chain).unwrap().unwrap();
-        assert_eq!(updated.refresh, "changed");
-        assert!(!updated.refresh_pending);
-        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     #[test]
@@ -1007,8 +917,8 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let mut a=http_fixture(&origin);
             assert_eq!(a.ensure_access(false).await.unwrap_err(),RECOVERY_REQUIRED);
-            assert!(a.with_vault(read).unwrap().unwrap().refresh_pending);
-            let mut session=Session { account: Some(a), ..Session::default() };
+            assert!(a.store.read().unwrap().unwrap().refresh_pending);
+            let mut session=Session { store: a.store.clone(), account: Some(a), ..Session::default() };
             session.discard_terminal().await.unwrap();
             assert_eq!(session.diagnostics().state,"reauth");
             assert!(session.diagnostics().remembered);
@@ -1031,7 +941,7 @@ mod tests {
             // Simulate a sleeping Mac whose monotonic bearer timer still looks valid.
             assert!(a.renewed_by>Instant::now());
             a.last_demand=std::time::SystemTime::now()-Duration::from_secs(3600);
-            let mut session=Session { account: Some(a), ..Session::default() };
+            let mut session=Session { store: a.store.clone(), account: Some(a), ..Session::default() };
             for _ in 0..10 { assert_eq!(session.keepalive().await.unwrap(),"idle"); }
             let a=session.account.as_mut().unwrap();
             assert_eq!(a.access,"a.b.c");
@@ -1061,7 +971,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let mut a=http_fixture(&origin);
             assert_eq!(a.ensure_access(false).await.unwrap_err(),OFFLINE);
-            let saved=a.with_vault(read).unwrap().unwrap();
+            let saved=a.store.read().unwrap().unwrap();
             assert!(!saved.refresh_pending);
             assert_eq!(saved.refresh,"private-fixture");
             assert_eq!(a.refresh_state,RefreshState::Retry);
@@ -1069,13 +979,70 @@ mod tests {
     }
 
     #[test]
+    fn restart_with_pending_file_never_contacts_iam_or_deletes_the_file() {
+        tauri::async_runtime::block_on(async {
+            let store = Store::fixture();
+            let mut pending = sample();
+            pending.refresh_pending = true;
+            store.write(&pending).unwrap();
+            for _ in 0..2 {
+                let mut session = Session {store:store.clone(), ..Session::default()};
+                assert_eq!(session.restore().await.err().as_deref(), Some(RECOVERY_REQUIRED));
+                assert_eq!(session.diagnostics().state, "reauth");
+                assert!(!session.signed_in());
+                assert!(store.read().unwrap().unwrap().refresh_pending);
+            }
+        });
+    }
+
+    #[test]
+    fn logout_clears_only_the_employee_file_and_cold_start_stays_signed_out() {
+        let (origin,server)=scripted_http(vec![Some(("200 OK", "{}"))]);
+        tauri::async_runtime::block_on(async {
+            let account = http_fixture(&origin);
+            let store = account.store.clone();
+            let mut session = Session {store:store.clone(), account:Some(account), ..Session::default()};
+            session.logout().await.unwrap();
+            assert!(!session.signed_in());
+            let mut next = Session {store, ..Session::default()};
+            assert!(next.restore().await.unwrap().is_none());
+            assert_eq!(next.diagnostics().state, "missing");
+        });
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("/revoke"));
+    }
+
+    #[test]
+    fn invalid_grant_only_removes_the_matching_employee_file() {
+        for switch in [false, true] {
+            let (origin,server)=scripted_http(vec![Some(("400 Bad Request",r#"{"error":"invalid_grant"}"#))]);
+            tauri::async_runtime::block_on(async {
+                let mut account = http_fixture(&origin);
+                assert_eq!(account.ensure_access(false).await.unwrap_err(), EXPIRED);
+                let store = account.store.clone();
+                if switch {
+                    let mut replacement = sample();
+                    replacement.username = "other-employee".into();
+                    store.write(&replacement).unwrap();
+                }
+                let mut session = Session {store:store.clone(), account:Some(account), ..Session::default()};
+                session.discard_terminal().await.unwrap();
+                assert_eq!(store.read().unwrap().is_some(), switch);
+                assert_eq!(session.diagnostics().state, "expired");
+            });
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn diagnostic_projection_contains_only_status_metadata() {
-        let mut a=Account::from_saved(sample()).unwrap();
+        let mut a=Account::from_saved(sample(), Store::fixture()).unwrap();
         a.access="synthetic.access.secret".into();
-        let session=Session {pending:None,account:Some(a),last_terminal:None};
+        let session=Session {store:a.store.clone(),pending:None,account:Some(a),last_terminal:None};
         let projection=serde_json::to_value(session.diagnostics()).unwrap();
         assert_eq!(projection,serde_json::json!({
-            "state":"checking","remembered":true,"lastRefreshAt":null,"profileVerified":false
+            "state":"checking","remembered":true,"lastRefreshAt":null,"profileVerified":false,"legacyCleanup":false
         }));
     }
 

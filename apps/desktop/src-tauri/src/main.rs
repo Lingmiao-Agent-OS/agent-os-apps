@@ -1431,7 +1431,7 @@ async fn clear_chatgpt_chromium_cache(webview: Webview, app: AppHandle) -> Resul
 }
 
 fn main() {
-    tauri::Builder::default().manage(Host::default())
+    tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![workspace_devtools, diagnostic_mark, diagnostic_read, diagnostic_export, open_chatgpt_chromium_poc, chatgpt_chromium_resources, close_chatgpt_chromium, clear_chatgpt_chromium_cache, check_local_git, repair_local_git, repair_node_runtime, select_product, refresh_workspace, open_chatgpt_browser, local_agent, health, check_connection, connect, workspace_theme, switcher, switcher_action, panel, discover, start_local, control_local, cloudcli_status, prepare_local_git, install_node_runtime, cloudcli_latest, cloudcli_install, cloudcli_install_progress, clear_cloudcli_dependency_cache, workspace_settings, desktop_update_check, desktop_update_download, desktop_update_progress, desktop_update_open_browser, open_desktop_releases, open_downloads, catalog_start, catalog_poll, catalog_cancel, catalog_restore, catalog_instances, catalog_logout, catalog_expire, catalog_diagnostics, catalog_maintain, catalog_keepalive, distribution::distribution_account])
         .setup(|app| {
             // Acquire the per-user lease before any window, vault or refresh task.
@@ -1439,6 +1439,10 @@ fn main() {
                 single_instance::Launch::Secondary => std::process::exit(0),
                 single_instance::Launch::Primary(guard) => { app.manage(guard); }
             }
+            app.manage(Host {
+                catalog: tokio::sync::Mutex::new(catalog::Session::new(&app.path().app_local_data_dir()?)),
+                ..Host::default()
+            });
             let activation_host = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {

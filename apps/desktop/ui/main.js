@@ -1319,6 +1319,8 @@ $('catalog-cancel').onclick=async()=>{
 };
 // Only failed startup restores are retried. Never undo an explicit sign-out or cancellation.
 let retryRestore=false,catalogKeepaliveNotice='';
+const employeeStorageError='无法读取或保存本机企业凭据文件。';
+const employeeMigrationError='无法迁移旧版企业登录凭据。';
 async function restoreCatalog(){
   if(employee||!['idle','recovery'].includes(catalogPhase))return;
   retryRestore=false;
@@ -1333,9 +1335,11 @@ async function restoreCatalog(){
     if(epoch!==catalogEpoch)return;
     const message=error?.message||String(error);
     const terminal=message==='企业登录已失效，请重新登录。'||message==='企业续期结果无法确认，为保护账号安全，请重新验证企业账号。';
-    const storage=message==='无法访问系统凭据库，请解锁后重试。';
-    retryRestore=!terminal&&!storage;catalogPhase=terminal?'idle':'recovery';
-    catalogFeedback(storage?'暂时无法读取或保存企业凭据，已暂停自动重试。请解锁系统凭据库后点「重试登录」。':message,true);catalogControls();
+    const storage=message===employeeStorageError,migration=message===employeeMigrationError;
+    retryRestore=!terminal&&!storage&&!migration;catalogPhase=terminal?'idle':'recovery';
+    const notice=migration?'旧版企业凭据尚未迁移。请允许访问后点「重试登录」，也可以点「退出企业账号」跳过迁移，再重新登录。':
+      storage?'无法读取本机加密文件，请检查当前系统用户、文件权限和磁盘空间后重试。退出企业账号会清除本机登录记录。':message;
+    catalogFeedback(notice,true);catalogControls();
   }
 }
 async function keepCatalogAlive(){
@@ -1357,12 +1361,12 @@ async function keepCatalogAlive(){
       if(deliveryStatus==='error')void refreshDelivery(false);
     }
   }catch(error){
-    // Transport, vault or profile verification failure is not proof of expiry.
+    // Transport, file or profile verification failure is not proof of expiry.
     // Keep the UI intact and retry; APIs continue to enforce live permissions.
     if(epoch===catalogEpoch&&employee){
       const reason=error?.message||String(error);
-      catalogKeepaliveNotice=reason==='无法访问系统凭据库，请解锁后重试。'
-        ?'凭据库访问已暂停。请解锁系统凭据库后点「刷新列表」重试。'
+      catalogKeepaliveNotice=reason===employeeStorageError
+        ?'本机加密文件暂时无法读写。请检查文件权限和磁盘空间后点「刷新列表」重试。'
         :'企业会话待恢复：'+reason;
       catalogFeedback(catalogKeepaliveNotice,true);
       $('catalog-status').textContent='待恢复';
@@ -1403,9 +1407,11 @@ setInterval(keepCatalogAlive,60000);
 async function refreshCatalogDiagnostics(){
   try{
     const d=await invoke('catalog_diagnostics');
-    const labels={ready:'会话正常',retry:'网络异常，等待重试',storage:'凭据库待写入',locked:'系统凭据库访问失败，等待手动重试',missing:'启动时未找到企业登录凭据',checking:'待核验身份',reauth:'续期结果不确定，需要重新验证',expired:'已失效',inactive:'未登录'};
+    const labels={ready:'会话正常',retry:'网络异常，等待重试',storage:'等待写入本机加密文件',locked:'本机加密文件读写失败',migration:'旧版企业凭据尚未迁移',missing:'本机没有企业登录记录',checking:'待核验身份',reauth:'续期结果不确定，需要重新验证',expired:'已失效',inactive:'未登录'};
     $('catalog-diag-state').textContent='状态：'+(labels[d?.state]||'未能检查')+(d?.profileVerified?' · 身份已核验':'');
-    $('catalog-diag-storage').textContent='凭据存储：'+(d?.state==='locked'?'暂时无法确认':d?.state==='reauth'&&d?.remembered?'续期中断，旧凭据已停用':d?.remembered?'系统安全凭据库':'未保存');
+    const storage=d?.state==='locked'?'文件暂时无法读写':d?.state==='migration'?'等待迁移到本机加密文件':
+      d?.state==='reauth'&&d?.remembered?'本机加密文件（续期中断，旧凭据已停用）':d?.remembered?'本机加密文件（enterprise/employee.v1）':'没有可用记录';
+    $('catalog-diag-storage').textContent='凭据存储：'+storage+(d?.legacyCleanup?'。旧版系统凭据可能仍在，灵妙不会再读取。':'');
     $('catalog-diag-renewal').textContent='本次运行最近续期：'+(d?.lastRefreshAt?new Date(d.lastRefreshAt*1000).toLocaleString():'暂无');
   }catch{
     $('catalog-diag-state').textContent='暂时无法读取认证诊断，请稍后重试。';

@@ -1863,6 +1863,7 @@ version = "1.2.28"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "core-foundation 0.10.1",
  "crc32fast",
  "getrandom 0.3.4",
  "hmac",
@@ -1874,6 +1875,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2",
@@ -1883,6 +1885,8 @@ dependencies = [
  "tokio",
  "toml_edit 0.22.27",
  "url",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
