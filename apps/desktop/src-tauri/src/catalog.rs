@@ -75,6 +75,14 @@ struct DeviceToken {
     expires_in: Option<u64>,
     token_type: Option<String>,
     error: Option<String>,
+    scope: Option<String>,
+}
+
+impl DeviceToken {
+    fn offline_access(&self) -> bool {
+        self.scope.as_deref().is_some_and(|scope|
+            scope.split_ascii_whitespace().any(|s| s == "offline_access"))
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug)]

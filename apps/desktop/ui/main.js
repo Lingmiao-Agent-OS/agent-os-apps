@@ -1247,13 +1247,13 @@ function renderCatalog(rows,epoch){
     row.append(button);root.append(row);
   }
 }
-async function refreshCatalog(){
+async function refreshCatalog(manual=false){
   if(!employee||listing||catalogPhase!=='idle')return;
   const epoch=++catalogEpoch;
   listing=true;clearRows();
   $('catalog-result').textContent='正在查询已授权实例…';catalogControls();
   try{
-    const result=await invoke('catalog_instances');
+    const result=await invoke('catalog_instances',{manual});
     if(epoch!==catalogEpoch)return;
     if(!result){
       await leaveCatalog(false,true);
@@ -1333,8 +1333,9 @@ async function restoreCatalog(){
     if(epoch!==catalogEpoch)return;
     const message=error?.message||String(error);
     const terminal=message==='企业登录已失效，请重新登录。'||message==='企业续期结果无法确认，为保护账号安全，请重新验证企业账号。';
-    retryRestore=!terminal;catalogPhase=terminal?'idle':'recovery';
-    catalogFeedback(message,true);catalogControls();
+    const storage=message==='无法访问系统凭据库，请解锁后重试。';
+    retryRestore=!terminal&&!storage;catalogPhase=terminal?'idle':'recovery';
+    catalogFeedback(storage?'暂时无法读取或保存企业凭据，已暂停自动重试。请解锁系统凭据库后点「重试登录」。':message,true);catalogControls();
   }
 }
 async function keepCatalogAlive(){
@@ -1359,7 +1360,10 @@ async function keepCatalogAlive(){
     // Transport, vault or profile verification failure is not proof of expiry.
     // Keep the UI intact and retry; APIs continue to enforce live permissions.
     if(epoch===catalogEpoch&&employee){
-      catalogKeepaliveNotice='企业会话待恢复：'+(error?.message||String(error));
+      const reason=error?.message||String(error);
+      catalogKeepaliveNotice=reason==='无法访问系统凭据库，请解锁后重试。'
+        ?'凭据库访问已暂停。请解锁系统凭据库后点「刷新列表」重试。'
+        :'企业会话待恢复：'+reason;
       catalogFeedback(catalogKeepaliveNotice,true);
       $('catalog-status').textContent='待恢复';
     }
@@ -1390,7 +1394,7 @@ async function leaveCatalog(switching,expired=false){
     catalogFeedback(error?.message||String(error),true);catalogControls();
   }
 }
-$('catalog-refresh').onclick=refreshCatalog;
+$('catalog-refresh').onclick=()=>refreshCatalog(true);
 $('catalog-switch').onclick=()=>leaveCatalog(true);
 $('catalog-logout').onclick=$('catalog-forget').onclick=()=>leaveCatalog(false);
 $('catalog-retry').onclick=restoreCatalog;
@@ -1399,9 +1403,9 @@ setInterval(keepCatalogAlive,60000);
 async function refreshCatalogDiagnostics(){
   try{
     const d=await invoke('catalog_diagnostics');
-    const labels={ready:'会话正常',retry:'网络异常，等待重试',storage:'凭据库待写入',checking:'待核验身份',reauth:'续期结果不确定，需要重新验证',expired:'已失效',inactive:'未登录'};
+    const labels={ready:'会话正常',retry:'网络异常，等待重试',storage:'凭据库待写入',locked:'系统凭据库访问失败，等待手动重试',missing:'启动时未找到企业登录凭据',checking:'待核验身份',reauth:'续期结果不确定，需要重新验证',expired:'已失效',inactive:'未登录'};
     $('catalog-diag-state').textContent='状态：'+(labels[d?.state]||'未能检查')+(d?.profileVerified?' · 身份已核验':'');
-    $('catalog-diag-storage').textContent='凭据存储：'+(d?.remembered?'系统安全凭据库':'未保存');
+    $('catalog-diag-storage').textContent='凭据存储：'+(d?.state==='locked'?'暂时无法确认':d?.state==='reauth'&&d?.remembered?'续期中断，旧凭据已停用':d?.remembered?'系统安全凭据库':'未保存');
     $('catalog-diag-renewal').textContent='本次运行最近续期：'+(d?.lastRefreshAt?new Date(d.lastRefreshAt*1000).toLocaleString():'暂无');
   }catch{
     $('catalog-diag-state').textContent='暂时无法读取认证诊断，请稍后重试。';

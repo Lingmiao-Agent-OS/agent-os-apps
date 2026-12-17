@@ -1067,11 +1067,11 @@ struct DirectoryUpdate {
 }
 
 #[tauri::command]
-async fn catalog_instances(webview: Webview, app: AppHandle) -> Result<Option<DirectoryUpdate>,String> {
+async fn catalog_instances(webview: Webview, app: AppHandle, manual: Option<bool>) -> Result<Option<DirectoryUpdate>,String> {
     trusted(&webview)?;
     let state = app.state::<Host>();
     let _gate = state.gate.lock().await;
-    let Some(listing) = state.catalog.lock().await.listing().await? else {
+    let Some(listing) = state.catalog.lock().await.listing(manual.unwrap_or(false)).await? else {
         return Ok(None);
     };
     // Only an authoritative directory response may retire a workspace. A

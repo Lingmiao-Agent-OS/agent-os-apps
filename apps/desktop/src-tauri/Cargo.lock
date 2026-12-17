@@ -1873,6 +1873,7 @@ dependencies = [
  "objc2-foundation",
  "reqwest 0.12.28",
  "ring",
+ "security-framework 3.7.0",
  "serde",
  "serde_json",
  "sha2",
