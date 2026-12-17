@@ -859,7 +859,7 @@ try{
     await includes(page,'#catalog-instances','授权团队 A');
     await page.locator('#catalog-diagnostics summary').click();
     await includes(page,'#catalog-diag-state','会话正常');
-    await includes(page,'#catalog-diag-storage','系统安全凭据库');
+    await includes(page,'#catalog-diag-storage','本机加密文件（enterprise/employee.v1）');
     await page.evaluate(()=>{window.__flags.iamOffline=true;window.dispatchEvent(new Event('online'));});
     await includes(page,'#catalog-feedback','待恢复');
     await visible(page,'#catalog-identity');

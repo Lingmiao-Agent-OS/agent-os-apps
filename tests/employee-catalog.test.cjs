@@ -19,7 +19,12 @@ test('catalog keeps credentials in native code and validates chosen enterprise i
     assert.ok(ui.includes(method)&&main.includes('async fn '+method));
   }
   assert.match(rust,/X-Lingmiao-View/);
-  assert.match(rust,/keyring::Entry/);
+  const store=read('apps/desktop/src-tauri/src/catalog/account/store.rs');
+  assert.doesNotMatch(rust,/keyring::Entry|set_secret\(/);
+  assert.match(store,/keyring::Entry::new\(SERVICE, ACCOUNT\)/);
+  assert.doesNotMatch(store,/set_secret\(|set_password\(/);
+  assert.match(main,/catalog::Session::new\(&app.path\(\).app_local_data_dir\(\)\?\)/);
+  assert.doesNotMatch(ui,/com\.lingmiaoai\.cloudcli\.shell\.employee|catalog-v1/);
   assert.match(main,/builder.incognito\(true\)/);
   assert.match(html,/id="catalog-username"/);
   assert.doesNotMatch(html,/登录并发现实例/);
@@ -150,8 +155,8 @@ test('process lease precedes native auth and rotating credentials are journaled 
   assert.match(lock,/try_lock\(\)/);
   assert.match(lock,/TryLockError::WouldBlock/);
   const renew=rust.slice(rust.indexOf('async fn renew('),rust.indexOf('async fn revoke('));
-  const journal=renew.indexOf('self.persist_to(true, &mut target)?');
-  const commit=renew.lastIndexOf('self.persist_to(false, &mut target)?');
+  const journal=renew.indexOf('self.persist(true)?');
+  const commit=renew.lastIndexOf('self.persist(false)?');
   assert.ok(journal>=0&&journal<renew.indexOf('.send().await'));
   assert.ok(renew.indexOf('self.refresh = rotated')>=0&&renew.indexOf('self.refresh = rotated')<commit);
   assert.ok(commit<renew.lastIndexOf('self.verify().await?'));
@@ -161,7 +166,8 @@ test('process lease precedes native auth and rotating credentials are journaled 
   assert.doesNotMatch(expire,/session\.logout/);
 });
 
-test('a denied keychain prompt waits for a manual retry across focus, timer and online events',async()=>{
+for(const storageError of ['无法迁移旧版企业登录凭据。','无法读取或保存本机企业凭据文件。']){
+test('manual retry without repeated prompts or automatic logout — '+storageError,async()=>{
   const vm=require('node:vm');
   const ui=read('apps/desktop/ui/main.js');
   const code=ui.slice(ui.indexOf('let retryRestore='),ui.indexOf("$('catalog-refresh').onclick"));
@@ -170,7 +176,7 @@ test('a denied keychain prompt waits for a manual retry across focus, timer and 
     employee:null,catalogPhase:'idle',catalogEpoch:0,busy:false,listing:false,
     catalogControls(){},catalogFeedback(){},
     async invoke(){
-      if(++calls===1)throw Error('无法访问系统凭据库，请解锁后重试。');
+      if(++calls===1)throw Error(storageError);
       return null;
     },
   });
@@ -182,4 +188,24 @@ test('a denied keychain prompt waits for a manual retry across focus, timer and 
   await ctx.restoreCatalog();
   assert.equal(calls,2);
   assert.equal(ctx.catalogPhase,'idle');
+});
+}
+
+test('employee diagnostics distinguish unreadable, interrupted and migrated records',async()=>{
+  const ui=read('apps/desktop/ui/main.js');
+  const code=ui.slice(ui.indexOf('async function refreshCatalogDiagnostics()'),ui.indexOf("$('catalog-diagnostics').addEventListener"));
+  const fields={};let response;
+  const context=require('node:vm').createContext({$:id=>fields[id]??={},invoke:async()=>response});
+  require('node:vm').runInContext(code,context);
+  for(const [state,remembered,expected] of [
+    ['migration',false,'等待迁移'],['locked',false,'无法读写'],['missing',false,'没有可用记录'],
+    ['reauth',true,'旧凭据已停用'],['ready',true,'本机加密文件'],
+  ]){
+    response={state,remembered,legacyCleanup:state==='ready'};
+    await context.refreshCatalogDiagnostics();
+    const label=fields['catalog-diag-storage'].textContent;
+    assert.ok(label.includes(expected),label);
+    assert.equal(label.includes('旧版系统凭据可能仍在'),state==='ready');
+    assert.doesNotMatch(label,/未保存/);
+  }
 });
