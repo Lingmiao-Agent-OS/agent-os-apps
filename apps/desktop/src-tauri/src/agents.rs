@@ -357,7 +357,7 @@ pub fn bin(home: &Path) -> PathBuf {
         prefix.join("bin")
     }
 }
-fn find(agent: Agent, home: &Path) -> Option<PathBuf> {
+fn candidates(agent: Agent, home: &Path) -> Vec<PathBuf> {
     let names = if cfg!(windows) {
         vec![
             format!("{}.exe", agent.name()),
@@ -366,15 +366,61 @@ fn find(agent: Agent, home: &Path) -> Option<PathBuf> {
     } else {
         vec![agent.name().to_owned()]
     };
+    let mut paths = Vec::new();
     for name in &names {
-        let path = bin(home).join(name);
-        if path.is_file() {
-            return Some(path);
+        let managed = bin(home).join(name);
+        if managed.is_file() {
+            paths.push(managed);
+        }
+        paths.extend(release::executable_paths(name, home));
+    }
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())));
+    paths
+}
+
+fn find(agent: Agent, home: &Path) -> Option<PathBuf> {
+    candidates(agent, home).into_iter().next()
+}
+
+async fn find_from<F, Fut>(
+    candidates: Vec<PathBuf>,
+    mut probe: F,
+) -> (Option<PathBuf>, Option<String>)
+where
+    F: FnMut(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let first = candidates.first().cloned();
+    for path in candidates {
+        if let Some(version) = probe(path.clone()).await {
+            return (Some(path), Some(version));
         }
     }
-    names
-        .iter()
-        .find_map(|name| release::executable(name, home))
+    (first, None)
+}
+
+async fn find_usable_claude(home: &Path) -> (Option<PathBuf>, Option<String>) {
+    let home = home.to_owned();
+    find_from(candidates(Agent::Claude, &home), move |path| {
+        let home = home.clone();
+        Box::pin(async move {
+            let mut command = agent_command(&path, &home).await;
+            command.arg("--version");
+            execute(command, &home, 5).await.ok().and_then(|output| {
+                output.split_whitespace().find(|part| {
+                    part.contains('.')
+                        && part.len() < 50
+                        && part.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
+                }).map(str::to_owned)
+            })
+        })
+    })
+    .await
+}
+
+pub(crate) async fn usable_claude_executable(home: &Path) -> Option<PathBuf> {
+    find_usable_claude(home).await.0
 }
 async fn execute(mut command: Command, home: &Path, seconds: u64) -> Result<String, String> {
     let is_version = command.get_args().any(|a|a=="--version");
@@ -439,7 +485,14 @@ fn npm_prefix(agent: Agent, path: &Path) -> Option<PathBuf> {
     Some(prefix.to_owned())
 }
 async fn package(agent: Agent, home: &Path, action: &str) -> Result<(), String> {
-    let existing = find(agent, home);
+    let existing = if agent == Agent::Claude {
+        find_usable_claude(home)
+            .await
+            .0
+            .or_else(|| candidates(agent, home).into_iter().next())
+    } else {
+        find(agent, home)
+    };
     let managed = existing
         .as_ref()
         .is_some_and(|p| p.parent() == Some(bin(home).as_path()));
@@ -695,12 +748,21 @@ pub async fn run(
         package(agent, home, action).await?
     }
     if action == "test" {
-        let path = find(agent, home).ok_or("请先安装本机工具")?;
+        let path = if agent == Agent::Claude {
+            find_usable_claude(home).await.0
+        } else {
+            find(agent, home)
+        }
+        .ok_or("请先安装本机工具")?;
         let cmd = agent_command(&path, home).await;
         return probe_model(agent, cmd).await;
     }
     let mut status = config(agent, &file, action, edit.as_ref())?;
-    let path = find(agent, home);
+    let (path, verified_version) = if agent == Agent::Claude {
+        find_usable_claude(home).await
+    } else {
+        (find(agent, home), None)
+    };
     crate::diagnostics::note("agent-executable", if path.is_some() {"found"} else {"not-found"});
     status["executable"] = json!(path);
     status["managed"] = json!(path
@@ -715,31 +777,39 @@ pub async fn run(
                 .is_some_and(|p| p.starts_with(home.join(".local/share/claude/versions")))
     );
     if let Some(path) = path {
-        let mut cmd = agent_command(&path, home).await;
-        let mut login = Command::new(&path);
-        login.envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
-        cmd.arg("--version");
-        let version = if agent == Agent::Codex && status["mode"] == "official" {
-            let login_home = home.to_owned();
-            let check =
-                tauri::async_runtime::spawn(async move { official_auth(login, &login_home).await });
-            let version = execute(cmd, home, 5).await;
-            if let Ok(label) = check.await {
-                status["auth"] = json!(label);
-            }
-            version
+        let version = if agent == Agent::Claude {
+            verified_version
         } else {
-            execute(cmd, home, 5).await
+            let mut cmd = agent_command(&path, home).await;
+            let mut login = Command::new(&path);
+            login.envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+            cmd.arg("--version");
+            let version = if status["mode"] == "official" {
+                let login_home = home.to_owned();
+                let check = tauri::async_runtime::spawn(async move {
+                    official_auth(login, &login_home).await
+                });
+                let version = execute(cmd, home, 5).await;
+                if let Ok(label) = check.await {
+                    status["auth"] = json!(label);
+                }
+                version
+            } else {
+                execute(cmd, home, 5).await
+            };
+            version.ok().and_then(|s| {
+                s.split_whitespace()
+                    .find(|x| {
+                        x.contains('.')
+                            && x.len() < 50
+                            && x.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    })
+                    .map(str::to_owned)
+            })
         };
-        status["version"] = json!(version
-            .ok()
-            .and_then(|s| s
-                .split_whitespace()
-                .find(|x| x.contains('.')
-                    && x.len() < 50
-                    && x.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-                .map(str::to_owned))
-            .unwrap_or_else(|| "已找到，版本检测失败".into()));
+        status["version"] = json!(
+            version.unwrap_or_else(|| "已找到，版本检测失败".into())
+        );
     }
     Ok(status)
 }

@@ -203,17 +203,22 @@ pub fn installed(root: &Path) -> Result<Option<Installed>, String> {
     }
 }
 
-fn executable_paths(name: &str, home: &Path) -> Vec<PathBuf> {
+pub(crate) fn executable_paths(name: &str, home: &Path) -> Vec<PathBuf> {
     let inherited = env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<_> = env::split_paths(&inherited)
         .filter(|p| p.is_absolute())
         .collect();
     #[cfg(unix)]
-    dirs.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        home.join(".local/bin"),
-    ]);
+    {
+        if name == "claude" {
+            dirs.push(home.join(".npm-global/bin"));
+        }
+        dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            home.join(".local/bin"),
+        ]);
+    }
     #[cfg(windows)]
     {
         if let Some(program_files) = env::var_os("ProgramFiles") {

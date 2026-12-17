@@ -1334,6 +1334,9 @@ async fn launch(app: &AppHandle, root: &Path) -> Result<Local,String> {
     } else {
         external_launcher(&home).await?.ok_or("未检测到 CloudCLI，请先从灵妙 OSS 安装")?
     };
+    if let Some(claude) = agents::usable_claude_executable(&home).await {
+        command.env("CLAUDE_CLI_PATH", claude);
+    }
     command.arg("start").env("HOST", "127.0.0.1").env("SERVER_PORT", "3001").env("PORT", "3001")
         .current_dir(home);
     let target = normalize("http://127.0.0.1:3001/")?;
