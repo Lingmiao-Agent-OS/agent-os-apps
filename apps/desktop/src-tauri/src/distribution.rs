@@ -1,7 +1,10 @@
 //! Native-only delivery credentials. No URL, bearer or signing key supplied by the webview.
+mod transport;
 use crate::{catalog, error, release};
 use reqwest::{Method, Response};
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+#[cfg(test)]
+use ring::signature::KeyPair;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -320,62 +323,16 @@ fn update_record(root: &Path, item: &Item) -> Result<(), String> {
 
 #[derive(Default)]
 pub(crate) struct Session {
+    transport: std::sync::OnceLock<Result<transport::Transport, &'static str>>,
     selected: Option<Item>,
     selected_tenant: Option<String>,
-}
-fn accepted(response: Response) -> Result<Response, String> {
-    crate::diagnostics::http_response("enterprise-distribution", &response);
-    match response.status().as_u16() {
-        200 => Ok(response),
-        401 => Err("当前企业登录无法通过发行授权核验，请刷新授权；若持续失败请联系管理员检查 IAM 配置。".into()),
-        403 => Err("账号、序列号或设备未获授权。已有工作台可继续使用。".into()),
-        404 => Err("当前渠道没有可安装的版本。".into()),
-        409 => Err("设备名额已满或版本发生冲突，请联系管理员。".into()),
-        _ => Err("发行服务暂不可用，当前安装保持不变。".into()),
-    }
 }
 impl Session {
     async fn signed(&self, token: &str, method: Method, path: &str, body: Vec<u8>) -> Result<Response, String> {
         let key = device()?;
-        let origin = config()?.console.trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(180))
-            .build()
-            .map_err(|_| CONFIG)?;
-        crate::diagnostics::network_context();
-        crate::diagnostics::note("http-start","source=enterprise-challenge");
-        let challenge = client
-            .post(format!("{origin}{BASE}/challenge"))
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| { crate::diagnostics::http_error("enterprise-challenge", &e); "暂时无法验证授权，已安装的工作台仍可使用。" })?;
-        let challenge: Value = catalog::json(accepted(challenge)?).await?;
-        let nonce = challenge["nonce"]
-            .as_str()
-            .filter(|x| valid(x, 64))
-            .ok_or(INVALID)?;
-        let digest = hex(&Sha256::digest(&body));
-        let signature = key.sign(format!("{nonce}\n{method}\n{path}\n\n{digest}").as_bytes());
-        let req = client
-            .request(method, format!("{origin}{path}"))
-            .bearer_auth(token)
-            .header("X-Distribution-Nonce", nonce)
-            .header("X-Distribution-Key", hex(key.public_key().as_ref()))
-            .header("X-Distribution-Proof", hex(signature.as_ref()))
-            .header("Content-Type", "application/json");
-        let req = if path.contains("/package?tenant=") {
-            req.header("X-Distribution-Delivery", "oss-v1")
-        } else { req };
-        accepted(
-            req.body(body)
-                .send()
-                .await
-                .map_err(|e| { crate::diagnostics::http_error("enterprise-distribution", &e); "无法连接工作台发行服务" })?,
-        )
+        let transport = self.transport.get_or_init(transport::Transport::new)
+            .as_ref().map_err(|message| message.to_string())?;
+        transport.signed(token, &key, method, path, body).await
     }
 
     async fn item(&self, token: &str, tenant: &str, channel: &str) -> Result<Item, String> {
@@ -487,18 +444,20 @@ pub(crate) async fn distribution_account(
         let mut employee = state.catalog.lock().await;
         let token = employee_access(&mut employee).await?;
         let mut s = state.delivery.lock().await;
-        s.selected = None;
-        match action.as_str() {
-            "me" => catalog::json(s.signed(token, Method::GET, &format!("{BASE}/me"), vec![]).await?).await,
-            "activate" => {
-                let body = json!({"tenant":tenant.ok_or(INVALID)?,"serial":serial.ok_or(INVALID)?,"label":label.ok_or(INVALID)?});
-                catalog::json(
-                    s.signed(token, Method::POST, &format!("{BASE}/activations"), body.to_string().into_bytes())
-                    .await?,
-                ).await
+        // Keep the previous pick only for a failed, read-only refresh. package()
+        // still checks the live tenant, channel and signed release on every install.
+        if action == "me" {
+            let result = s.signed(token, Method::GET, &format!("{BASE}/me"), vec![]).await;
+            if !matches!(&result, Err(e) if transport::temporary(e)) {
+                s.selected = None;
             }
-            _ => Err(INVALID.into()),
+            return catalog::json(result?).await;
         }
+        s.selected = None;
+        let body = json!({"tenant":tenant.ok_or(INVALID)?,"serial":serial.ok_or(INVALID)?,"label":label.ok_or(INVALID)?});
+        catalog::json(
+            s.signed(token, Method::POST, &format!("{BASE}/activations"), body.to_string().into_bytes()).await?,
+        ).await
     }).await
 }
 

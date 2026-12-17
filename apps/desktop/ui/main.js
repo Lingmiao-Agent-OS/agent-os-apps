@@ -2,7 +2,13 @@
 const $ = id => document.getElementById(id);
 const invoke = (cmd, args={}) => {
   if (!window.__TAURI__?.core) return Promise.reject(new Error('请从 Tauri 客户端运行，而不是普通浏览器'));
-  return window.__TAURI__.core.invoke(cmd,args);
+  const request=window.__TAURI__.core.invoke(cmd,args);
+  if(!['distribution_account','cloudcli_latest','cloudcli_install'].includes(cmd))return request;
+  return request.catch(error=>{
+    const match=/^\[DELIVERY_(NETWORK|SERVICE|AUTH)\] (.+)$/.exec(error?.message||String(error));
+    if(!match)throw error;
+    throw Object.assign(new Error(match[2]),{delivery:match[1]});
+  });
 };
 const isMac=navigator.platform.startsWith('Mac');
 if(isMac)document.documentElement.classList.add('mac');
@@ -613,8 +619,8 @@ function renderMaintenanceControls(){
   $('app-channel').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
   $('app-download').textContent=appDownloading?'下载中…':appStatus?.downgrade?'下载正式版并手动回退':'下载安装包';
   const grant=deliveryRow();
-  $('delivery-channel').disabled=!grant?.device||grant.status!=='active'||busy||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
-  $('delivery-tenant').disabled=installRequested;
+  $('delivery-channel').disabled=!grant?.device||grant.status!=='active'||busy||deliveryStatus==='loading'||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
+  $('delivery-tenant').disabled=installRequested||deliveryStatus==='loading';
   $('delivery-login').disabled=busy||installRequested||!!deliveryQuery||catalogPhase==='logout'||catalogPhase==='restore'||catalogPhase==='login';
   $('app-download').hidden=!appCandidate||appCandidate===downloadedVersion;
   $('app-download').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
@@ -679,7 +685,7 @@ function showCloudcli(){
   $('start').disabled=busy||(!installedVersion&&!externalDetected&&!running);
   $('checkRelease').disabled=busy||checkingCloudcli||installRequested;
   $('clear-cloudcli-cache').disabled=busy||Boolean(installSnapshot?.running)||installRequested;
-  $('installRelease').disabled=!candidate||busy||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
+  $('installRelease').disabled=!candidate||busy||deliveryStatus==='loading'||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
   $('installRelease').textContent=candidate?(candidate.downgradeFrom?'回退至正式版 ':installedVersion?'更新至 ':externalDetected||running?'安装托管版 ':'安装 ')+candidate.version+(runtime.problem?'（自动准备 Node.js）':''):installedVersion?'更新 CloudCLI':externalDetected||running?'安装托管版':'安装 CloudCLI';
 }
 async function refreshCloudcli(diagnosticComponent=null){
@@ -775,17 +781,25 @@ async function refreshDelivery(autoCheck=true){
   if(!employee||catalogPhase!=='idle'||installRequested)return;
   if(deliveryQuery)return deliveryQuery;
   const epoch=deliveryEpoch, who=employee.username;
+  // Freeze the current selection during a read-only refresh. Only this same
+  // employee can retry it, and installation always rechecks the live release.
+  deliveryRevision++;
   deliveryStatus='loading';
   $('delivery-note').textContent='正在核验 '+who+' 的工作台授权…';
   $('delivery-login').textContent='刷新授权';
-  resetCandidate();
+  showCloudcli();
   const task=(async()=>{
     try{
       const result=await invoke('distribution_account',{action:'me'});
       if(epoch!==deliveryEpoch||employee?.username!==who)return;
       showGrants(result,autoCheck);
     }catch(error){
-      if(epoch===deliveryEpoch)deliveryError(error);
+      if(epoch!==deliveryEpoch||employee?.username!==who)return;
+      if(deliveryRow()&&['NETWORK','SERVICE'].includes(error?.delivery)){
+        deliveryStatus='ready';
+        $('delivery-note').textContent=error.message+'。保留上次核验信息，安装时会重新核验。';
+        showCloudcli();
+      }else deliveryError(error);
     }
   })();
   deliveryQuery=task;renderMaintenanceControls();
@@ -824,7 +838,7 @@ $('delivery-activate').onclick=async()=>{
 
 
 async function checkRelease(refresh=true,reinstall=false){
-  if(checkingCloudcli||installRequested)return;
+  if(checkingCloudcli||installRequested||deliveryStatus==='loading')return;
   checkingCloudcli=true;candidate=null;releaseDetails('workbench',null);showCloudcli();renderMaintenanceControls();
   const row=deliveryRow(), channel=$('delivery-channel').value, revision=deliveryRevision;
   $('releaseInfo').textContent='正在检查灵妙工作台版本…';
@@ -845,6 +859,7 @@ async function checkRelease(refresh=true,reinstall=false){
       :candidate?'可安装'+label:label+' · 无需更新';
   }catch(e){
     if(revision!==deliveryRevision)return;
+    if(e?.delivery==='AUTH')deliveryError(e);
     $('releaseInfo').textContent='检查失败：'+(e?.message||String(e))+'。可重新检查。';
     throw e;
   }finally{
@@ -1063,10 +1078,10 @@ async function pollInstallProgress(){
 setInterval(()=>{void pollInstallProgress();},1000);
 void pollInstallProgress();
 async function installWorkbench(fromWizard=false,reinstall=false){
-  if((busy&&!fromWizard)||checkingCloudcli||installRequested||installSnapshot?.running||!candidate)return false;
+  if((busy&&!fromWizard)||deliveryStatus==='loading'||checkingCloudcli||installRequested||installSnapshot?.running||!candidate)return false;
   const selection=candidate, requested=selection.version;
   if(selection.downgradeFrom&&!await confirmReturn('本机灵妙工作台',selection.downgradeFrom,requested,'当前服务继续运行，下次从托管目录启动时切换。'))return;
-  if(selection!==candidate||installRequested||selection.tenant!==deliveryRow()?.tenant||selection.channel!==chosenChannel)return false;
+  if(selection!==candidate||deliveryStatus==='loading'||installRequested||selection.tenant!==deliveryRow()?.tenant||selection.channel!==chosenChannel)return false;
   $('releaseInfo').textContent='正在下载并安装灵妙工作台 '+requested+'，可切换设置页或继续使用工作区。';
   installRequested=true;
   $('install-progress').hidden=false;
@@ -1082,7 +1097,10 @@ async function installWorkbench(fromWizard=false,reinstall=false){
     await refreshCloudcli().catch(()=>{});
     return true;
   }catch(e){
-    $('releaseInfo').textContent='安装未通过：'+(e?.message||String(e))+'。保留旧版本，请核对进度后重试。';
+    if(e?.delivery==='AUTH'&&candidate===selection)deliveryError(e);
+    const hint=e?.delivery==='AUTH'?'。请重新核验工作台授权。'
+      :e?.delivery?'。当前安装未变，可以直接重试。':'。保留旧版本，请核对进度后重试。';
+    $('releaseInfo').textContent='安装未通过：'+(e?.message||String(e))+hint;
     if(fromWizard)throw e;
     return false;
   }finally{
