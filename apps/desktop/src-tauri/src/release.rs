@@ -1,4 +1,5 @@
 mod prebuild;
+mod platform_lock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1837,10 +1838,13 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
             let lock_path=package.join("npm-shrinkwrap.json");
             let candidate=fs::read(&lock_path).map_err(crate::error)?;
             let mut graph:Value=serde_json::from_slice(&candidate).map_err(crate::error)?;
-            if pin_scan_tags(&mut graph) {
+            let restored = platform_lock::restore(saved_lock.as_deref().unwrap_or(&candidate), &mut graph)?;
+            let pinned = pin_scan_tags(&mut graph);
+            if restored || pinned {
                 if saved_lock.is_none() {saved_lock=Some(candidate);}
                 fs::write(&lock_path,serde_json::to_vec(&graph).map_err(crate::error)?).map_err(crate::error)?;
-                reporter.native_event("lockedTags");
+                if restored { reporter.native_event("platformLockRestored"); }
+                if pinned { reporter.native_event("lockedTags"); }
             }
             if incremental {
                 npm.args(["install","--no-save","--omit=dev","--global=false"]).current_dir(&package);
