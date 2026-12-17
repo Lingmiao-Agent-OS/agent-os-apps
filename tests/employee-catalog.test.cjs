@@ -150,11 +150,36 @@ test('process lease precedes native auth and rotating credentials are journaled 
   assert.match(lock,/try_lock\(\)/);
   assert.match(lock,/TryLockError::WouldBlock/);
   const renew=rust.slice(rust.indexOf('async fn renew('),rust.indexOf('async fn revoke('));
-  assert.ok(renew.indexOf('self.persist(true)?')<renew.indexOf('.send().await'));
-  assert.ok(renew.indexOf('self.refresh = rotated')<renew.lastIndexOf('self.persist(false)?'));
-  assert.ok(renew.lastIndexOf('self.persist(false)?')<renew.lastIndexOf('self.verify().await?'));
+  const journal=renew.indexOf('self.persist_to(true, &mut target)?');
+  const commit=renew.lastIndexOf('self.persist_to(false, &mut target)?');
+  assert.ok(journal>=0&&journal<renew.indexOf('.send().await'));
+  assert.ok(renew.indexOf('self.refresh = rotated')>=0&&renew.indexOf('self.refresh = rotated')<commit);
+  assert.ok(commit<renew.lastIndexOf('self.verify().await?'));
   assert.match(renew,/Err\(_\) => return Err\(RECOVERY_REQUIRED.into\(\)\)/);
   const expire=main.slice(main.indexOf('async fn catalog_expire'),main.indexOf('async fn catalog_logout'));
   assert.match(expire,/discard_terminal/);
   assert.doesNotMatch(expire,/session\.logout/);
+});
+
+test('a denied keychain prompt waits for a manual retry across focus, timer and online events',async()=>{
+  const vm=require('node:vm');
+  const ui=read('apps/desktop/ui/main.js');
+  const code=ui.slice(ui.indexOf('let retryRestore='),ui.indexOf("$('catalog-refresh').onclick"));
+  let calls=0;
+  const ctx=vm.createContext({
+    employee:null,catalogPhase:'idle',catalogEpoch:0,busy:false,listing:false,
+    catalogControls(){},catalogFeedback(){},
+    async invoke(){
+      if(++calls===1)throw Error('无法访问系统凭据库，请解锁后重试。');
+      return null;
+    },
+  });
+  vm.runInContext(code,ctx);
+  await ctx.restoreCatalog();
+  for(let i=0;i<4;i++)await ctx.keepCatalogAlive();
+  assert.equal(calls,1);
+  assert.equal(ctx.catalogPhase,'recovery');
+  await ctx.restoreCatalog();
+  assert.equal(calls,2);
+  assert.equal(ctx.catalogPhase,'idle');
 });

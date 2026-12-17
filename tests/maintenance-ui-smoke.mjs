@@ -131,6 +131,7 @@ try{
             ?{installedVersion:fixture.rollback?'1.37.12.6-rc.1':window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
             :{installedVersion:window.__flags.installed?'1.37.12.1':null,externalDetected:false,externalVersion:null,running:null,runtime:window.__flags.runtimeReady?{nodeVersion:'v22.24.0',npmVersion:'10.9.0',problem:null}:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
           case 'distribution_account':
+            if(window.__flags.grantError)throw window.__flags.grantError;
             if(!['me','activate'].includes(args.action))throw Error('重复认证不应发生');
             if(args.action==='activate')window.__flags.deliveryActivated=true;
             if(window.__flags.deliveryDenied)return {licenses:[]};
@@ -152,6 +153,7 @@ try{
             ?{version:'1.37.12.1',phase:'downloading',running:true,startedAt:Date.now()-1000,updatedAt:Date.now(),receivedBytes:20,totalBytes:100,activity:[]}
             :window.__flags.installed?{version:'1.37.12.1',phase:'complete',running:false,startedAt:Date.now()-1000,updatedAt:Date.now(),activity:[]}:null);
           case 'cloudcli_install':
+            if(window.__flags.installError)throw window.__flags.installError;
             window.__flags.installing=true;await gate('install');window.__flags.installing=false;window.__flags.installed=true;window.__flags.runtimeReady=true;return '1.37.12.1';
           case 'desktop_update_progress':return window.__flags.downloading
             ?{version:window.__flags.downloadVersion,phase:window.__flags.downloadPhase||'downloading',running:true,receivedBytes:window.__flags.downloadPhase?0:1048576,totalBytes:6291456}:null;
@@ -577,6 +579,33 @@ try{
     assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='cloudcli_install')),false);
     assert.deepEqual(errors,[]);
     report.push('remembered remote opens before release check, offline feedback, scoped navigation and fallback');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'local',restored:true,platform:'mac'});
+    await hidden(page,'#panel');await page.locator('#settings').click();
+    await visible(page,'#delivery-form');await page.locator('#delivery-serial').fill('synthetic-serial');
+    await page.locator('#delivery-activate').click();
+    await includes(page,'#releaseInfo','1.37.12.1');
+    await page.evaluate(()=>{window.__flags.grantError='[DELIVERY_NETWORK] 工作台发行服务连接超时';});
+    await page.locator('#delivery-login').click();
+    await includes(page,'#delivery-note','超时');
+    assert.equal(await page.locator('#delivery-tenant').inputValue(),'demo');
+    assert.equal(await page.locator('#delivery-channel').inputValue(),'stable');
+    assert.equal(await page.locator('#installRelease').isDisabled(),false);
+    await page.evaluate(()=>{window.__flags.installError='[DELIVERY_SERVICE] 工作台发行服务暂不可用';});
+    await page.locator('#installRelease').click();
+    await includes(page,'#releaseInfo','暂不可用');
+    assert.equal(await page.locator('#installRelease').isDisabled(),false);
+    assert.ok(!(await page.locator('#releaseInfo').textContent()).includes('[DELIVERY_'));
+    await page.evaluate(()=>{window.__flags.installError='[DELIVERY_AUTH] 设备未获授权';});
+    await page.locator('#installRelease').click();
+    await includes(page,'#releaseInfo','未获授权');
+    assert.equal(await page.locator('#installRelease').isDisabled(),true);
+    const attempts=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='cloudcli_install'));
+    assert.equal(attempts.length,2);assert.deepEqual(attempts[0].args,attempts[1].args);
+    assert.deepEqual(errors,[]);
+    report.push('temporary distribution failures retain the current selection, explicit denial disables installation');
     await context.close();
   }
   {

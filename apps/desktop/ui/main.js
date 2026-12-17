@@ -2,7 +2,13 @@
 const $ = id => document.getElementById(id);
 const invoke = (cmd, args={}) => {
   if (!window.__TAURI__?.core) return Promise.reject(new Error('请从 Tauri 客户端运行，而不是普通浏览器'));
-  return window.__TAURI__.core.invoke(cmd,args);
+  const request=window.__TAURI__.core.invoke(cmd,args);
+  if(!['distribution_account','cloudcli_latest','cloudcli_install'].includes(cmd))return request;
+  return request.catch(error=>{
+    const match=/^\[DELIVERY_(NETWORK|SERVICE|AUTH)\] (.+)$/.exec(error?.message||String(error));
+    if(!match)throw error;
+    throw Object.assign(new Error(match[2]),{delivery:match[1]});
+  });
 };
 const isMac=navigator.platform.startsWith('Mac');
 if(isMac)document.documentElement.classList.add('mac');
@@ -154,7 +160,7 @@ function releaseDetails(prefix,info){
     ?'发布于 '+new Date(date).toLocaleString('zh-CN',{hour12:false}):'未提供发布时间';
   $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
 }
-const installLabels={lockedTags:'已按发行锁文件固定 react-scan 依赖版本',
+const installLabels={platformLockRestored:'已补齐 CloudCLI 1.37.12.25 锁文件中的平台依赖',lockedTags:'已按发行锁文件固定 react-scan 依赖版本',
   nativeChecking:'检查 SQLite 版本和预编译缓存',nativeDownloading:'下载 SQLite 预编译包',nativeVerifying:'校验并加载 SQLite 原生模块',
   nativeCacheHit:'已复用校验通过的 SQLite 预编译包',nativeRetry:'正在重新下载 SQLite 预编译包',nativeVerified:'SQLite 预编译包校验通过',nativeCacheSkipped:'本次使用临时副本，未能保留 SQLite 缓存',
 inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmMemoryRetry:'npm 内存不足，保留缓存并改为逐个解包重试一次',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
@@ -613,8 +619,8 @@ function renderMaintenanceControls(){
   $('app-channel').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
   $('app-download').textContent=appDownloading?'下载中…':appStatus?.downgrade?'下载正式版并手动回退':'下载安装包';
   const grant=deliveryRow();
-  $('delivery-channel').disabled=!grant?.device||grant.status!=='active'||busy||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
-  $('delivery-tenant').disabled=installRequested;
+  $('delivery-channel').disabled=!grant?.device||grant.status!=='active'||busy||deliveryStatus==='loading'||checkingCloudcli||installRequested||Boolean(installSnapshot?.running);
+  $('delivery-tenant').disabled=installRequested||deliveryStatus==='loading';
   $('delivery-login').disabled=busy||installRequested||!!deliveryQuery||catalogPhase==='logout'||catalogPhase==='restore'||catalogPhase==='login';
   $('app-download').hidden=!appCandidate||appCandidate===downloadedVersion;
   $('app-download').disabled=busy||checkingApp||appDownloading||appBrowserOpening;
@@ -679,7 +685,7 @@ function showCloudcli(){
   $('start').disabled=busy||(!installedVersion&&!externalDetected&&!running);
   $('checkRelease').disabled=busy||checkingCloudcli||installRequested;
   $('clear-cloudcli-cache').disabled=busy||Boolean(installSnapshot?.running)||installRequested;
-  $('installRelease').disabled=!candidate||busy||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
+  $('installRelease').disabled=!candidate||busy||deliveryStatus==='loading'||checkingCloudcli||Boolean(installSnapshot?.running)||installRequested;
   $('installRelease').textContent=candidate?(candidate.downgradeFrom?'回退至正式版 ':installedVersion?'更新至 ':externalDetected||running?'安装托管版 ':'安装 ')+candidate.version+(runtime.problem?'（自动准备 Node.js）':''):installedVersion?'更新 CloudCLI':externalDetected||running?'安装托管版':'安装 CloudCLI';
 }
 async function refreshCloudcli(diagnosticComponent=null){
@@ -775,17 +781,25 @@ async function refreshDelivery(autoCheck=true){
   if(!employee||catalogPhase!=='idle'||installRequested)return;
   if(deliveryQuery)return deliveryQuery;
   const epoch=deliveryEpoch, who=employee.username;
+  // Freeze the current selection during a read-only refresh. Only this same
+  // employee can retry it, and installation always rechecks the live release.
+  deliveryRevision++;
   deliveryStatus='loading';
   $('delivery-note').textContent='正在核验 '+who+' 的工作台授权…';
   $('delivery-login').textContent='刷新授权';
-  resetCandidate();
+  showCloudcli();
   const task=(async()=>{
     try{
       const result=await invoke('distribution_account',{action:'me'});
       if(epoch!==deliveryEpoch||employee?.username!==who)return;
       showGrants(result,autoCheck);
     }catch(error){
-      if(epoch===deliveryEpoch)deliveryError(error);
+      if(epoch!==deliveryEpoch||employee?.username!==who)return;
+      if(deliveryRow()&&['NETWORK','SERVICE'].includes(error?.delivery)){
+        deliveryStatus='ready';
+        $('delivery-note').textContent=error.message+'。保留上次核验信息，安装时会重新核验。';
+        showCloudcli();
+      }else deliveryError(error);
     }
   })();
   deliveryQuery=task;renderMaintenanceControls();
@@ -824,7 +838,7 @@ $('delivery-activate').onclick=async()=>{
 
 
 async function checkRelease(refresh=true,reinstall=false){
-  if(checkingCloudcli||installRequested)return;
+  if(checkingCloudcli||installRequested||deliveryStatus==='loading')return;
   checkingCloudcli=true;candidate=null;releaseDetails('workbench',null);showCloudcli();renderMaintenanceControls();
   const row=deliveryRow(), channel=$('delivery-channel').value, revision=deliveryRevision;
   $('releaseInfo').textContent='正在检查灵妙工作台版本…';
@@ -845,6 +859,7 @@ async function checkRelease(refresh=true,reinstall=false){
       :candidate?'可安装'+label:label+' · 无需更新';
   }catch(e){
     if(revision!==deliveryRevision)return;
+    if(e?.delivery==='AUTH')deliveryError(e);
     $('releaseInfo').textContent='检查失败：'+(e?.message||String(e))+'。可重新检查。';
     throw e;
   }finally{
@@ -1063,10 +1078,10 @@ async function pollInstallProgress(){
 setInterval(()=>{void pollInstallProgress();},1000);
 void pollInstallProgress();
 async function installWorkbench(fromWizard=false,reinstall=false){
-  if((busy&&!fromWizard)||checkingCloudcli||installRequested||installSnapshot?.running||!candidate)return false;
+  if((busy&&!fromWizard)||deliveryStatus==='loading'||checkingCloudcli||installRequested||installSnapshot?.running||!candidate)return false;
   const selection=candidate, requested=selection.version;
   if(selection.downgradeFrom&&!await confirmReturn('本机灵妙工作台',selection.downgradeFrom,requested,'当前服务继续运行，下次从托管目录启动时切换。'))return;
-  if(selection!==candidate||installRequested||selection.tenant!==deliveryRow()?.tenant||selection.channel!==chosenChannel)return false;
+  if(selection!==candidate||deliveryStatus==='loading'||installRequested||selection.tenant!==deliveryRow()?.tenant||selection.channel!==chosenChannel)return false;
   $('releaseInfo').textContent='正在下载并安装灵妙工作台 '+requested+'，可切换设置页或继续使用工作区。';
   installRequested=true;
   $('install-progress').hidden=false;
@@ -1082,7 +1097,10 @@ async function installWorkbench(fromWizard=false,reinstall=false){
     await refreshCloudcli().catch(()=>{});
     return true;
   }catch(e){
-    $('releaseInfo').textContent='安装未通过：'+(e?.message||String(e))+'。保留旧版本，请核对进度后重试。';
+    if(e?.delivery==='AUTH'&&candidate===selection)deliveryError(e);
+    const hint=e?.delivery==='AUTH'?'。请重新核验工作台授权。'
+      :e?.delivery?'。当前安装未变，可以直接重试。':'。保留旧版本，请核对进度后重试。';
+    $('releaseInfo').textContent='安装未通过：'+(e?.message||String(e))+hint;
     if(fromWizard)throw e;
     return false;
   }finally{
@@ -1229,13 +1247,13 @@ function renderCatalog(rows,epoch){
     row.append(button);root.append(row);
   }
 }
-async function refreshCatalog(){
+async function refreshCatalog(manual=false){
   if(!employee||listing||catalogPhase!=='idle')return;
   const epoch=++catalogEpoch;
   listing=true;clearRows();
   $('catalog-result').textContent='正在查询已授权实例…';catalogControls();
   try{
-    const result=await invoke('catalog_instances');
+    const result=await invoke('catalog_instances',{manual});
     if(epoch!==catalogEpoch)return;
     if(!result){
       await leaveCatalog(false,true);
@@ -1315,8 +1333,9 @@ async function restoreCatalog(){
     if(epoch!==catalogEpoch)return;
     const message=error?.message||String(error);
     const terminal=message==='企业登录已失效，请重新登录。'||message==='企业续期结果无法确认，为保护账号安全，请重新验证企业账号。';
-    retryRestore=!terminal;catalogPhase=terminal?'idle':'recovery';
-    catalogFeedback(message,true);catalogControls();
+    const storage=message==='无法访问系统凭据库，请解锁后重试。';
+    retryRestore=!terminal&&!storage;catalogPhase=terminal?'idle':'recovery';
+    catalogFeedback(storage?'暂时无法读取或保存企业凭据，已暂停自动重试。请解锁系统凭据库后点「重试登录」。':message,true);catalogControls();
   }
 }
 async function keepCatalogAlive(){
@@ -1341,7 +1360,10 @@ async function keepCatalogAlive(){
     // Transport, vault or profile verification failure is not proof of expiry.
     // Keep the UI intact and retry; APIs continue to enforce live permissions.
     if(epoch===catalogEpoch&&employee){
-      catalogKeepaliveNotice='企业会话待恢复：'+(error?.message||String(error));
+      const reason=error?.message||String(error);
+      catalogKeepaliveNotice=reason==='无法访问系统凭据库，请解锁后重试。'
+        ?'凭据库访问已暂停。请解锁系统凭据库后点「刷新列表」重试。'
+        :'企业会话待恢复：'+reason;
       catalogFeedback(catalogKeepaliveNotice,true);
       $('catalog-status').textContent='待恢复';
     }
@@ -1372,7 +1394,7 @@ async function leaveCatalog(switching,expired=false){
     catalogFeedback(error?.message||String(error),true);catalogControls();
   }
 }
-$('catalog-refresh').onclick=refreshCatalog;
+$('catalog-refresh').onclick=()=>refreshCatalog(true);
 $('catalog-switch').onclick=()=>leaveCatalog(true);
 $('catalog-logout').onclick=$('catalog-forget').onclick=()=>leaveCatalog(false);
 $('catalog-retry').onclick=restoreCatalog;
@@ -1381,9 +1403,9 @@ setInterval(keepCatalogAlive,60000);
 async function refreshCatalogDiagnostics(){
   try{
     const d=await invoke('catalog_diagnostics');
-    const labels={ready:'会话正常',retry:'网络异常，等待重试',storage:'凭据库待写入',checking:'待核验身份',reauth:'续期结果不确定，需要重新验证',expired:'已失效',inactive:'未登录'};
+    const labels={ready:'会话正常',retry:'网络异常，等待重试',storage:'凭据库待写入',locked:'系统凭据库访问失败，等待手动重试',missing:'启动时未找到企业登录凭据',checking:'待核验身份',reauth:'续期结果不确定，需要重新验证',expired:'已失效',inactive:'未登录'};
     $('catalog-diag-state').textContent='状态：'+(labels[d?.state]||'未能检查')+(d?.profileVerified?' · 身份已核验':'');
-    $('catalog-diag-storage').textContent='凭据存储：'+(d?.remembered?'系统安全凭据库':'未保存');
+    $('catalog-diag-storage').textContent='凭据存储：'+(d?.state==='locked'?'暂时无法确认':d?.state==='reauth'&&d?.remembered?'续期中断，旧凭据已停用':d?.remembered?'系统安全凭据库':'未保存');
     $('catalog-diag-renewal').textContent='本次运行最近续期：'+(d?.lastRefreshAt?new Date(d.lastRefreshAt*1000).toLocaleString():'暂无');
   }catch{
     $('catalog-diag-state').textContent='暂时无法读取认证诊断，请稍后重试。';

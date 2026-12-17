@@ -165,16 +165,18 @@ pub fn classify(text: &str) -> &'static str {
         }
         return "NPM_DEPENDENCY";
     }
+    if text.starts_with("[DELIVERY_SERVICE] ") { return "SERVICE_UNAVAILABLE"; }
+    if text.starts_with("[DELIVERY_AUTH] ") { return "AUTHORIZATION"; }
     let low = text.to_ascii_lowercase();
     for (code, needles) in [
-        ("DNS", &["enotfound", "eai_again", "dns error", "dns lookup", "name resolution", "failed to lookup address", "no such host"][..]),
+        ("DNS", &["enotfound", "eai_again", "dns error", "dns lookup", "name resolution", "failed to lookup address", "no such host", "域名解析失败"][..]),
         ("TLS_CERTIFICATE", &["certificate", "cert_has_expired", "self_signed_cert", "unable_to_verify_leaf_signature", "unable to get local issuer", "unknownissuer", "unknown issuer", "证书"][..]),
         ("TLS", &["tls", "ssl", "eproto"][..]),
         ("PROXY", &["proxy", "tunnel", "代理"][..]),
         ("ETIMEDOUT", &["etimedout", "esockettimedout", "timed out", "timeout", "超时"][..]),
         ("ECONNREFUSED", &["econnrefused", "connection refused", "拒绝连接"][..]),
         ("ECONNRESET", &["econnreset", "connection reset", "socket hang up", "连接重置"][..]),
-        ("ENETUNREACH", &["enetunreach", "network is unreachable", "network unreachable"][..]),
+        ("ENETUNREACH", &["enetunreach", "network is unreachable", "network unreachable", "网络不可达"][..]),
         ("EACCES", &["eacces", "eperm", "permission denied", "access is denied", "os error 5", "权限不足", "没有权限", "无权限", "拒绝访问"][..]),
         ("ENOSPC", &["enospc", "no space left", "disk full", "磁盘空间"][..]),
         ("ENOENT", &["enoent", "no such file", "not found", "未检测到", "未发现", "未找到", "未安装"][..]),
@@ -193,6 +195,7 @@ pub fn classify(text: &str) -> &'static str {
     ] {
         if needles.iter().any(|term| low.contains(*term)) { return code; }
     }
+    if text.starts_with("[DELIVERY_NETWORK] ") { return "NETWORK"; }
     "unspecified"
 }
 
@@ -202,7 +205,7 @@ pub fn network_context() {
     note("network-context", format!("httpProxySet={}; httpsProxySet={}; allProxySet={}; noProxySet={}",
         any("HTTP_PROXY","http_proxy"),any("HTTPS_PROXY","https_proxy"),any("ALL_PROXY","all_proxy"),any("NO_PROXY","no_proxy")));
 }
-pub fn http_error(source: &'static str, err: &reqwest::Error) {
+pub fn http_error(source: &'static str, err: &reqwest::Error) -> &'static str {
     // Error chains can contain signed URLs; inspect them only in memory.
     let mut code = classify(&err.to_string());
     let mut cause = std::error::Error::source(err);
@@ -211,12 +214,14 @@ pub fn http_error(source: &'static str, err: &reqwest::Error) {
         if candidate != "unspecified" { code = candidate; }
         cause = e.source();
     }
+    if err.is_timeout() { code = "ETIMEDOUT"; }
     let kind = if err.is_timeout() { "timeout" } else if err.is_connect() { "connect" }
         else if err.is_status() { "http-status" } else if err.is_body() { "body" }
         else if err.is_decode() { "decode" } else if err.is_redirect() { "redirect" }
         else { "request" };
     note("http-error", format!("source={source}; kind={kind}; code={code}; status={}",
         err.status().map(|s| s.as_u16().to_string()).unwrap_or_else(|| "-".into())));
+    code
 }
 pub fn http_response(source: &'static str, response: &reqwest::Response) {
     note("http-response", format!("source={source}; status={}; bytes={}",
