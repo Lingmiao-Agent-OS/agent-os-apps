@@ -68,7 +68,7 @@ impl Failure {
             200 => return Ok(response),
             401 => "[DELIVERY_AUTH] 当前企业登录无法通过发行授权核验",
             403 => "[DELIVERY_AUTH] 账号、序列号或设备未获授权。已有工作台可继续使用",
-            404 => "当前渠道没有可安装的版本。",
+            404 => NOT_FOUND,
             409 => "设备名额已满或版本发生冲突，请联系管理员。",
             408 | 500 | 502 | 503 | 504 => {
                 return Err(Self {
@@ -208,3 +208,5 @@ impl Transport {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) const NOT_FOUND: &str = "当前渠道没有可安装的版本。";

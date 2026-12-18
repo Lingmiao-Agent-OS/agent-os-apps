@@ -1226,7 +1226,7 @@ async fn cloudcli_install(webview: Webview, app: AppHandle, selection: distribut
                 let package=state.delivery.lock().await.package(token,&root,&selection).await?;
                 package
             };
-            release::install_or_repair_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref(), reinstall.unwrap_or(false)).await
+            release::install_or_repair_with_progress(&root, &home, &version, release, response, &state.install_progress, selection.downgrade_from.as_deref(), reinstall.unwrap_or(false), Some((&app,&selection))).await
         }.await;
         state.install_progress.phase(if result.is_ok() { "complete" } else { "failed" });
         result.map(|active| active.version)
@@ -1302,8 +1302,8 @@ async fn control_local(webview: Webview, app: AppHandle, restart: bool, version:
     let home = app.path().home_dir().map_err(error)?;
     if restart {
         if std::env::var_os("CLOUDCLI_BIN").is_some() { return Err("请先取消外部启动路径覆盖".into()); }
-        release::installed(&root)?.ok_or("请先安装托管版本")?.entry(&root)?;
-        release::node_command(&home).await?;
+        let active=release::installed(&root)?.ok_or("请先安装托管版本")?;
+        release::managed_node_command(&home,&root,&active).await?;
     }
     let current = discover_impl(&app).await.ok_or("未发现服务，请刷新")?;
     if current.url != "http://127.0.0.1:3001/" || current.health.version.as_deref()!=Some(version.as_str()) {
@@ -1321,7 +1321,7 @@ async fn launch(app: &AppHandle, root: &Path) -> Result<Local,String> {
     let mut command = if std::env::var_os("CLOUDCLI_BIN").is_some() {
         external_launcher(&home).await?.ok_or("未找到 CLOUDCLI_BIN")?
     } else if let Some(active) = release::installed(&root)? {
-        let mut command = release::node_command(&home).await?;
+        let mut command = release::managed_node_command(&home,root,&active).await?;
         let entry=active.entry(&root)?;
         if entry.parent().and_then(Path::parent).is_some_and(|p|p.join("auth/desktop-proof.js").is_file()){
             let _=managed::prepare(&mut command);

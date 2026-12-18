@@ -161,9 +161,10 @@ function releaseDetails(prefix,info){
   $(prefix+'-notes').textContent=info?.releaseNotes?.trim()||(info?'此版本未提供更新说明。':'');
 }
 const installLabels={platformLockRestored:'已补齐 CloudCLI 1.37.12.25 锁文件中的平台依赖',lockedTags:'已按发行锁文件固定 react-scan 依赖版本',
+  runtimeSelected:'已选择与本机匹配的 Node.js',platformChecking:'核对平台依赖与版本',platformTicket:'验证平台依赖下载授权',platformDownloading:'下载平台依赖包',platformCached:'已校验本机平台依赖包',platformExtracting:'解压并核对平台依赖',platformVerified:'平台依赖清单校验通过',platformLegacy:'平台依赖包暂不可用，使用锁文件安装',platformRebuild:'离线执行依赖安装脚本',platformReady:'平台依赖及原生模块验证通过',cacheLookup:'正在查询 npm 缓存',
   nativeChecking:'检查 SQLite 版本和预编译缓存',nativeDownloading:'下载 SQLite 预编译包',nativeVerifying:'校验并加载 SQLite 原生模块',
   nativeCacheHit:'已复用校验通过的 SQLite 预编译包',nativeRetry:'正在重新下载 SQLite 预编译包',nativeVerified:'SQLite 预编译包校验通过',nativeCacheSkipped:'本次使用临时副本，未能保留 SQLite 缓存',
-inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，转入 npm 安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmMemoryRetry:'npm 内存不足，保留缓存并改为逐个解包重试一次',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
+inspectLegacy:'正在核对旧版已安装依赖和原生模块',incrementalInstall:'保留可用依赖，补齐缺失或变更的包',incrementalReady:'增量安装及启动验证通过',checkingLocalTree:'检查已安装依赖的兼容性和完整性',localTreeReady:'已复用本机依赖并通过启动验证',localTreeFallback:'未找到可复用的完整依赖，正在准备安装',indexingDependencies:'记录已验证依赖，供下次升级复用',npmMemoryRetry:'npm 内存不足，保留缓存并改为逐个解包重试一次',npmIsolatedRetry:'npm 退出码 134，使用临时缓存降低并发重试一次',dependencyFiles:'依赖文件数量发生变化',legacyInstall:'旧版安装包，npm 在线解析依赖',checking:'检查环境与版本',runtime:'正在准备 Node.js / npm', 'runtime-verifying':'校验并解压 Node.js / npm',downloading:'下载安装包',checksum:'校验安装包',dependencies:'安装依赖与原生模块',verifying:'验证版本及服务启动',activating:'激活已验证版本',complete:'安装完成',failed:'安装失败',seedChecking:'正在获取并验证灵妙公共依赖缓存',seedVerified:'已匹配本地依赖，剩余项目由 npm 安装',seedFallback:'公共缓存不可用，已回退到 npm 锁定安装',lockedInstall:'正在按发行包锁定版本安装依赖',cacheFirst:'优先使用本机缓存，联网补齐缺失依赖',registryRefresh:'缓存未找到所需版本，正在刷新 npm 索引',cacheHit:'已命中 npm 缓存',networkRetry:'npm 请求尝试失败',fetching:'正在获取 npm 依赖',nativeModules:'正在准备原生模块',lifecycle:'正在执行安装脚本',npmError:'npm 报告错误，等待退出结果',processOutput:'安装进程有新输出'};
 const connectionDialog=$('connection-dialog');
 function save(){localStorage.setItem(KEY,JSON.stringify(state));}
 function notice(msg,err=false){$('notice').textContent=String(msg||'');$('notice').dataset.error=String(err);}
@@ -668,7 +669,7 @@ function showCloudcli(){
   $('runningVersion').textContent=running?(running.health.version||'版本未知')+' · '+running.url:'未发现服务';
   $('workbench-status').textContent=running?'运行中':installedVersion||externalDetected?'未运行':'尚未安装';
   $('workbench-status').dataset.running=String(Boolean(running));
-  $('runtime-status').textContent=(runtime.nodeVersion?'Node.js '+runtime.nodeVersion:'未检测到可用 Node.js')+' · '+(runtime.npmVersion?'npm '+runtime.npmVersion:'npm 未就绪');
+  $('runtime-status').textContent=(runtime.nodeVersion?'Node.js '+runtime.nodeVersion+(runtime.platform?' · '+runtime.platform:''):'未检测到可用 Node.js')+' · '+(runtime.npmVersion?'npm '+runtime.npmVersion:'npm 未就绪');
   $('runtime-guide').hidden=!runtime.problem;
   $('runtime-problem').textContent=runtime.problem||'';
   $('get-node').hidden=!runtime.problem;
@@ -1000,11 +1001,11 @@ function renderInstallProgress(p){
   if(installSnapshot?.operationId!==p.operationId)$('install-log-result').textContent='';
   installSnapshot=p;
   $('install-progress').hidden=false;
-  $('install-phase').textContent=(installLabels[p.phase]||'安装状态')+' · '+p.version;
+  $('install-phase').textContent=(installLabels[p.phase]||'安装状态')+' · '+p.version+(p.platform?' · '+p.platform:'');
   const end=p.running?Date.now():p.updatedAt;
   $('install-elapsed').textContent=Math.max(0,Math.floor((end-p.startedAt)/1000))+' 秒';
   const bar=$('install-bar');
-  const transfer=['downloading','runtime','nativeDownloading'].includes(p.phase) || (p.phase==='dependencies' && p.seedStatus==='seedChecking');
+  const transfer=['downloading','runtime','nativeDownloading','platformDownloading'].includes(p.phase) || (p.phase==='dependencies' && p.seedStatus==='seedChecking');
   const tracked=p.running&&p.phase==='dependencies'&&!transfer&&p.dependencyTotal>0;
   const age=at=>Math.max(0,Math.floor((end-at)/1000));
   const coverage=$('dependency-coverage');
@@ -1044,8 +1045,8 @@ function renderInstallProgress(p){
   if(p.phase==='dependencies'){
     if(p.npmMemory?.[0])info.push('已解包 '+p.npmMemory[2]+' 个依赖，并发上限 '+p.npmMemory[0]+'，安装进程采样内存最高 '+p.npmMemory[4]+' MiB');
     if(p.installMode)info.push(installLabels[p.seedStatus==='incrementalInstall'?'incrementalInstall':p.installMode]);
-    if(p.seedStatus)info.push(p.seedMatches?'公共缓存匹配 '+p.seedMatches+' 项':installLabels[p.seedStatus]);
-    if(p.installMode)info.push('npm 获取记录 '+(p.npmFetches||0)+' 次，缓存命中 '+(p.npmHits||0)+' 次，请求尝试失败 '+(p.npmFailures||0)+' 次');
+    if(p.seedStatus&&p.seedStatus!==p.installMode)info.push(p.seedMatches?'公共缓存匹配 '+p.seedMatches+' 项':installLabels[p.seedStatus]);
+    if(p.installMode&&p.installMode!=='platformRebuild')info.push('npm 获取记录 '+(p.npmFetches||0)+' 次，已确认缓存命中 '+(p.npmHits||0)+' 次，请求尝试失败 '+(p.npmFailures||0)+' 次');
     if(last&&last.kind!==p.seedStatus&&last.kind!==p.installMode)info.push('最近活动 '+activity(last));
     if(p.dependencyStart)info.push('依赖阶段已用 '+age(p.dependencyStart)+' 秒');
     if(p.idleLimitSecs&&p.totalLimitSecs)info.push('连续 '+p.idleLimitSecs/60+' 分钟无进展超时，整个阶段最多 '+p.totalLimitSecs/60+' 分钟');
@@ -1060,7 +1061,7 @@ function renderInstallProgress(p){
     if(reasons[p.npmFailure])info.push(reasons[p.npmFailure]);
     if(info.length)info.push('未切换版本，请查看诊断日志');
   }
-  $('install-detail').textContent=info.length?info.join(' · '):['downloading','runtime','nativeDownloading'].includes(p.phase)
+  $('install-detail').textContent=info.length?info.join(' · '):['downloading','runtime','nativeDownloading','platformDownloading'].includes(p.phase)
     ? (p.receivedBytes/1048576).toFixed(1)+' MB'+(p.totalBytes?' / '+(p.totalBytes/1048576).toFixed(1)+' MB':'')
     : p.running?(quiet>=30?'最近 '+quiet+' 秒暂无新活动；仍在等待安装进程。':'正在执行当前阶段，依赖安装无法预估总量。')
       : p.phase==='failed'?'安装未通过，保留上一次已激活版本；请检查下方活动和错误提示。':'已通过版本与服务检查。';
