@@ -42,11 +42,15 @@ fn config() -> Result<Config, String> {
 }
 
 fn direct_url(ticket: &Value, channel: &str, digest: &str) -> Result<reqwest::Url, String> {
+    checked_ticket(ticket,channel,digest,digest)
+}
+
+fn checked_ticket(ticket:&Value, channel:&str, digest:&str, object:&str) -> Result<reqwest::Url,String> {
     let url = reqwest::Url::parse(ticket["url"].as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
     if url.scheme() != "https" || url.host_str() != Some("cloud-cli.oss-cn-beijing.aliyuncs.com")
         || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
         || url.fragment().is_some() || url.query().unwrap_or_default().is_empty()
-        || url.path() != format!("/workbench/v1/product-cloudcli/{channel}/objects/{digest}")
+        || url.path() != format!("/workbench/v1/product-cloudcli/{channel}/objects/{object}")
         || ticket["sha256"].as_str() != Some(digest) || ticket["expiresIn"].as_u64() != Some(300)
     { return Err(INVALID.into()); }
     Ok(url)
@@ -417,6 +421,37 @@ impl Session {
             response,
         ))
     }
+}
+
+pub(crate) async fn platform_url(app:&AppHandle, selection:&Selection, primary:&str,
+    platform:&str, digest:&str, size:u64) -> Result<Option<reqwest::Url>,String> {
+    if !release::PLATFORMS.contains(&platform) { return Err(INVALID.into()); }
+    let state=app.state::<crate::Host>();
+    let mut employee=state.catalog.lock().await;
+    let token=employee_access(&mut employee).await?;
+    let delivery=state.delivery.lock().await;
+    let item=delivery.selected.as_ref().ok_or(AUTH)?;
+    let tenant=delivery.selected_tenant.as_deref().ok_or(AUTH)?;
+    if !selection.matches_scope(item,tenant) || item.sha256!=primary { return Err(INVALID.into()); }
+    if item.tenant!=PRODUCT_SCOPE { return Ok(None); }
+    let path=format!("{BASE}/releases/{}/package?tenant={tenant}&platform={platform}",item.release_id);
+    let response=match delivery.signed(token,Method::GET,&path,vec![]).await {
+        Ok(response)=>response,
+        Err(e) if e==transport::NOT_FOUND => return Ok(None),
+        Err(e)=>return Err(e),
+    };
+    let ticket:Value=catalog::json(response).await?;
+    if ticket["size"].as_u64()!=Some(size) {return Err(INVALID.into());}
+    checked_ticket(&ticket,&item.channel,digest,&format!("{primary}.{platform}.tgz")).map(Some)
+}
+
+#[test]
+fn platform_ticket_cannot_swap_primary_or_architecture() {
+    let t=json!({"url":"https://cloud-cli.oss-cn-beijing.aliyuncs.com/workbench/v1/product-cloudcli/stable/objects/abc.darwin-arm64.tgz?sig=x","sha256":"def","expiresIn":300});
+    assert!(checked_ticket(&t,"stable","def","abc.darwin-arm64.tgz").is_ok());
+    assert!(checked_ticket(&t,"stable","def","abc.darwin-x64.tgz").is_err());
+    assert!(checked_ticket(&t,"stable","def","def.darwin-arm64.tgz").is_err());
+    assert!(checked_ticket(&t,"stable","abc","abc.darwin-arm64.tgz").is_err());
 }
 
 // Callers hold the catalog lock throughout authorization; no second token cache.

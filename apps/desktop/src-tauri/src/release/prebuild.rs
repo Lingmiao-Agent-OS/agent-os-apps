@@ -97,6 +97,24 @@ impl Prebuild {
         Ok(())
     }
 
+    pub(super) async fn from_pack(root:&Path, node:&Path, home:&Path, package:&Path,
+        unpacked:&Path, reporter:&InstallReporter) -> Result<Self,String> {
+        let mut plan=Self {
+            stage:tempfile::tempdir_in(root).map_err(crate::error)?,
+            cache:unpacked.join("prebuilds"),
+            deferred:false,
+        };
+        reporter.phase("nativeChecking");
+        // The local helper independently pins the exact runtime ABI and SHA-256.
+        let mut state=plan.inspect(node,home,package,"locked").await?;
+        if matches!(state,State::Download{..}) {
+            plan.cache=root.join("native-prebuilds");
+            state=plan.inspect(node,home,package,"locked").await?;
+        }
+        plan.obtain(state,reporter).await?;
+        Ok(plan)
+    }
+
     pub(super) async fn prepare(root: &Path, node: &Path, home: &Path, package: &Path,
         locked: bool, reporter: &InstallReporter) -> Result<Option<Self>, String> {
         // 只有开发者显式允许时，才沿用依赖自己的本地编译回退。

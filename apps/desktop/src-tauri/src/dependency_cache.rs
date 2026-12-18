@@ -63,7 +63,14 @@ pub fn key(package: &Path, runtime: &str, npm: &str) -> Option<String> {
         None => None,
     };
     if ["preinstall","install","prepublish","preprepare","postprepare"].iter().any(|name|manifest["scripts"][*name].is_string()) { return None; }
-    let input = json!([postinstall,env::consts::OS, env::consts::ARCH, runtime, npm, manifest, lock]);
+    let mut input = json!([postinstall,env::consts::OS, env::consts::ARCH, runtime, npm, manifest, lock]);
+    let index="scripts/release/platform-index.json";
+    if package.join(index).try_exists().ok()? {
+        // Keep upgrades with identical payloads reusable. Unindexed legacy trees cannot qualify.
+        let platform=runtime.split_once('-')?.1.rsplit_once('-')?.0;
+        let meta=read(index)?;
+        input.as_array_mut()?.push(json!([meta["schema"],meta["platforms"][platform]["sha256"].as_str()?]));
+    }
     Some(hex(&Sha256::digest(serde_json::to_vec(&input).ok()?)))
 }
 

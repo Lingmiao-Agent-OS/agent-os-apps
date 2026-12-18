@@ -1,4 +1,6 @@
 mod prebuild;
+mod platform;
+pub(crate) use platform::TARGETS as PLATFORMS;
 mod platform_lock;
 
 use serde::{Deserialize, Serialize};
@@ -295,6 +297,7 @@ const MIN_NODE_MAJOR: u64 = 22;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
+    platform: Option<&'static str>,
     node_version: Option<String>,
     npm_version: Option<String>,
     problem: Option<String>,
@@ -304,7 +307,7 @@ impl RuntimeStatus {
     pub fn has_problem(&self) -> bool { self.problem.is_some() }
     fn problem(node_version: Option<String>, message: impl Into<String>) -> Self {
         Self {
-            node_version,
+            platform: None, node_version,
             npm_version: None,
             problem: Some(message.into()),
         }
@@ -365,7 +368,21 @@ pub async fn node_command(home: &Path) -> Result<Command, String> {
     let (node, _, _) = installation_runtime(home)
         .await
         .map_err(RuntimeStatus::into_error)?;
-    let mut command = command_for_node(&node)?;
+    service_command(home,&node).await
+}
+
+pub(crate) async fn managed_node_command(home:&Path,root:&Path,active:&Installed) -> Result<Command,String> {
+    active.entry(root)?;
+    let marker=root.join(&active.directory).join("node-identity");
+    if !marker.try_exists().map_err(crate::error)? { return node_command(home).await; }
+    let identity=fs::read_to_string(marker).map_err(crate::error)?;
+    let (node,_,_)=matching_runtime(home,Some(&identity)).await
+        .ok_or("未找到与已安装工作台架构及 ABI 匹配的 Node.js，请修复安装。")?;
+    service_command(home,&node).await
+}
+
+async fn service_command(home:&Path,node:&Path) -> Result<Command,String> {
+    let mut command = command_for_node(node)?;
     // GUI launches do not inherit shell startup files. Keep Node and inherited
     // paths first and extend only the service environment, never npm installs.
     let mut dirs = vec![node.parent().ok_or("Node.js 路径无效")?.to_owned()];
@@ -629,8 +646,67 @@ fn runtime_root(home: &Path) -> PathBuf {
     home.join(".lingmiao/runtime/node")
 }
 
+fn native_arch() -> &'static str {
+    // The desktop process itself can be running under Rosetta or Windows emulation.
+    #[cfg(all(target_os="macos",target_arch="x86_64"))]
+    if Command::new("/usr/sbin/sysctl").args(["-n","hw.optional.arm64"]).output()
+        .is_ok_and(|r|r.status.success() && r.stdout.starts_with(b"1")) {return "aarch64";}
+    #[cfg(windows)]
+    if env::var("PROCESSOR_ARCHITEW6432").is_ok_and(|a|a.eq_ignore_ascii_case("ARM64")) {
+        return "aarch64";
+    }
+    env::consts::ARCH
+}
+
+fn node_cpu(arch:&str) -> &str {
+    match arch {"x86_64"=>"x64","aarch64"=>"arm64",x=>x}
+}
+
+#[test]
+fn emulated_node_does_not_override_native_target() {
+    let os=match env::consts::OS {"macos"=>"darwin","windows"=>"win32",x=>x};
+    assert!(compatible_target(&format!("{os}-arm64-127"),"aarch64"));
+    assert!(!compatible_target(&format!("{os}-x64-127"),"aarch64"));
+    assert!(compatible_target(&format!("{os}-x64-137"),"x86_64"));
+    assert!(!compatible_target(&format!("{os}-arm64-999"),"aarch64"));
+}
+
+fn compatible_target(id:&str, arch:&str) -> bool {
+    let os=match env::consts::OS {"macos"=>"darwin","windows"=>"win32",x=>x};
+    let Some((name,abi))=id.rsplit_once('-') else { return false };
+    name==format!("{os}-{}",node_cpu(arch)) && matches!(abi,"127"|"137"|"141"|"147")
+}
+
+async fn node_identity(node:&Path) -> Option<String> {
+    let mut command=command_for_node(node).ok()?;
+    command.args(["-p","process.platform+'-'+process.arch+'-'+process.versions.modules"]);
+    run(command,Duration::from_secs(5),"检测 Node.js 模块兼容性").await.ok()
+}
+
+// New packages record a validated platform and ABI, never an executable path.
+// A failed installation must leave existing runtime selection untouched.
+async fn matching_runtime(home:&Path, exact:Option<&str>) -> Option<(PathBuf,String,String)> {
+    let arch=native_arch();
+    let mut paths:Vec<_>=fs::read_dir(runtime_root(home).join("platforms")).into_iter()
+        .flatten().flatten().filter(|e|e.file_name().to_string_lossy().starts_with("node-v"))
+        .map(|e|runtime_node(&e.path())).collect();
+    paths.sort();
+    paths.extend(executable_paths("node",home));
+    matching_runtime_from(home,paths,arch,exact).await
+}
+
+async fn matching_runtime_from(home:&Path,paths:Vec<PathBuf>,arch:&str,exact:Option<&str>)
+    -> Option<(PathBuf,String,String)> {
+    for path in paths {
+        let Some(id)=node_identity(&path).await else { continue };
+        if !exact.map_or_else(|| compatible_target(&id,arch),|expected| id==expected) { continue; }
+        if let Ok(ready)=installation_runtime_from(home,vec![path]).await { return Some(ready); }
+    }
+    None
+}
+
 fn runtime_asset() -> Option<(&'static str, &'static str)> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    match (std::env::consts::OS, native_arch()) {
         ("windows", "x86_64") => Some(("win-x64.zip", "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366")),
         ("windows", "aarch64") => Some(("win-arm64.zip", "05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61")),
         ("macos", "aarch64") => Some(("darwin-arm64.tar.gz", "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b")),
@@ -672,14 +748,21 @@ pub(super) async fn ensure_runtime(home: &Path, reporter: Option<&InstallReporte
 }
 
 pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReporter>, reinstall: bool) -> Result<(PathBuf, String, String), String> {
-    if !reinstall { if let Ok(ready) = installation_runtime(home).await { return Ok(ready); } }
+    prepare_runtime_for(home,reporter,reinstall,cfg!(any(windows,target_os="macos"))).await
+}
+
+async fn prepare_runtime_for(home:&Path,reporter:Option<&InstallReporter>,reinstall:bool,
+    platform_install:bool) -> Result<(PathBuf,String,String),String> {
+    if platform_install && !reinstall {
+        if let Some(ready)=matching_runtime(home,None).await { return Ok(ready); }
+    } else if !reinstall { if let Ok(ready)=installation_runtime(home).await { return Ok(ready); } }
     let (asset, expected) = runtime_asset().ok_or("当前系统架构暂不支持自动准备 Node.js，请联系管理员。")?;
-    let root = runtime_root(home);
+    let root = if platform_install {runtime_root(home).join("platforms")} else {runtime_root(home)};
     fs::create_dir_all(&root).map_err(crate::error)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(root.join("install.lock")).map_err(crate::error)?;
     lock.try_lock().map_err(|_| "另一个安装任务正在准备 Node.js，请稍后重试")?;
-    if !reinstall { if let Ok(ready) = installation_runtime(home).await { return Ok(ready); } }
+    if !platform_install && !reinstall { if let Ok(ready) = installation_runtime(home).await { return Ok(ready); } }
     let tar = native_tar()?;
     let stem = format!("node-{RUNTIME_VERSION}-{}", archive_stem(asset));
     let file_name = format!("node-{RUNTIME_VERSION}-{asset}");
@@ -705,6 +788,8 @@ pub(super) async fn prepare_runtime(home: &Path, reporter: Option<&InstallReport
     let (_, version, npm) = installation_runtime_from(home, vec![runtime_node(&unpacked)])
         .await.map_err(RuntimeStatus::into_error)?;
     if version != RUNTIME_VERSION { return Err("Node.js 安装包版本与固定版本不符".into()); }
+    if platform_install && !node_identity(&runtime_node(&unpacked)).await
+        .is_some_and(|id|compatible_target(&id,native_arch())) {return Err("Node.js 架构校验失败".into());}
     // Keep a unique verified directory. Existing installations remain intact,
     // including any runtime still used by a detached CloudCLI process.
     let suffix = stage.path().file_name().and_then(|n| n.to_str()).ok_or("安装目录无效")?;
@@ -885,8 +970,18 @@ pub(super) async fn prepare_git(home: &Path, _reinstall: bool) -> Result<String,
 }
 
 pub async fn runtime_status(home: &Path) -> RuntimeStatus {
+    if cfg!(any(windows,target_os="macos")) {
+        if let Some((node,version,npm_version))=matching_runtime(home,None).await {
+            return RuntimeStatus {
+                platform:node_identity(&node).await.as_deref().and_then(platform::target),
+                node_version:Some(version),npm_version:Some(npm_version),problem:None,
+            };
+        }
+        return RuntimeStatus::problem(None,format!("缺少可用的 {} 版 Node.js 或配套 npm，安装时将自动准备，保留系统原有版本。",node_cpu(native_arch())));
+    }
     match installation_runtime(home).await {
         Ok((_, version, npm_version)) => RuntimeStatus {
+            platform: None,
             node_version: Some(version),
             npm_version: Some(npm_version),
             problem: None,
@@ -900,6 +995,7 @@ pub async fn runtime_status(home: &Path) -> RuntimeStatus {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallProgress {
+    pub platform: Option<&'static str>,
     pub operation_id: String,
     pub version: String,
     pub phase: &'static str,
@@ -958,7 +1054,7 @@ impl InstallReporter {
     pub fn begin(&self, operation_id: String, version: String) {
         let at = now_ms();
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(InstallProgress {
-            operation_id, version, phase: "checking", running: true,
+            platform: None, operation_id, version, phase: "checking", running: true,
             started_at: at, updated_at: at, received_bytes: 0,
             dependency_total: 0, manifests_found: 0, files_changed_at: 0, scanned_at: 0, npm_output_at: 0,
             progress_at: 0, progress_tick: None, idle_limit_secs: DEPENDENCY_IDLE.as_secs(), total_limit_secs: DEPENDENCY_MAX.as_secs(),
@@ -1164,7 +1260,8 @@ fn classify_install_output(bytes: &[u8]) -> &'static str {
     let line = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     if line.contains("npm error") || line.contains("npm err!") { "npmError" }
     else if line.contains("npm http") && line.contains("attempt") && line.contains("failed") { "networkRetry" }
-    else if line.contains("npm http") && (line.contains("cache hit") || line.contains("npm http cache")) { "cacheHit" }
+    else if line.starts_with("npm http cache ") { "cacheLookup" }
+    else if line.contains("cache hit") && npm_completed_work(bytes) { "cacheHit" }
     else if line.contains("node-gyp") || line.contains("prebuild-install") || line.contains("gyp info") { "nativeModules" }
     else if line.contains("npm http fetch") || line.contains("npm http cache") { "fetching" }
     else if line.contains("npm info run") || line.contains("postinstall") { "lifecycle" }
@@ -1179,8 +1276,7 @@ fn npm_completed_work(bytes: &[u8]) -> bool {
     if let Some(fetch) = line.strip_prefix("npm http fetch GET ") {
         return matches!(fetch.split_whitespace().next(), Some("200" | "206" | "304"));
     }
-    (line.starts_with("npm http cache ") && line.contains("cache hit"))
-        || (line.starts_with("npm timing reifyNode:") && line.contains("Completed in"))
+    (line.starts_with("npm timing reifyNode:") && line.contains("Completed in"))
         || (line.starts_with("npm info run ") && line.contains("code: 0"))
 }
 
@@ -1191,10 +1287,13 @@ fn dependency_budget(total_left: Duration, idle: Duration) -> Duration {
 // A manifest on disk shows extraction, not successful execution of install scripts.
 // Only inspect relative npm package paths in the verified, private staging tree.
 fn dependency_paths(lock: &Value) -> Vec<PathBuf> {
+    dependency_paths_for(lock, node_cpu(env::consts::ARCH))
+}
+
+fn dependency_paths_for(lock: &Value, cpu:&str) -> Vec<PathBuf> {
     let Some(packages) = lock["packages"].as_object() else { return Vec::new() };
     if packages.len() > 20_000 { return Vec::new(); }
     let os = match env::consts::OS { "macos" => "darwin", "windows" => "win32", x => x };
-    let cpu = match env::consts::ARCH { "x86_64" => "x64", "aarch64" => "arm64", x => x };
     let supports = |value: &Value, platform: &str| {
         let Some(list) = value.as_array() else { return true };
         let mut positive = false;
@@ -1548,7 +1647,7 @@ fn should_install(active: Option<&str>, target: &str, confirmed_from: Option<&st
 }
 
 pub async fn install_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>) -> Result<Installed, String> {
-    install_or_repair_with_progress(root, home, expected, release, response, reporter, confirmed_from, false).await
+    install_or_repair_with_progress(root, home, expected, release, response, reporter, confirmed_from, false, None).await
 }
 
 // The descriptor and lock are inside the authenticated release. Never read
@@ -1656,8 +1755,12 @@ fn pin_only_locked_scan_tags() {
 // Check actual installed versions and layout, including nested packages.
 // A registry lock from a different installation is insufficient on its own.
 fn matches_locked_modules(pkg: &Path, lock: &Value) -> bool {
+    matches_locked_modules_for(pkg,lock,node_cpu(env::consts::ARCH))
+}
+
+fn matches_locked_modules_for(pkg:&Path, lock:&Value, cpu:&str) -> bool {
     use std::collections::HashSet;
-    let planned=dependency_paths(lock);
+    let planned=dependency_paths_for(lock,cpu);
     if planned.is_empty() { return false; }
     let mut expected=HashSet::new();
     for path in planned {
@@ -1698,6 +1801,10 @@ async fn verify_existing_modules(node:&Path, package:&Path) -> bool {
         Some(matches_locked_modules(&pkg,&lock))
     }).await.ok().flatten()==Some(true);
     if !matched {return false;}
+    probe_native(node,package).await
+}
+
+async fn probe_native(node:&Path, package:&Path) -> bool {
     let Ok(mut probe)=command_for_node(node) else {return false};
     probe.current_dir(package).args(["-e",r#"
         const deps=require('./package.json').dependencies || {};
@@ -1708,7 +1815,8 @@ async fn verify_existing_modules(node:&Path, package:&Path) -> bool {
     run(probe,Duration::from_secs(15),"验证旧版原生模块兼容性").await.is_ok()
 }
 
-pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>, reinstall: bool) -> Result<Installed, String> {
+pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected: &str, release: Release, response:reqwest::Response, reporter: &InstallReporter, confirmed_from: Option<&str>, reinstall: bool,
+    source: Option<(&tauri::AppHandle,&crate::distribution::Selection)>) -> Result<Installed, String> {
     fs::create_dir_all(root).map_err(crate::error)?;
     // A second desktop process must not race activation.
     let lock = fs::OpenOptions::new()
@@ -1734,11 +1842,18 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
         .map_err(crate::error)?;
     reporter.phase("downloading");
     download(response,&release, archive.as_file_mut(), reporter).await?;
-    let (node, node_version, npm_version) = ensure_runtime(home, Some(reporter)).await?;
-    let mut identity = command_for_node(&node)?;
-    identity.args(["-p", "process.platform+'-'+process.arch+'-'+process.versions.modules"]);
-    let runtime = run(identity,Duration::from_secs(5),"检测 Node.js 模块兼容性").await.ok()
-        .map(|abi|format!("{node_version}-{abi}"));
+    let managed=source.is_some() && cfg!(any(windows,target_os="macos"));
+    let (node, node_version, npm_version) = ensure_runtime(home,Some(reporter)).await?;
+    let identity=node_identity(&node).await;
+    if managed && !identity.as_deref().is_some_and(|id|compatible_target(id,native_arch())) {
+        return Err("无法确认安装用 Node.js 的平台和 ABI".into());
+    }
+    let runtime = identity.as_ref().map(|abi|format!("{node_version}-{abi}"));
+    if managed {
+        let platform=identity.as_deref().and_then(platform::target);
+        if let Some(p)=reporter.0.lock().unwrap_or_else(|e|e.into_inner()).as_mut() { p.platform=platform; }
+        reporter.seed_event("runtimeSelected");
+    }
     let mut may_restore = changed && !reinstall;
     let mut reused = false;
     let mut reuse_key = None;
@@ -1801,7 +1916,7 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     let inspect=staged==Some(crate::dependency_cache::Reuse::Inspect);
                     if inspect { reporter.seed_event("inspectLegacy"); }
                     if staged==Some(crate::dependency_cache::Reuse::Exact)
-                        || (inspect && verify_existing_modules(&node,&package).await) {
+                        || (inspect && !package.join("scripts/release/platform-index.json").exists() && verify_existing_modules(&node,&package).await) {
                         let probe = tempfile::tempdir_in(root).map_err(crate::error)?;
                         if validate_candidate(&node,probe.path(),&entry,&release.version).await.is_ok() {
                             reporter.seed_event("localTreeReady");
@@ -1817,6 +1932,10 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                         let _=fs::remove_file(package.join("node_modules/.package-lock.json"));
                     } else { reporter.seed_event("localTreeFallback"); }
                 }
+            }
+            if let Some(src)=source {
+                if platform::install(src,root,&package,&release,identity.as_deref().unwrap_or(""),
+                    &node,home,reporter,started).await? { break stage; }
             }
             // Never contact a prebuild source on a fully reusable upgrade.
             native = prebuild::Prebuild::prepare(root, &node, home, &package, true, reporter).await?;
@@ -1942,6 +2061,9 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
     let entry = verify_package(stage.path(), &release.version)?;
     let probe_home = tempfile::tempdir_in(root).map_err(crate::error)?;
     if !reused { validate_candidate(&node, probe_home.path(), &entry, &release.version).await?; }
+    if managed {
+        fs::write(stage.path().join("node-identity"),identity.as_deref().ok_or("无法保存 Node.js 平台")?).map_err(crate::error)?;
+    }
     let active = Installed {
         version: release.version,
         directory: stage
@@ -2068,7 +2190,7 @@ mod tests {
         assert_eq!(super::dependency_budget(secs(3), secs(0)), secs(3));
         assert_eq!(super::dependency_budget(secs(0), secs(0)), secs(0));
         assert!(super::npm_completed_work(b"npm http fetch GET 200 https://example.test/ 1ms"));
-        assert!(super::npm_completed_work(b"npm http cache pkg 0ms (cache hit)"));
+        assert!(!super::npm_completed_work(b"npm http cache pkg 0ms (cache hit)"));
         assert!(!super::npm_completed_work(b"npm http fetch GET 503 https://example.test/ 1ms"));
         assert!(!super::npm_completed_work(b"npm http fetch GET https://example.test/ attempt 1 failed"));
         let r = super::InstallReporter::default();
@@ -2119,7 +2241,7 @@ mod tests {
         lines.feed(&reporter, &[b'a'; 9000]);
         lines.feed(&reporter, b"\nnpm info run private@1 postinstall\n");
         let p = reporter.snapshot().unwrap();
-        assert_eq!((p.npm_fetches, p.npm_hits, p.npm_failures), (1,1,1));
+        assert_eq!((p.npm_fetches, p.npm_hits, p.npm_failures), (1,0,1));
         assert!(p.activity.iter().any(|e| e.package == Some("sharp")));
         let json = serde_json::to_string(&p).unwrap();
         assert!(!json.contains("secret") && !json.contains("private"));
@@ -2212,6 +2334,19 @@ mod tests {
             assert_eq!(node, current);
             assert_eq!(version, "v22.12.0");
             assert_eq!(npm_version, "10.9.0");
+
+            // Both Node installations have working npm. PATH puts Rosetta first.
+            let os=if cfg!(target_os="macos") {"darwin"} else {"linux"};
+            let intel=fixture(root,"node",&format!(r#"if [ "$1" = "-p" ]; then echo {os}-x64-127; else echo v22.24.0; fi"#));
+            let arm=fixture(&healthy,"node",&format!(r#"if [ "$1" = "-p" ]; then echo {os}-arm64-137; else echo v24.0.0; fi"#));
+            let both=vec![intel.clone(),arm.clone()];
+            let chosen=matching_runtime_from(root,both.clone(),"aarch64",None).await.unwrap();
+            assert_eq!(chosen.0,arm);
+            assert_eq!(chosen.1,"v24.0.0");
+            assert!(matching_runtime_from(root,vec![intel.clone()],"aarch64",None).await.is_none());
+            let pinned=format!("{os}-arm64-137");
+            assert_eq!(matching_runtime_from(root,both,"aarch64",Some(&pinned)).await.unwrap().0,arm);
+            assert!(intel.is_file());
         });
     }
 
