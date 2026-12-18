@@ -126,12 +126,20 @@ pub(super) async fn install(source:(&AppHandle,&Selection),root:&Path,package:&P
     }
     let lock = fs::read(package.join("npm-shrinkwrap.json")).map_err(crate::error)?;
     let pack = descriptor(&fs::read(index).map_err(crate::error)?,&lock,&release.version,platform)?;
+    let abi=identity.rsplit_once('-').ok_or(INVALID)?.1;
+    if !pack.sqlite_abis.iter().any(|value|value==abi) { return Err(INVALID.into()); }
     reporter.phase("platformChecking");
     crate::diagnostics::note("platform-plan",format!("target={platform}; packages={}; bytes={}",pack.packages,pack.size));
     let Some(archive) = obtain(source.0,source.1,root,&release.sha256,platform,&pack,reporter).await? else {
         reporter.seed_event("platformLegacy");
         return Ok(false);
     };
+    restore_archive(root,package,node,home,reporter,started,&archive,platform,pack.packages,lock).await?;
+    Ok(true)
+}
+
+async fn restore_archive(root:&Path,package:&Path,node:&Path,home:&Path,reporter:&InstallReporter,
+    started:Instant,archive:&Path,platform:&str,expected:usize,lock:Vec<u8>) -> Result<(),String> {
     reporter.phase("platformExtracting");
     let stage = tempfile::tempdir_in(root).map_err(crate::error)?;
     let mut tar = Command::new(native_tar()?);
@@ -149,7 +157,6 @@ pub(super) async fn install(source:(&AppHandle,&Selection),root:&Path,package:&P
     fs::rename(stage.path().join("node_modules"),&modules).map_err(crate::error)?;
     let cpu=platform.split_once('-').ok_or(INVALID)?.1.to_owned();
     let pkg=package.to_owned();
-    let expected=pack.packages;
     if !tokio::task::spawn_blocking(move || {
         let Ok(graph)=serde_json::from_slice::<Value>(&lock) else {return false};
         let paths=dependency_paths_for(&graph,&cpu);
@@ -173,7 +180,7 @@ pub(super) async fn install(source:(&AppHandle,&Selection),root:&Path,package:&P
     fs::write(manifest,original).map_err(crate::error)?;
     if !probe_native(node,package).await {return Err("平台依赖原生模块加载失败，已保留原安装。".into());}
     reporter.seed_event("platformReady");
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -199,5 +206,66 @@ mod tests {
         fs::write(tmp.path(),b"abc").unwrap();
         assert!(valid_file(tmp.path(),3,&hex(&Sha256::digest(b"abc"))));
         assert!(!valid_file(tmp.path(),3,&hex(&Sha256::digest(b"bad"))));
+    }
+
+    // Use real system tar, npm, and the ABI-pinned SQLite binary. The first
+    // step obtains the fixture. Only files in the archive can satisfy restore.
+    #[cfg(any(target_os="macos",windows))]
+    #[test]
+    fn restores_native_pack_without_registry_or_prebuild_fallback() {
+        if env::var("GITHUB_ACTIONS").as_deref()!=Ok("true") { return; }
+        tauri::async_runtime::block_on(async {
+            let dir=tempfile::tempdir().unwrap();
+            let root=dir.path();
+            let pkg=root.join("candidate");
+            let files=root.join("fixture");
+            let sqlite=files.join("node_modules/better-sqlite3");
+            fs::create_dir_all(&sqlite).unwrap();
+            fs::create_dir_all(root.join("npm-seeds/npm-cache")).unwrap();
+            fs::create_dir(&pkg).unwrap();
+            fs::write(root.join("active.json"),b"old").unwrap();
+            let manifest=serde_json::json!({
+                "name":"platform-test","version":"1.0.0","dependencies":{"better-sqlite3":"12.11.1"},
+                "scripts":{"postinstall":"node marker.cjs"}
+            }).to_string();
+            let lock=serde_json::json!({"lockfileVersion":3,"packages":{
+                "":{"name":"platform-test","version":"1.0.0","dependencies":{"better-sqlite3":"12.11.1"}},
+                "node_modules/better-sqlite3":{"version":"12.11.1","hasInstallScript":true}
+            }}).to_string().into_bytes();
+            fs::write(pkg.join("package.json"),&manifest).unwrap();
+            fs::write(pkg.join("npm-shrinkwrap.json"),&lock).unwrap();
+            fs::write(pkg.join("marker.cjs"),"require('fs').writeFileSync('rebuilt','ok')").unwrap();
+            fs::write(sqlite.join("package.json"),serde_json::json!({
+                "name":"better-sqlite3","version":"12.11.1",
+                "scripts":{"install":"prebuild-install || node-gyp rebuild --release"}
+            }).to_string()).unwrap();
+            fs::write(sqlite.join("index.js"),
+                "require('./build/Release/better_sqlite3.node'); module.exports=class {close(){}}").unwrap();
+            let (node,_,_)=installation_runtime(root).await.unwrap();
+            let identity=node_identity(&node).await.unwrap();
+            let platform=target(&identity).unwrap();
+            let reporter=InstallReporter::default();
+            reporter.begin("fixture".into(),"1".into());
+            let prepared=prebuild::Prebuild::prepare(root,&node,root,&pkg,true,&reporter).await.unwrap().unwrap();
+            drop(prepared);
+            fs::rename(root.join("native-prebuilds"),files.join("prebuilds")).unwrap();
+            let archive=root.join("fixture.tgz");
+            let mut tar=Command::new(native_tar().unwrap());
+            tar.current_dir(root).args(["-czf","fixture.tgz","-C","fixture","node_modules","prebuilds"]);
+            run(tar,Duration::from_secs(30),"打包测试依赖").await.unwrap();
+            fs::remove_dir_all(&files).unwrap();
+            reporter.begin("offline".into(),"1".into());
+            let bad=restore_archive(root,&pkg,&node,root,&reporter,Instant::now(),&archive,platform,2,lock.clone()).await;
+            assert!(bad.is_err());
+            assert!(!pkg.join("rebuilt").exists());
+            restore_archive(root,&pkg,&node,root,&reporter,Instant::now(),&archive,platform,1,lock).await.unwrap();
+            assert_eq!(fs::read(pkg.join("rebuilt")).unwrap(),b"ok");
+            assert_eq!(fs::read_to_string(pkg.join("package.json")).unwrap(),manifest);
+            assert_eq!(fs::read(root.join("active.json")).unwrap(),b"old");
+            let status=reporter.snapshot().unwrap();
+            assert_eq!(status.seed_status,Some("platformReady"));
+            assert_eq!(status.npm_fetches,0);
+            assert!(!root.join("native-prebuilds").exists());
+        });
     }
 }

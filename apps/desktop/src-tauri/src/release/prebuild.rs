@@ -50,7 +50,7 @@ impl Prebuild {
             .arg(package).arg(&self.cache).arg(self.stage.path());
         if mode == "stage" {
             cmd.arg(native_tar()?);
-        } else if !self.cache.parent().is_some_and(|base|crate::dependency_cache::local_cache(base).is_some()) {
+        } else if !self.cache.ends_with("prebuilds") && !self.cache.parent().is_some_and(|base|crate::dependency_cache::local_cache(base).is_some()) {
             cmd.args(npm_caches(home));
         }
         let output = run(cmd, Duration::from_secs(25), "核对 SQLite 预编译包").await
@@ -99,19 +99,17 @@ impl Prebuild {
 
     pub(super) async fn from_pack(root:&Path, node:&Path, home:&Path, package:&Path,
         unpacked:&Path, reporter:&InstallReporter) -> Result<Self,String> {
-        let mut plan=Self {
+        let plan=Self {
             stage:tempfile::tempdir_in(root).map_err(crate::error)?,
             cache:unpacked.join("prebuilds"),
             deferred:false,
         };
         reporter.phase("nativeChecking");
         // The local helper independently pins the exact runtime ABI and SHA-256.
-        let mut state=plan.inspect(node,home,package,"locked").await?;
-        if matches!(state,State::Download{..}) {
-            plan.cache=root.join("native-prebuilds");
-            state=plan.inspect(node,home,package,"locked").await?;
+        if !matches!(plan.inspect(node,home,package,"locked").await?,State::Cached) {
+            return Err("平台包内 SQLite 预编译件缺失或校验失败，已停止安装。".into());
         }
-        plan.obtain(state,reporter).await?;
+        reporter.native_event("nativeVerified");
         Ok(plan)
     }
 

@@ -1911,12 +1911,13 @@ pub async fn install_or_repair_with_progress(root: &Path, home: &Path, expected:
                     let dir = previous.directory.clone();
                     let (base,dst,key) = (root.to_owned(),package.clone(),key.clone());
                     reporter.seed_event("checkingLocalTree");
+                    let legacy=!package.join("scripts/release/platform-index.json").try_exists().map_err(crate::error)?;
                     let staged=tokio::task::spawn_blocking(move ||
-                        crate::dependency_cache::stage_existing(&base,&old,&dir,&dst,&key,true)).await.ok().flatten();
+                        crate::dependency_cache::stage_existing(&base,&old,&dir,&dst,&key,legacy)).await.ok().flatten();
                     let inspect=staged==Some(crate::dependency_cache::Reuse::Inspect);
                     if inspect { reporter.seed_event("inspectLegacy"); }
                     if staged==Some(crate::dependency_cache::Reuse::Exact)
-                        || (inspect && !package.join("scripts/release/platform-index.json").exists() && verify_existing_modules(&node,&package).await) {
+                        || (inspect && legacy && verify_existing_modules(&node,&package).await) {
                         let probe = tempfile::tempdir_in(root).map_err(crate::error)?;
                         if validate_candidate(&node,probe.path(),&entry,&release.version).await.is_ok() {
                             reporter.seed_event("localTreeReady");
