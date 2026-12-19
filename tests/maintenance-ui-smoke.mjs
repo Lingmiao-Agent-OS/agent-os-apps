@@ -127,7 +127,9 @@ try{
             if(window.__flags.runtimeFailure)throw Error('模拟下载校验失败');
             window.__flags.runtimeReady=true;
             return {nodeVersion:'v22.24.0',npmVersion:'10.9.0',problem:null};
-          case 'cloudcli_status':return fixture.mode==='local'
+          case 'cloudcli_status':
+            if(window.__flags.changedIdentity)running.serviceId='another-service';
+            return fixture.mode==='local'
             ?{installedVersion:fixture.rollback?'1.37.12.6-rc.1':window.__flags.installed?'1.37.12.1':'1.37.9.1',externalDetected:false,externalVersion:null,running,runtime:{nodeVersion:'v22.12.0',npmVersion:'10.9.0',problem:null}}
             :{installedVersion:window.__flags.installed?'1.37.12.1':null,externalDetected:false,externalVersion:null,running:null,runtime:window.__flags.runtimeReady?{nodeVersion:'v22.24.0',npmVersion:'10.9.0',problem:null}:{nodeVersion:null,npmVersion:null,problem:'未检测到 Node.js。'}};
           case 'distribution_account':
@@ -392,6 +394,7 @@ try{
     await page.evaluate(()=>window.__gates.install());
     await includes(page,'#installedVersion','1.37.12.1');
     await includes(page,'#runtime-status','v22.24.0');
+    await hidden(page,'#update-confirm');
     assert.deepEqual(errors,[]);
     report.push('authorized first CloudCLI install does not require separate runtime setup');
     await context.close();
@@ -608,6 +611,36 @@ try{
     report.push('temporary distribution failures retain the current selection, explicit denial disables installation');
     await context.close();
   }
+  for(const changed of [false,true]){
+    const {page,context,errors}=await open({mode:'local',restored:true});
+    await hidden(page,'#panel');await page.locator('#settings').click();
+    await visible(page,'#delivery-form');
+    await page.locator('#delivery-serial').fill('synthetic-serial');
+    await page.locator('#delivery-activate').click();
+    await includes(page,'#releaseInfo','1.37.12.1');
+    await page.locator('#installRelease').click();
+    await page.waitForFunction(()=>typeof window.__gates.install==='function');
+    if(!changed){await page.locator('#back').click();await hidden(page,'#panel');}
+    await page.evaluate(()=>window.__gates.install());
+    await includes(page,'#update-title','是否重启本地环境');
+    await visible(page,'#update-confirm');
+    await includes(page,'#update-warning','正在进行的任务可能中断');
+    await includes(page,'#update-warning','1.37.9.1');
+    assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='control_local')),false);
+    if(changed)await page.evaluate(()=>{window.__flags.changedIdentity=true;});
+    await page.locator('#update-accept').click();
+    if(changed){
+      await includes(page,'#service-result','未执行重启');
+      assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.cmd==='control_local')),false);
+    }else{
+      await includes(page,'#runningVersion','1.37.12.1');
+      assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='control_local').map(c=>c.args)),
+        [{restart:true,version:'1.37.9.1',serviceId:'managed-fixture'}]);
+    }
+    assert.deepEqual(errors,[]);
+    report.push(changed?'changed service identity blocks restart':'background update asks before restarting the managed service');
+    await context.close();
+  }
   {
     const {page,context,errors}=await open({mode:'local',restored:true});
     await hidden(page,'#panel');await page.locator('#settings').click();
@@ -660,6 +693,12 @@ try{
     await page.evaluate(()=>window.__gates.install());
     await includes(page,'#installedVersion','1.37.12.1');
     await includes(page,'#activation-info','后台仍运行旧版');await visible(page,'#workbench-update-dot');
+    await visible(page,'#update-confirm');
+    await includes(page,'#update-accept','立即重启');
+    await page.getByRole('button',{name:'稍后重启'}).click();
+    await hidden(page,'#update-confirm');
+    await includes(page,'#runningVersion','1.37.9.1');
+    assert.equal(await page.evaluate(()=>window.__calls.some(x=>x.cmd==='control_local')),false);
     await page.locator('#tab-maintenance').click();await visible(page,'#app-update-dot');await hidden(page,'#install-progress');
     await visible(page,'#app-browser-download');await page.locator('#app-browser-download').click();
     await includes(page,'#app-download-result','已打开系统浏览器');
