@@ -2,7 +2,7 @@
   "version": "1.2.31",
   "channel": "stable",
   "source": "16a097020c051dfdb2e4e0e4b5f91d88d147f44e",
-  "macRun": "50508886603",
-  "windowsRun": "50508886643",
+  "macRun": "50510069563",
+  "windowsRun": "50510069601",
   "releaseNotes": "灵妙 APP 1.2.31\n\n- 设置页面加宽，常规桌面窗口下 9 个分类标签保持单行显示。\n- 窄窗口收紧标签间距，诊断中心仍可直接切换。\n- 保留 CloudCLI、Claude Code、Codex 和诊断功能。\n\n升级灵妙 APP 前请从托盘菜单退出应用。"
 }
