@@ -58,7 +58,7 @@ button:focus-visible, input:focus-visible, .theme-option:has(input:focus-visible
 .update-dot { position:absolute; right:2px; top:2px; width:6px; height:6px; border-radius:50%; background:#ef4444; }
 #dot { width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; flex: none; }
 #dot[data-ok=true] { background: #10b981; }
-.content { width: min(100%, 800px); margin: 0 auto; padding: 28px 24px 32px; }
+.content { width: min(100%, 1200px); margin: 0 auto; padding: 28px 24px 32px; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .row.actions { justify-content: flex-start; flex-wrap: wrap; margin-top: 12px; gap: 8px; }
 .page-heading { margin-bottom: 17px; }
@@ -167,9 +167,21 @@ h2 { font-size: 15px; line-height: 1.45; }
 .install-progress summary { cursor: pointer; }
 .install-progress pre { max-height: 136px; overflow: auto; white-space: pre-wrap; font: 11px ui-monospace, monospace; }
 .install-progress[data-failed=true] strong { color: var(--danger); }
-.settings-tabs { display:flex; gap:6px; border-bottom:1px solid var(--line); padding:0 0 8px; }
-.settings-tabs button { border-color:transparent; background:transparent; color:var(--muted); }
+.settings-tabs {
+  display:flex; gap:6px; overflow-x:auto;
+  border-bottom:1px solid var(--line); padding-bottom:8px;
+}
+.settings-tabs button {
+  flex:1 0 auto; display:inline-flex; align-items:center; justify-content:center;
+  gap:6px; padding-inline:3px; white-space:nowrap;
+  border-color:transparent; background:transparent; color:var(--muted);
+}
+.settings-tabs button:focus-visible { outline-offset:-2px; }
 .settings-tabs button[aria-current=page] { background:var(--wash); color:var(--accent); border-color:var(--selected); }
+@media (max-width:760px) {
+  .settings-tabs { gap:2px; }
+  .settings-tabs button { gap:3px; padding-inline:2px; }
+}
 .auto-check { display:flex; gap:8px; align-items:center; color:var(--muted); margin-top:12px; }
 .dependency-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 0; border-bottom:1px solid var(--line); }
 .dependency-row .detail { margin-top:3px; }
@@ -210,7 +222,6 @@ h2 { font-size: 15px; line-height: 1.45; }
 .catalog-fields input { width:100%; min-width:0; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:10px; border-radius:8px; font-size:13px; }
 #catalog-code { padding:12px; background:var(--wash); color:var(--accent); border-radius:8px; }
 #catalog-user-code { letter-spacing:1px; font-weight:600; }
-.settings-tabs { flex-wrap:wrap; }
 #local-agent .actions { flex-wrap:wrap; gap:8px; }
 .agent-info { padding:14px; margin:14px 0; line-height:1.8; background:var(--canvas); border:1px solid var(--line); border-radius:10px; color:var(--muted); }
 .agent-info strong { color:var(--text); }
@@ -261,7 +272,6 @@ h2 { font-size: 15px; line-height: 1.45; }
 #catalog-result[data-error="true"], #catalog-feedback[data-error="true"] { color:var(--danger); }
 
 /* Separate local service lifecycle, workbench releases, and app releases. */
-.settings-tabs button { display:inline-flex; align-items:center; gap:6px; }
 .tab-update-dot { width:7px; height:7px; border-radius:50%; background:#ef4444; flex:none; }
 .tab-update-dot[hidden] { display:none; }
 #workbench-status[data-running=true] { color:var(--accent); background:var(--wash); }

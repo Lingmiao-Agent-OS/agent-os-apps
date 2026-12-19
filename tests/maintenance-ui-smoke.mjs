@@ -189,6 +189,38 @@ try{
   {
     const {page,context,errors}=await open({mode:'local',restored:true,platform:'mac'});
     await hidden(page,'#panel');
+    await page.locator('#settings').click();
+    await page.locator('#tab-initialize').click();
+    const tabs=page.locator('.settings-tabs');
+    for(const width of [2048,1200,880,780,650]){
+      await page.setViewportSize({width,height:800});
+      const layout=await tabs.evaluate(nav=>{
+        // Exercise the widest state regardless of background update timing.
+        nav.querySelectorAll('.tab-update-dot').forEach(dot=>{dot.hidden=false;});
+        const buttons=[...nav.querySelectorAll('[data-tab]')];
+        const card=document.querySelector('[data-pane="initialize"]:not([hidden])');
+        return {
+          count:buttons.length,rows:new Set(buttons.map(b=>b.offsetTop)).size,
+          width:nav.clientWidth,overflow:nav.scrollWidth-nav.clientWidth,
+          cardWidth:card.offsetWidth
+        };
+      });
+      assert.equal(layout.count,9);
+      assert.equal(layout.rows,1,'settings tabs wrap at '+width);
+      assert.equal(layout.overflow,0,'settings tabs overflow at '+width);
+      assert.equal(layout.cardWidth,layout.width);
+      if(width>=1200)assert.ok(layout.width>1000);
+    }
+    await page.locator('#tab-diagnostics').click();
+    await visible(page,'#runtime-view');
+    assert.equal(await page.locator('#tab-diagnostics').getAttribute('aria-current'),'page');
+    assert.deepEqual(errors,[]);
+    report.push('single-row settings navigation from 650px to 2048px with both update indicators');
+    await context.close();
+  }
+  {
+    const {page,context,errors}=await open({mode:'local',restored:true,platform:'mac'});
+    await hidden(page,'#panel');
     await page.locator('#product').click();
     await page.waitForFunction(()=>window.__calls.some(c=>c.cmd==='switcher'&&c.args.popup?.product));
     const productRows=await page.evaluate(()=>window.__calls.filter(c=>c.cmd==='switcher'&&c.args.popup?.product).at(-1).args.popup.rows);
