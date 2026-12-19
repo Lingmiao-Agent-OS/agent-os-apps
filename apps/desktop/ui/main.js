@@ -118,11 +118,12 @@ const maintenance=window.LingmiaoMaintenance;
 const updateDialog=$('update-confirm');
 $('app-channel').value=state.appChannel;
 const channelName=channel=>channel==='preview'?'预览版（Beta / RC）':'正式版';
-function confirmUpdate(title,warning,button){
+function confirmUpdate(title,warning,button,cancelLabel='取消'){
   if(updateDialog.open)return Promise.resolve(false);
   $('update-title').textContent=title;
   $('update-warning').textContent=warning;
   $('update-accept').textContent=button;
+  updateDialog.querySelector('button[value="cancel"]').textContent=cancelLabel;
   updateDialog.returnValue='cancel';
   return new Promise(resolve=>{
     // Finish before the browser queues 'close'. A rapid reopen must never
@@ -1081,6 +1082,7 @@ void pollInstallProgress();
 async function installWorkbench(fromWizard=false,reinstall=false){
   if((busy&&!fromWizard)||deliveryStatus==='loading'||checkingCloudcli||installRequested||installSnapshot?.running||!candidate)return false;
   const selection=candidate, requested=selection.version;
+  const previouslyInstalled=cloudcli?.installedVersion;
   if(selection.downgradeFrom&&!await confirmReturn('本机灵妙工作台',selection.downgradeFrom,requested,'当前服务继续运行，下次从托管目录启动时切换。'))return;
   if(selection!==candidate||deliveryStatus==='loading'||installRequested||selection.tenant!==deliveryRow()?.tenant||selection.channel!==chosenChannel)return false;
   $('releaseInfo').textContent='正在下载并安装灵妙工作台 '+requested+'，可切换设置页或继续使用工作区。';
@@ -1095,7 +1097,11 @@ async function installWorkbench(fromWizard=false,reinstall=false){
     candidate=null;
     cloudcli={...cloudcli,installedVersion:version};
     $('releaseInfo').textContent='已安装 '+version+'。新版本将在下次从灵妙安装目录启动时使用；不会自动停止旧服务。';
-    await refreshCloudcli().catch(()=>{});
+    if(localCheckPromise)await localCheckPromise.catch(()=>{});
+    const current=await refreshCloudcli().catch(()=>null);
+    if(previouslyInstalled&&previouslyInstalled!==version&&current?.installedVersion===version){
+      queueRestartOffer(current,version);
+    }
     return true;
   }catch(e){
     if(e?.delivery==='AUTH'&&candidate===selection)deliveryError(e);
@@ -1109,6 +1115,49 @@ async function installWorkbench(fromWizard=false,reinstall=false){
   }
 }
 $('installRelease').onclick=()=>void installWorkbench();
+
+// Keep installation success independent from the user's restart choice. A
+// background install can finish while another dialog or operation owns the shell.
+let restartOffer=null;
+function queueRestartOffer(snapshot,installed){
+  const running=snapshot.running;
+  if(snapshot.launcherOverride||running?.url!=='http://127.0.0.1:3001/'||!running.serviceId
+    ||!running.health?.version||running.health.version===installed)return;
+  const request={restart:true,version:running.health.version,serviceId:running.serviceId};
+  restartOffer=request;
+  const sameService=current=>current?.installedVersion===installed&&!current.launcherOverride
+    &&current.running?.url===running.url&&current.running.serviceId===request.serviceId
+    &&current.running.health?.version===request.version;
+  function offer(){
+    if(restartOffer!==request)return;
+    if(busy||installRequested||document.querySelector('dialog[open]')){
+      setTimeout(offer,300);
+      return;
+    }
+    restartOffer=null;
+    if(!sameService(cloudcli))return;
+    void run(async()=>{
+      // The workspace can be a separate native WebView above the collapsed shell.
+      const returnToWorkspace=!expanded;
+      if(returnToWorkspace)await showPanel('settings');
+      const confirmed=await confirmUpdate('CloudCLI 已更新，是否重启本地环境？',
+        '已安装 '+installed+'，本机仍在运行 '+request.version+'。立即重启将断开本机连接，正在进行的任务可能中断，请先保存工作。稍后可在「本机工作台」中重启服务。',
+        '立即重启','稍后重启');
+      if(!confirmed){
+        if(returnToWorkspace)await closePanel();
+        return;
+      }
+      selectPane('workbench');
+      const current=await refreshCloudcli().catch(()=>null);
+      if(!sameService(current)){
+        $('service-result').textContent='本机服务或安装版本已变化，未执行重启。请核对后手动重启。';
+        return;
+      }
+      await controlService(request);
+    });
+  }
+  setTimeout(offer,0);
+}
 $('clear-cloudcli-cache').onclick=()=>run(async()=>{
   if(!await confirmUpdate('清理 CloudCLI 依赖缓存','删除灵妙专用的依赖下载缓存和复用记录。保留已安装版本、项目、配置和系统 npm 缓存。下次安装将重新下载依赖。','清理缓存'))return;
   const status=$('cloudcli-cache-result');
